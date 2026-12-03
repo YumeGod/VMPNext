@@ -427,7 +427,7 @@ bool VerifySynchronousCallback(const ProjectConfig &project, IArchitecture &imag
 	if (!caller || !pdb || !ReadWin64PdbSignature(*caller, pdb->resolved_path, pdb->sha256, callback->entry_rva, callback_type, failure) ||
 		!CompilerSignatureMatches(callback->shape, callback_type))
 		return false;
-	auto body = InspectScalarCallbackEntry(source, callback->entry_rva, callback_type.returns);
+	auto body = InspectScalarCallbackEntry(source, callback->entry_rva, callback->shape);
 	if (!body.source)
 		return false;
 	contract.id = "compiler-pdb/win64-synchronous-callback";

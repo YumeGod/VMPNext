@@ -50,6 +50,7 @@ struct SynchronousCalleeEvidence : SynchronousBodyEvidence {
 	uint32_t effect = uint32_t(-1);
 	uint32_t exception_rva = 0;
 	int64_t stack_offset = 0;
+	std::vector<Win64ArgumentWitness> call_arguments;
 };
 
 struct InterfaceEvidenceMatch {
@@ -69,7 +70,7 @@ struct InterfaceEvidenceMatch {
 	std::vector<InterfaceArtifactDigest> fixture_references;
 };
 
-SynchronousBodyEvidence InspectScalarCallbackEntry(const SourceAnalysis &source, uint32_t entry_rva, InterfaceType returns);
+SynchronousBodyEvidence InspectScalarCallbackEntry(const SourceAnalysis &source, uint32_t entry_rva, const Win64CallShape &shape);
 
 bool MatchInterfaceEvidence(const ProjectConfig &project, const std::string &project_directory,
 	const SourceAnalysis &source, const InterfaceBindingPlan &bindings, const std::vector<Win64CallFrame> &frames,

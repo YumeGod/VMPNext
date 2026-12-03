@@ -185,7 +185,8 @@
         "tmp/regionvm/win64-callback-source-dev-01/cli/trace.json",
         "tmp/regionvm/ordinary-win64-debug-semantics-01/callback-main.json",
         "tmp/regionvm/win64-call-development-02/mixed-main-float.json",
-        "tmp/regionvm/win64-call-development-02/mixed-main-double.json"
+        "tmp/regionvm/win64-call-development-02/mixed-main-double.json",
+        "tmp/regionvm/win64-call-development-02/stack-after.json"
       ],
       "product_evidence": []
     },

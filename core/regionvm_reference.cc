@@ -261,7 +261,7 @@ SourceExecutionInput SourceCallInput(const SourceExecutionInput &parent, uint64_
 	const Win64CallShape &shape, const SourceEffectRequest &request)
 {
 	Require(request.caller_state && !shape.variadic && !shape.return_buffer_bytes && shape.arguments.size() == request.arguments.size() &&
-		shape.arguments.size() <= win64_integer_arguments.size(),
+		shape.outgoing_bytes >= 32,
 		"A synchronous source entry needs its fixed scalar ABI and call state", SourceExecutionStatus::Unmodeled);
 	SourceExecutionInput input;
 	input.entry_rva = entry;
@@ -283,6 +283,9 @@ SourceExecutionInput SourceCallInput(const SourceExecutionInput &parent, uint64_
 	for (size_t index = 0; index < shape.arguments.size(); ++index) {
 		const auto &slot = shape.arguments[index];
 		const auto &argument = request.arguments[index];
+		// The original caller already wrote stack arguments to shared memory.
+		if (slot.location == Win64ArgumentLocation::StackSlot)
+			continue;
 		const bool xmm = slot.location == Win64ArgumentLocation::VectorRegister;
 		Require(slot.register_index < win64_integer_arguments.size() && slot.width == argument.bits &&
 			(xmm ? slot.width == ScalarXmmWidth(slot.type) : slot.location == Win64ArgumentLocation::IntegerRegister),
@@ -352,6 +355,19 @@ public:
 		SourceCallbackTrace &trace)
 		: SynchronousStackEnvironment(parent, proof.synchronous_callee, stack), input_(input), proof_(proof), shape_(shape),
 		inner_return_(inner_return), trace_(trace) {}
+	bool InspectCallStack(uint64_t address, uint16_t width, SourceRuntimeBits &value) const override
+	{
+		const uint64_t caller_stack = BorrowAddress(stack_, proof_.synchronous_callee.stack_offset);
+		if (address < caller_stack)
+			return false;
+		const uint64_t offset = address - caller_stack;
+		const uint64_t position = offset / 8;
+		if (position >= shape_.arguments.size())
+			return false;
+		const auto &slot = shape_.arguments[position];
+		return slot.location == Win64ArgumentLocation::StackSlot && slot.stack_offset == offset && slot.width == width &&
+			parent_.InspectCallStack(address, width, value);
+	}
 	SourceEffectReply Perform(const SourceEffectRequest &request) override
 	{
 		const auto &known = proof_.synchronous_callee;
@@ -434,6 +450,7 @@ SourceEffectReply ReplaySynchronousWrapper(const SourceEffectRequest &request, c
 	frame.call_rva = known.call_rva;
 	frame.entry_rva = proof.callee_rva;
 	frame.stack_offset = known.stack_offset;
+	frame.arguments = known.call_arguments;
 	std::vector<Win64CallFrame> frames{frame};
 	auto wrapper = SourceCallInput(input, callee_base, proof.callee_rva, shape, request);
 	wrapper.call_bindings = &bindings;
@@ -564,6 +581,12 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 			Require(argument.stack_offset >= 32 && (argument.stack_offset & 7) == 0 &&
 				uint64_t(argument.stack_offset) + argument.width / 8 <= target->shape.outgoing_bytes,
 				"A Win64 stack argument is outside the proved outgoing area");
+			if (proof->id == "compiler-pdb/win64-synchronous-callback") {
+				const auto index = request.arguments.size();
+				Require(index < layout->arguments.size() &&
+					layout->arguments[index].machine_write_width == argument.width,
+					"The synchronous stack argument lacks an original write of its declared width", unmodeled);
+			}
 			const auto address = CheckedAddress(request.caller_stack, argument.stack_offset, "A Win64 stack argument address overflows");
 			Require(environment_.InspectCallStack(address, argument.width, bits) && bits.bits == argument.width,
 				"The environment cannot inspect the proved outgoing stack argument", unmodeled);
