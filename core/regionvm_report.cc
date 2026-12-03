@@ -637,7 +637,10 @@ std::string SourceLiftJson(const BuildResult &result, const std::string &id)
 		text += ",\"values\":";
 		AppendArray(text, region.values, [](std::string &entry, const SourceValue &value) {
 			entry += "{\"kind\":" + std::to_string(static_cast<unsigned>(value.kind)) + ",\"bits\":" + std::to_string(value.bits) +
-				",\"operation\":" + std::to_string(static_cast<unsigned>(value.operation)) + ",\"immediate\":" + JsonString(std::to_string(value.immediate)) +
+				",\"operation\":" + std::to_string(static_cast<unsigned>(value.operation));
+			if (value.operation == SourceOp::RestoredStackPointer)
+				entry += ",\"operation_name\":\"RestoredStackPointer\"";
+			entry += ",\"immediate\":" + JsonString(std::to_string(value.immediate)) +
 				",\"block\":" + SourceIdJson(value.point.block) + ",\"position\":" + std::to_string(value.point.position) + ",\"operands\":";
 			AppendSourceIds(entry, value.operands);
 			entry += '}';
@@ -652,12 +655,18 @@ std::string SourceLiftJson(const BuildResult &result, const std::string &id)
 		});
 		if (!region.local_catches.empty()) {
 			std::map<uint32_t, SourceBlockId> blocks;
+			std::map<uint32_t, uint32_t> unique_callee_call;
+			for (const auto &call : region.private_unwind_calls) {
+				const auto item = unique_callee_call.emplace(call.second.callee_rva, call.first);
+				if (!item.second)
+					item.first->second = 0;
+			}
 			for (const auto &block : region.blocks) {
 				if (!block.origin.substep)
 					blocks.emplace(block.origin.instruction_rva, block.id);
 			}
 			text += ",\"local_catches\":";
-			AppendArray(text, region.local_catches, [&region, &blocks](std::string &entry, const auto &item) {
+			AppendArray(text, region.local_catches, [&region, &blocks, &unique_callee_call](std::string &entry, const auto &item) {
 				const auto &edge = region.edges.at(item.first.index);
 				const auto &effect = region.effects.at(edge.effect.index);
 				const auto &witness = item.second.witness;
@@ -669,12 +678,26 @@ std::string SourceLiftJson(const BuildResult &result, const std::string &id)
 				if (witness.first_cleanup_rva)
 					entry += ",\"cleanup_entry_rva\":" + std::to_string(witness.first_cleanup_rva) +
 						",\"cleanup_entry_block\":" + SourceIdJson(edge.to.block) + ",\"abnormal_termination\":true";
-				if (witness.private_call_rva)
-					entry += ",\"private_call_rva\":" + std::to_string(witness.private_call_rva) +
-						",\"private_continuation_rva\":" + std::to_string(witness.private_continuation_rva) +
-						",\"callee_rva\":" + std::to_string(witness.callee_rva) +
+				if (witness.callee_rva) {
+					entry += ",\"callee_rva\":" + std::to_string(witness.callee_rva) +
 						",\"callee_stack_bytes_at_fault\":" + std::to_string(witness.callee_stack_bytes);
+					const auto found = unique_callee_call.find(witness.callee_rva);
+					if (found != unique_callee_call.end() && found->second &&
+						region.private_unwind_calls.at(found->second).caller_rva == witness.function_rva) {
+						entry += ",\"private_call_rva\":" + std::to_string(found->second) + ",\"private_continuation_rva\":" +
+							std::to_string(region.private_unwind_calls.at(found->second).continuation_rva);
+					}
+				}
 				entry += '}';
+			});
+		}
+		if (!region.private_unwind_calls.empty()) {
+			text += ",\"private_unwind_calls\":";
+			AppendArray(text, region.private_unwind_calls, [](std::string &entry, const auto &item) {
+				const auto &call = item.second;
+				entry += "{\"call_rva\":" + std::to_string(item.first) + ",\"caller_rva\":" + std::to_string(call.caller_rva) +
+					",\"callee_rva\":" + std::to_string(call.callee_rva) + ",\"continuation_rva\":" + std::to_string(call.continuation_rva) +
+					",\"caller_frame_bytes\":" + std::to_string(call.caller_frame_bytes) + "}";
 			});
 		}
 		if (!region.local_cleanups.empty()) {

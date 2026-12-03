@@ -1285,6 +1285,10 @@ bool RecordReachablePhases(const SourceRegionIR &source, const RegionCandidate &
 
 bool PlanRegionCandidates(const SourceRegionIR &source, std::vector<RegionCandidate> &candidates, ProjectError &error)
 {
+	if (!source.private_unwind_calls.empty())
+		return project_xml::Fail(error, SourceLocation(), "unsupported-backend-private-unwind",
+			"RegionVM output cannot restore an active private Win64 exception chain",
+			"Region=" + source.region_id + ", RVA=" + project_xml::FormatRva(source.private_unwind_calls.begin()->first));
 	std::vector<bool> required;
 	if (source.blocks.empty() || !SourceBoundaries(source, required))
 		return project_xml::Fail(error, SourceLocation(), "invalid-rewrite-source", "The frozen source graph has inconsistent original blocks or edges", source.region_id);

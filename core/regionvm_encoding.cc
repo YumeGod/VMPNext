@@ -229,6 +229,8 @@ std::vector<StateBit> BuildLogicalBits(const SourceRegionIR &source, std::vector
 		if (!port.value.valid() || port.value.index >= source.values.size() || port.value == previous)
 			throw std::runtime_error("A live encoding port is absent or repeated in the source region");
 		const SourceValue &value = source.values[port.value.index];
+		if (value.operation == SourceOp::RestoredStackPointer)
+			throw std::runtime_error("A restored source stack pointer is available only on verified fault dispatch");
 		if (value.kind != SourceValueKind::Bits || !value.bits || value.bits > 128)
 			throw std::runtime_error("A live encoding port has no supported bit-vector width");
 		AppendStateBits(bits, StateBitKind::Value, value.bits, port.value);

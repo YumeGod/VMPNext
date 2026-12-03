@@ -1,5 +1,6 @@
 #include "precompiled.h"
 #include "regionvm_reference.h"
+#include "regionvm_project_xml.h"
 #include "regionvm_reviewed_contracts.h"
 
 #include <algorithm>
@@ -25,7 +26,7 @@ uint16_t ScalarXmmWidth(InterfaceType type)
 }
 
 struct ExecutionError : public std::runtime_error {
-	ExecutionError(SourceExecutionStatus status, const char *detail) : std::runtime_error(detail), status(status) {}
+	ExecutionError(SourceExecutionStatus status, const std::string &detail) : std::runtime_error(detail), status(status) {}
 	SourceExecutionStatus status;
 };
 
@@ -91,7 +92,7 @@ private:
 	SourceEdgeId Step(const SourceBlock &block, SourceEdgeId incoming);
 	SourceEdgeId Perform(const SourceEffect &effect, const SourceBlock &block);
 	void EnterLocalCatch(const SourceEffect &effect, const SourceEdge &edge);
-	void UnwindPrivateFrame(const SourceCatchTransfer &transfer, const SourceBlock &fault);
+	void UnwindPrivateFrames(const SourceCatchTransfer &transfer, const SourceBlock &fault, SourceCaughtFault &caught);
 	SourceEdgeId PerformReviewedCall(const SourceEffect &effect);
 	SourceMachineState ReadState(const SourceState &state) const;
 	void ObserveTransition(const SourceEdge &edge);
@@ -172,6 +173,11 @@ void Execution::InstallPhi(const SourceBlock &block, SourceEdgeId incoming)
 			values_.at(outcome.token.index) = RuntimeValue();
 			for (const auto value : outcome.results)
 				values_.at(value.index) = RuntimeValue();
+			if (outcome.kind == SourceOutcome::Fault) {
+				const auto caught = region_.local_catches.find(outcome.edge);
+				if (caught != region_.local_catches.end() && caught->second.witness.callee_rva)
+					values_.at(caught->second.state.registers[4].index) = RuntimeValue();
+			}
 		}
 	}
 	for (const auto &update : updates)
@@ -817,44 +823,67 @@ bool MatchesFixedStack(const SourceRuntimeBits &entry, const SourceRuntimeBits &
 		entry.value >= bytes && current.value == entry.value - bytes;
 }
 
-void Execution::UnwindPrivateFrame(const SourceCatchTransfer &transfer, const SourceBlock &fault)
+void Execution::UnwindPrivateFrames(const SourceCatchTransfer &transfer, const SourceBlock &fault, SourceCaughtFault &caught)
 {
 	const auto &witness = transfer.witness;
-	Require(frames_.size() == 2 && frames_.front().rva == witness.function_rva && frames_.back().rva == witness.callee_rva &&
-		frames_.back().caller.valid(), "The original private CALL activation is absent at its source fault", SourceExecutionStatus::Unmodeled);
-	const auto &callee = frames_.back();
-	const auto &caller = region_.blocks.at(callee.caller.index);
-	const auto expected_return = CheckedAddress(input_.image_base, witness.private_continuation_rva, "The original private continuation overflows");
-	Require(caller.origin.instruction_rva == witness.private_call_rva && callee.destination == expected_return,
-		"The active private CALL does not identify the witnessed original continuation", SourceExecutionStatus::Unmodeled);
-	const auto &fault_stack = Read(fault.input.registers[4]).bits;
-	const auto &restored = Read(transfer.state.registers[4]).bits;
-	const auto &before_call = Read(caller.input.registers[4]).bits;
-	Require(MatchesFixedStack(callee.stack, fault_stack, witness.callee_stack_bytes) && MatchesFixedStack(restored, callee.stack, 8) &&
-		MatchesFixedStack(before_call, restored, 0), "Private Win64 unwind could not restore the exact caller stack pointer",
-		SourceExecutionStatus::Unmodeled);
-	SourceRuntimeBits saved_return;
-	// This is a dispatch witness, outside the original instruction effect stream.
-	Require(environment_.InspectCallStack(callee.stack.value, 64, saved_return) && saved_return.bits == 64 &&
-		saved_return.defined_mask == WidthMask(64) && saved_return.value == expected_return,
-		"The private return slot is unreadable, undefined, or no longer matches the original CALL continuation", SourceExecutionStatus::Unmodeled);
-	const auto same_port = [&](SourceValueId saved, SourceValueId actual) {
-		const auto &left = Read(saved).bits;
+	Require(frames_.size() > 1 && frames_.front().rva == witness.function_rva && frames_.back().rva == witness.callee_rva,
+		"The original private CALL chain is absent at its source fault", SourceExecutionStatus::Unmodeled);
+	Require(MatchesFixedStack(frames_.back().stack, Read(fault.input.registers[4]).bits, witness.callee_stack_bytes),
+		"The faulting callee stack pointer does not match its original fixed unwind frame", SourceExecutionStatus::Unmodeled);
+
+	const auto preserve_port = [&](SourceValueId caller, SourceValueId actual) {
+		const auto &left = Read(caller).bits;
 		const auto &right = Read(actual).bits;
 		Require(left.bits == right.bits && left.defined_mask == right.defined_mask && !((left.value ^ right.value) & left.defined_mask),
 			"Private Win64 unwind could not preserve an original nonvolatile machine port", SourceExecutionStatus::Unmodeled);
 	};
-	for (size_t i = 0; i < caller.input.registers.size(); ++i) {
-		if (IsWin64SourceNonvolatileGpr(i))
-			same_port(caller.input.registers[i], transfer.state.registers[i]);
-	}
-	if (region_.tracks_xmm) {
-		for (size_t i = 6; i < caller.input.xmm.size(); ++i) {
-			same_port(caller.input.xmm[i].low, transfer.state.xmm[i].low);
-			same_port(caller.input.xmm[i].high, transfer.state.xmm[i].high);
+	SourceRuntimeBits restored_stack;
+	for (size_t i = frames_.size() - 1; i > 0; --i) {
+		const auto &callee = frames_[i];
+		const auto &parent = frames_[i - 1];
+		Require(callee.caller.valid(), "The private unwind frame has no original CALL activation", SourceExecutionStatus::Unmodeled);
+		const auto &caller = region_.blocks.at(callee.caller.index);
+		const uint32_t call_site = caller.origin.instruction_rva;
+		const auto call = region_.private_unwind_calls.find(call_site);
+		Require(call != region_.private_unwind_calls.end() && call->second.caller_rva == parent.rva && call->second.callee_rva == callee.rva,
+			"The active private CALL chain contains an unwitnessed frame transition", SourceExecutionStatus::Unmodeled);
+		const auto &original = call->second;
+		const auto expected_return = CheckedAddress(input_.image_base, original.continuation_rva, "The original private continuation overflows");
+		Require(callee.destination == expected_return, "The active private CALL does not identify the original continuation",
+			SourceExecutionStatus::Unmodeled);
+		const auto &before_call = Read(caller.input.registers[4]).bits;
+		Require(MatchesFixedStack(before_call, callee.stack, 8) && MatchesFixedStack(parent.stack, before_call, original.caller_frame_bytes),
+			"Private Win64 unwind could not restore the original caller stack pointer", SourceExecutionStatus::Unmodeled);
+		SourceRuntimeBits saved_return;
+		// Unwind evidence is outside the original instruction effect stream.
+		if (!environment_.InspectCallStack(callee.stack.value, 64, saved_return) || saved_return.bits != 64 ||
+			saved_return.defined_mask != WidthMask(64) || saved_return.value != expected_return)
+			throw ExecutionError(SourceExecutionStatus::Unmodeled,
+				"The private return slot is unreadable, undefined, or no longer matches the original CALL continuation at " +
+				project_xml::FormatRva(call_site));
+		for (size_t reg = 0; reg < caller.input.registers.size(); ++reg) {
+			if (IsWin64SourceNonvolatileGpr(reg))
+				preserve_port(caller.input.registers[reg], transfer.state.registers[reg]);
 		}
+		if (region_.tracks_xmm) {
+			for (size_t reg = 6; reg < caller.input.xmm.size(); ++reg) {
+				preserve_port(caller.input.xmm[reg].low, transfer.state.xmm[reg].low);
+				preserve_port(caller.input.xmm[reg].high, transfer.state.xmm[reg].high);
+			}
+		}
+		restored_stack = before_call;
+		caught.private_frames.push_back({call_site, original.continuation_rva, callee.rva});
 	}
-	frames_.pop_back();
+	Require(MatchesFixedStack(frames_.front().stack, restored_stack, witness.frame_bytes),
+		"The restored Win64 stack does not match the original C handler's fixed frame", SourceExecutionStatus::Unmodeled);
+	const auto stack = transfer.state.registers[4];
+	const auto &definition = region_.values.at(stack.index);
+	Require(definition.operation == SourceOp::RestoredStackPointer && definition.point.block == fault.id,
+		"Private unwind requires the restored stack definition of its original fault block");
+	StoreBits(stack, restored_stack, SourceExecutionStatus::InvalidIR);
+	caught.private_call_rva = caught.private_frames.back().call_rva;
+	caught.private_continuation_rva = caught.private_frames.back().continuation_rva;
+	frames_.erase(std::next(frames_.begin()), frames_.end());
 }
 
 void Execution::EnterLocalCatch(const SourceEffect &effect, const SourceEdge &edge)
@@ -872,17 +901,21 @@ void Execution::EnterLocalCatch(const SourceEffect &effect, const SourceEdge &ed
 	Require(target_rva == target.origin.instruction_rva && !target.origin.substep && !pending_local_catch_.handler_rva &&
 		Read(transfer.state.token).token == effect_token_,
 		"Local C exception transfer disagrees with the original handler, stack pointer or effect token");
-	const auto &current_stack = Read(transfer.state.registers[4]).bits;
-	Require(witness.frame_bytes && MatchesFixedStack(frames_.front().stack, current_stack, witness.frame_bytes),
-		"The faulting source stack pointer does not match the proved fixed Win64 frame", SourceExecutionStatus::Unmodeled);
-	if (witness.private_call_rva) {
-		UnwindPrivateFrame(transfer, block);
+	SourceCaughtFault caught;
+	caught.origin = effect.origin;
+	caught.handler_rva = witness.handler_rva;
+	caught.scope_rva = witness.scope_rva;
+	caught.fault = effect.contract.fault;
+	caught.memory_fault = result_.effects.back().memory_fault;
+	if (witness.callee_rva) {
+		UnwindPrivateFrames(transfer, block, caught);
 	} else {
-		Require(frames_.size() == 1 && frames_.back().rva == witness.function_rva && transfer.state.registers[4] == block.input.registers[4],
-			"Local C exception replay has no witnessed unwind of the active call frame", SourceExecutionStatus::Unmodeled);
+		const auto &current_stack = Read(transfer.state.registers[4]).bits;
+		Require(frames_.size() == 1 && frames_.back().rva == witness.function_rva &&
+			transfer.state.registers[4] == block.input.registers[4] &&
+			MatchesFixedStack(frames_.front().stack, current_stack, witness.frame_bytes),
+			"Local C exception replay has no witnessed unwind of the active fixed frame", SourceExecutionStatus::Unmodeled);
 	}
-	const SourceCaughtFault caught{effect.origin, witness.handler_rva, witness.scope_rva, effect.contract.fault,
-		result_.effects.back().memory_fault, witness.private_call_rva, witness.private_continuation_rva};
 	if (witness.first_cleanup_rva) {
 		const auto &abnormal = Read(transfer.state.registers[1]).bits;
 		Require(transfer.state.registers[2] == transfer.state.registers[4],

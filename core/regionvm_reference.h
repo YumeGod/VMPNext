@@ -138,6 +138,12 @@ struct SourceTraceEffect {
 	bool exceptional_cleanup = false;
 };
 
+struct SourceUnwoundFrame {
+	uint32_t call_rva = 0;
+	uint32_t continuation_rva = 0;
+	uint32_t callee_rva = 0;
+};
+
 struct SourceCaughtFault {
 	SourceOrigin origin;
 	uint32_t handler_rva = 0;
@@ -146,6 +152,7 @@ struct SourceCaughtFault {
 	SourceMemoryFault memory_fault;
 	uint32_t private_call_rva = 0;
 	uint32_t private_continuation_rva = 0;
+	std::vector<SourceUnwoundFrame> private_frames;
 };
 
 struct SourceExecutionResult {

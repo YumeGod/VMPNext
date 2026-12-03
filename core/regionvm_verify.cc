@@ -102,6 +102,7 @@ struct Verification {
 	std::map<uint32_t, std::set<uint32_t>> call_returns;
 	std::set<uint32_t> catch_targets;
 	std::map<uint32_t, std::vector<const RegionControlEdge *>> cleanup_control;
+	std::set<SourceValueId> restored_stacks;
 	bool unbound = false;
 
 	Verification(const SourceRegionIR &ir, const RegionOwnershipPlan &ownership) : ir(ir), ownership(ownership) {}
@@ -118,7 +119,7 @@ struct Verification {
 	void CheckLocalCleanup(const SourceBlock &block) const;
 	void CheckIntegerDivide(const SourceEffect &effect) const;
 	bool IsMemoryShiftLoad(const SourceEffect &effect, const SourceBlock &block) const;
-	void CheckState(const SourceState &state) const;
+	void CheckState(const SourceState &state, bool unwind = false) const;
 	void CheckDominates(SourceValueId id, SourcePoint use, SourceValueKind kind, uint16_t width = 0) const;
 	void CheckReturnEdge(const SourceEdge &edge) const;
 	void CheckReachability() const;
@@ -127,16 +128,18 @@ struct Verification {
 void Verification::CheckDominates(SourceValueId id, SourcePoint use, SourceValueKind kind, uint16_t width) const
 {
 	const auto &value = ir.values.at(id.index);
+	Require(value.operation != SourceOp::RestoredStackPointer, "source-unwind-value", "A restored stack pointer is defined only on its source fault edge");
 	Require(value.kind == kind && (!width || value.bits == width), "source-value-width", "An operand has the wrong source type or width");
 	Require(value.point.block == use.block &&
 		(value.point.position < use.position || value.operation == SourceOp::Phi),
 		"source-value-dominance", "An SSA operand does not dominate its source use");
 }
 
-void Verification::CheckState(const SourceState &state) const
+void Verification::CheckState(const SourceState &state, bool unwind) const
 {
 	const auto same = [&](SourceValueId id, uint16_t bits) {
 		const auto &value = ir.values.at(id.index);
+		Require(unwind || value.operation != SourceOp::RestoredStackPointer, "source-unwind-value", "An ordinary machine state uses a fault-only stack pointer");
 		Require(value.bits == bits && value.kind == (bits ? SourceValueKind::Bits : SourceValueKind::EffectToken),
 			"source-state-width", "A machine register, flag or effect token has an invalid port width");
 	};
@@ -172,6 +175,9 @@ void Verification::CheckValue(const SourceValue &value, SourceValueId id) const
 	case SourceOp::EntryValue: case SourceOp::Phi: case SourceOp::EffectResult: case SourceOp::EffectToken:
 	case SourceOp::Constant: case SourceOp::Undefined:
 		typed = !count;
+		break;
+	case SourceOp::RestoredStackPointer:
+		typed = !count && value.bits == 64 && restored_stacks.count(id) != 0;
 		break;
 	case SourceOp::ImageAddress:
 		typed = !count && value.bits == 64;
@@ -509,20 +515,16 @@ void Verification::CheckLocalCatch(const SourceEffect &effect, const SourceEffec
 	Require(record.witness.function_rva == witness.function_rva && record.witness.handler_rva == witness.handler_rva &&
 		record.witness.scope_rva == witness.scope_rva && record.witness.frame_bytes == witness.frame_bytes &&
 		record.witness.first_cleanup_rva == witness.first_cleanup_rva && target.origin.instruction_rva == target_rva &&
-		record.witness.private_call_rva == witness.private_call_rva && record.witness.private_continuation_rva == witness.private_continuation_rva &&
 		record.witness.callee_rva == witness.callee_rva && record.witness.callee_stack_bytes == witness.callee_stack_bytes &&
 		!target.origin.substep && !block.origin.substep,
 		"source-catch-witness", "The original source scope, fixed frame or landing block disagrees with its ownership witness");
-	CheckState(record.state);
+	CheckState(record.state, witness.callee_rva != 0);
 	const auto stack = record.state.registers[4];
-	if (witness.private_call_rva) {
+	if (witness.callee_rva) {
 		const auto &restore = ir.values.at(stack.index);
-		Require(restore.operation == SourceOp::Add && restore.operands.size() == 2 && restore.operands[0] == block.input.registers[4],
-			"source-catch-stack", "The private unwind must restore RSP from the original callee frame");
-		const auto &distance = ir.values.at(restore.operands[1].index);
-		Require(distance.operation == SourceOp::Constant && distance.immediate == witness.callee_stack_bytes + 8,
-			"source-catch-stack", "The original unwind allocation and saved return slot must determine the caller RSP");
-		CheckDominates(stack, effect.point, SourceValueKind::Bits, 64);
+		Require(restore.operation == SourceOp::RestoredStackPointer && restore.point.block == block.id &&
+			restore.point.position < effect.point.position,
+			"source-catch-stack", "The private unwind must define its restored RSP on the original fault edge");
 	} else {
 		Require(stack == block.input.registers[4], "source-catch-stack", "A same-frame catch must preserve the original stack pointer");
 	}
@@ -533,7 +535,7 @@ void Verification::CheckLocalCatch(const SourceEffect &effect, const SourceEffec
 			Require(value == outcome.token, "source-catch-token", "A local handler lacks the original fault outcome's effect token");
 		else if (port.kind == MachinePort::Register && (port.index == 4 || (witness.first_cleanup_rva && port.index == 2)))
 			Require(value == stack, "source-catch-stack", "Local dispatch must use the original establisher frame");
-		else if (witness.private_call_rva && port.Nonvolatile())
+		else if (witness.callee_rva && port.Nonvolatile())
 			Require(value == port.Value(block.input), "source-catch-nonvolatile", "Private unwind must preserve the original nonvolatile ports");
 		else if (port.kind == MachinePort::Register && port.index == 1 && witness.first_cleanup_rva) {
 			const auto &insert = ir.values.at(value.index);
@@ -700,7 +702,9 @@ void Verification::CheckPhiBindings(const SourceBlock &block, const std::set<Sou
 			const auto &value = ir.values.at(operand.value.index);
 			Require(incoming.insert(operand.edge).second && definition.bits == value.bits && definition.kind == value.kind,
 				"source-phi-width", "A phi input has an incompatible width or a duplicate predecessor");
-			if (from.role != SourceEdgeRole::Entry && (from.role != SourceEdgeRole::LocalCatch || port.kind != MachinePort::Token))
+			const bool fault_result = from.role == SourceEdgeRole::LocalCatch &&
+				(port.kind == MachinePort::Token || value.operation == SourceOp::RestoredStackPointer);
+			if (from.role != SourceEdgeRole::Entry && !fault_result)
 				CheckDominates(operand.value, from.from, definition.kind, definition.bits);
 			const auto expected = port.Value(IncomingState(from));
 			if (operand.value != expected)
@@ -720,8 +724,22 @@ void Verification::CheckBlock(const SourceBlock &block)
 		owner->second.member_rvas == block.origin.member_rvas, "source-block-ownership", "Source block has inconsistent original ownership");
 	CheckState(block.input);
 	CheckState(block.output);
+	const auto proved_call = ir.private_unwind_calls.find(result.rva);
+	if (proved_call != ir.private_unwind_calls.end()) {
+		size_t calls = 0;
+		for (const auto id : block.outgoing) {
+			const auto &edge = ir.edges.at(id.index);
+			if (edge.role == SourceEdgeRole::PrivateCall) {
+				const auto &target = ir.blocks.at(edge.to.block.index);
+				Require(target.origin.instruction_rva == proved_call->second.callee_rva && !target.origin.substep,
+					"source-private-unwind-call", "An unwind CALL must enter its original private callee");
+				++calls;
+			}
+		}
+		Require(calls == 1, "source-private-unwind-call", "An unwind CALL must have one original private callee edge");
+	}
 	const auto unwind = ownership.local_catches.find(result.rva);
-	if (unwind != ownership.local_catches.end() && unwind->second.private_call_rva) {
+	if (unwind != ownership.local_catches.end() && unwind->second.callee_rva) {
 		ForMachinePort(block.output, ir.tracks_xmm, [&](MachinePort port) {
 			if (port.Nonvolatile() && port.Value(block.output) != port.Value(block.input))
 				throw InvalidSource("source-private-unwind-nonvolatile", "The private callee changes " + port.Name() + " without an admitted unwind restore");
@@ -733,6 +751,7 @@ void Verification::CheckBlock(const SourceBlock &block)
 	std::set<uint32_t> positions;
 	for (const auto id : block.values) {
 		const auto &value = ir.values.at(id.index);
+		Require(value.operation != SourceOp::RestoredStackPointer, "source-unwind-value", "Ordinary code cannot schedule a restored stack pointer");
 		Require(value.point.block == block.id && positions.insert(value.point.position).second,
 			"source-value-schedule", "A scheduled source value has a duplicate position or different owner");
 	}
@@ -779,9 +798,25 @@ void Verification::Check()
 		if (ownership.instructions.at(site.first).region_id == ir.region_id)
 			catch_targets.insert(site.second.handler_rva);
 	}
-	for (const auto &record : ir.local_catches)
+	for (const auto &record : ir.local_catches) {
 		Require(ir.edges.at(record.first.index).role == SourceEdgeRole::LocalCatch,
 			"source-catch-outcome", "A local catch state requires a local handler transfer");
+		if (record.second.witness.callee_rva)
+			Require(restored_stacks.insert(record.second.state.registers[4]).second,
+				"source-unwind-value", "Independent fault edges cannot share a restored stack definition");
+	}
+	size_t expected_calls = 0;
+	for (const auto &item : ownership.private_unwind_calls) {
+		if (ownership.instructions.at(item.first).region_id != ir.region_id)
+			continue;
+		++expected_calls;
+		const auto actual = ir.private_unwind_calls.find(item.first);
+		Require(actual != ir.private_unwind_calls.end() && actual->second.caller_rva == item.second.caller_rva &&
+			actual->second.callee_rva == item.second.callee_rva && actual->second.continuation_rva == item.second.continuation_rva &&
+			actual->second.caller_frame_bytes == item.second.caller_frame_bytes,
+			"source-private-unwind-call", "The unwind chain disagrees with an original private CALL or fixed frame");
+	}
+	Require(ir.private_unwind_calls.size() == expected_calls, "source-private-unwind-call", "The source region added an unproved unwind CALL");
 	std::map<uint32_t, uint32_t> continuations;
 	for (const auto &edge : ownership.edges) {
 		const auto cleanup = ownership.local_cleanups.find(edge.source.from_rva);

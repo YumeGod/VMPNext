@@ -575,62 +575,129 @@ bool OwnershipBuilder::ClaimCleanup(const LocalSourceCatch &witness, const std::
 
 bool OwnershipBuilder::ClaimPrivateUnwinds()
 {
-	std::set<uint32_t> children;
-	for (const auto &call_edge : plan_.edges) {
-		if (call_edge.kind != RegionEdgeKind::PrivateCall || call_edge.source.kind != SourceEdgeKind::DirectCall)
-			continue;
-		const auto &call = call_edge.source;
-		const auto scope = plan_.local_catches.find(call.from_rva);
-		if (scope == plan_.local_catches.end() || scope->second.private_call_rva)
-			continue;
-		const auto &parent = scope->second;
+	struct PendingCall {
+		const RegionControlEdge *edge;
+		uint32_t caller_rva;
+		LocalSourceCatch handler;
+	};
+	const auto same_handler = [](const LocalSourceCatch &left, const LocalSourceCatch &right) {
+		return left.function_rva == right.function_rva && left.scope_rva == right.scope_rva &&
+			left.handler_rva == right.handler_rva && left.first_cleanup_rva == right.first_cleanup_rva;
+	};
+
+	std::map<uint32_t, std::vector<const RegionControlEdge *>> classified;
+	std::deque<PendingCall> pending;
+	for (const auto &edge : plan_.edges) {
+		classified[edge.source.from_rva].push_back(&edge);
+		const auto scope = plan_.local_catches.find(edge.source.from_rva);
+		if (edge.kind == RegionEdgeKind::PrivateCall && scope != plan_.local_catches.end())
+			pending.push_back({&edge, scope->second.function_rva, scope->second});
+	}
+	std::map<uint32_t, LocalSourceCatch> admitted;
+	while (!pending.empty()) {
+		const auto next = pending.front();
+		pending.pop_front();
+		const auto &call = next.edge->source;
+		const auto *caller = FunctionRangeAt(source_, next.caller_rva);
 		const auto *callee = FunctionRangeAt(source_, call.target_rva);
-		const auto continuation = call.from_rva + static_cast<uint32_t>(source_.instructions.at(call.from_rva).bytes.size());
-		const auto resume = plan_.local_catches.find(continuation);
+		const uint32_t continuation = call.from_rva + static_cast<uint32_t>(source_.instructions.at(call.from_rva).bytes.size());
 		const auto &edges = outgoing_.at(call.from_rva);
-		if (resume == plan_.local_catches.end() || resume->second.function_rva != parent.function_rva ||
-			resume->second.scope_rva != parent.scope_rva || resume->second.first_cleanup_rva != parent.first_cleanup_rva ||
+		if (call.kind != SourceEdgeKind::DirectCall || !call.has_target || !caller || !caller->fixed_frame_bytes ||
+			call.from_rva < caller->prologue_end_rva || continuation >= caller->end_rva || !IsVerifiedEntry(source_, continuation) ||
 			std::count_if(edges.begin(), edges.end(), [&](const SourceControlEdge *edge) {
 				return edge->kind == SourceEdgeKind::CallContinuation && edge->has_target && edge->target_rva == continuation;
 			}) != 1)
-			return Fail("unmodeled-source-exception-frame", "A private CALL and its original continuation must be in the same C exception scope",
+			return Fail("unmodeled-source-exception-frame", "Private C unwind requires an original direct CALL and a continuation in its established frame",
 				call.from_rva, nullptr, &continuation);
-		if (!callee || !callee->fixed_frame_bytes || callee->unwind_flags || !children.insert(call.target_rva).second)
-			return Fail("unmodeled-source-exception-frame", "A private C unwind requires a single caller and one proved fixed callee frame without a language handler",
+		if (next.caller_rva == next.handler.function_rva) {
+			const auto resume = plan_.local_catches.find(continuation);
+			if (resume == plan_.local_catches.end() || !same_handler(resume->second, next.handler))
+				return Fail("unmodeled-source-exception-frame", "A private CALL and its continuation must share the original C exception scope",
+					call.from_rva, nullptr, &continuation);
+		}
+		if (!callee || !callee->fixed_frame_bytes || callee->unwind_flags)
+			return Fail("unmodeled-source-exception-frame", "Private C unwind requires a proved fixed callee frame without a language handler",
 				call.from_rva, nullptr, &call.target_rva);
+		plan_.private_unwind_calls.emplace(call.from_rva, PrivateUnwindCall{next.caller_rva, callee->begin_rva, continuation, caller->fixed_frame_bytes});
+		const auto claim = admitted.emplace(callee->begin_rva, next.handler);
+		if (!same_handler(claim.first->second, next.handler))
+			return Fail("unmodeled-source-exception-frame", "Direct callers reach this private frame with different C handlers or cleanup scopes",
+				call.from_rva, nullptr, &call.target_rva);
+		if (!claim.second)
+			continue;
 
 		const auto in_callee = [&](uint32_t rva) { return rva >= callee->begin_rva && rva < callee->end_rva; };
-		for (const auto &entry : public_entries_) {
-			if (in_callee(entry.first))
-				return Fail("unmodeled-source-exception-frame", "The private unwind callee has an independent public entry",
-					entry.first, nullptr, &call.from_rva);
-		}
-		for (const auto &edge : plan_.edges) {
-			const bool from_child = in_callee(edge.source.from_rva);
-			const bool to_child = HasCodeTarget(edge.source) && in_callee(edge.source.target_rva);
-			if (from_child && edge.kind == RegionEdgeKind::Return)
-				continue;
-			if ((from_child && (!to_child || edge.kind != RegionEdgeKind::PrivateControl)) ||
-				(to_child && !from_child && &edge != &call_edge))
-				return Fail("unmodeled-source-exception-frame", "The original private unwind callee has another frame transition",
-					edge.source.from_rva, nullptr, &call.from_rva);
-		}
+		const auto entry = public_entries_.lower_bound(callee->begin_rva);
+		if (entry != public_entries_.end() && in_callee(entry->first))
+			return Fail("unmodeled-source-exception-frame", "The private unwind callee has an independent public entry",
+				entry->first, nullptr, &call.from_rva);
+
 		const auto first = plan_.instructions.lower_bound(callee->begin_rva);
 		for (auto item = first; item != plan_.instructions.end() && in_callee(item->first); ++item) {
 			const uint32_t rva = item->first;
-			if (item->second.region_id != call_edge.source_region || item->second.member_rvas != std::vector<uint32_t>{callee->begin_rva})
+			if (item->second.region_id != next.edge->source_region || item->second.member_rvas != std::vector<uint32_t>{callee->begin_rva})
 				return Fail("unmodeled-source-exception-frame", "The callee does not have exclusive private ownership",
 					rva, nullptr, &call.from_rva);
-			const auto &outgoing = outgoing_.at(rva);
-			if (std::any_of(outgoing.begin(), outgoing.end(), [](const SourceControlEdge *edge) { return edge->kind == SourceEdgeKind::Return; }))
-				continue;
-			auto witness = parent;
-			witness.private_call_rva = call.from_rva;
-			witness.private_continuation_rva = continuation;
-			witness.callee_rva = callee->begin_rva;
-			witness.callee_stack_bytes = rva >= callee->prologue_end_rva ? callee->fixed_frame_bytes : 0;
-			plan_.local_catches.emplace(rva, witness);
+			bool returns = false;
+			for (const auto *edge : classified.at(rva)) {
+				if (edge->kind == RegionEdgeKind::Return) {
+					returns = true;
+				} else if (edge->kind == RegionEdgeKind::PrivateCall && edge->source.kind == SourceEdgeKind::DirectCall) {
+					pending.push_back({edge, callee->begin_rva, next.handler});
+				} else if (edge->kind != RegionEdgeKind::PrivateControl || !HasCodeTarget(edge->source) || !in_callee(edge->source.target_rva)) {
+					return Fail("unmodeled-source-exception-frame", "The original private unwind callee has another frame transition",
+						rva, nullptr, &call.from_rva);
+				}
+			}
+			if (!returns) {
+				auto witness = next.handler;
+				witness.callee_rva = callee->begin_rva;
+				witness.callee_stack_bytes = rva >= callee->prologue_end_rva ? callee->fixed_frame_bytes : 0;
+				plan_.local_catches.emplace(rva, witness);
+			}
 		}
+	}
+
+	for (const auto &frame : admitted) {
+		const auto *range = FunctionRangeAt(source_, frame.first);
+		const auto inside = [&](uint32_t rva) { return rva >= range->begin_rva && rva < range->end_rva; };
+		for (const auto &edge : plan_.edges) {
+			if (!HasCodeTarget(edge.source) || !inside(edge.source.target_rva) || inside(edge.source.from_rva))
+				continue;
+			const auto approved = plan_.private_unwind_calls.find(edge.source.from_rva);
+			if (edge.kind != RegionEdgeKind::PrivateCall || approved == plan_.private_unwind_calls.end() ||
+				approved->second.callee_rva != frame.first || edge.source.target_rva != frame.first)
+				return Fail("unmodeled-source-exception-frame", "A private unwind frame has an incoming transfer outside the proved CALL chain",
+					edge.source.from_rva, nullptr, &frame.first);
+		}
+	}
+
+	std::map<uint32_t, std::vector<uint32_t>> calls;
+	std::map<uint32_t, size_t> incoming;
+	for (const auto &entry : plan_.private_unwind_calls) {
+		const auto &call = entry.second;
+		calls[call.caller_rva].push_back(call.callee_rva);
+		incoming.emplace(call.caller_rva, 0);
+		++incoming[call.callee_rva];
+	}
+	std::deque<uint32_t> ready;
+	for (const auto &entry : incoming) {
+		if (!entry.second)
+			ready.push_back(entry.first);
+	}
+	size_t completed = 0;
+	while (!ready.empty()) {
+		const uint32_t caller = ready.front();
+		ready.pop_front();
+		++completed;
+		for (const uint32_t callee : calls[caller]) {
+			if (!--incoming.at(callee))
+				ready.push_back(callee);
+		}
+	}
+	if (completed != incoming.size()) {
+		const auto cycle = std::find_if(incoming.begin(), incoming.end(), [](const auto &entry) { return entry.second != 0; });
+		return Fail("unmodeled-source-exception-frame", "Recursive private Win64 C unwind is outside the admitted fixed-frame call chain", cycle->first);
 	}
 	return true;
 }

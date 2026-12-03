@@ -30,7 +30,7 @@ enum class SourceOp : uint8_t {
 	Slice, Insert, ZeroExtend, SignExtend, Add, Subtract, And, Or, Xor, Not,
 	MulLow, MulHighUnsigned, MulHighSigned, SignedMultiplyOverflow,
 	ShiftLeft, ShiftRight, ShiftArithmetic, Equal, Select, ArithmeticFlag, ShiftFlag,
-	DivideValid, DivideQuotient, DivideRemainder, RotateLeft, RotateRight, RotateFlag
+	DivideValid, DivideQuotient, DivideRemainder, RotateLeft, RotateRight, RotateFlag, RestoredStackPointer
 };
 
 enum class SourceArithmetic : uint8_t { Add, Subtract, Logic };
@@ -194,6 +194,7 @@ struct SourceRegionIR {
 	std::vector<SourceDiagnostic> diagnostics;
 	bool tracks_xmm = false;
 	std::map<SourceEdgeId, SourceCatchTransfer> local_catches;
+	std::map<uint32_t, PrivateUnwindCall> private_unwind_calls;
 	std::map<uint32_t, LocalSourceCleanup> local_cleanups;
 };
 

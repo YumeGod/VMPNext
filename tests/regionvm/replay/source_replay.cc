@@ -571,6 +571,11 @@ void PrintCase(const std::string &case_id, const SourceExecutionResult &result, 
 			else
 				std::cout << '-';
 		}
+		if (caught.private_frames.size() > 1) {
+			std::cout << ":frames";
+			for (const auto &frame : caught.private_frames)
+				std::cout << ':' << frame.call_rva << '/' << frame.continuation_rva;
+		}
 	}
 	std::cout << '\n';
 }

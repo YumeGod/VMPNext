@@ -344,6 +344,7 @@ bool EvaluateSourceValue(const SourceValue &node, const std::vector<SourceRuntim
 	case SourceOp::ImageAddress: return args.empty() && node.bits == 64 && done(dynamic_image_base + node.immediate, mask);
 	case SourceOp::EntryValue:
 	case SourceOp::Phi:
+	case SourceOp::RestoredStackPointer:
 	case SourceOp::EffectResult:
 	case SourceOp::EffectToken:
 		return false;
@@ -651,10 +652,11 @@ SourceState LiftBuilder::LocalCatchState(const LocalSourceCatch *fault)
 {
 	SourceState state;
 	const bool enters_cleanup = fault && fault->first_cleanup_rva;
-	const bool crosses_frame = fault && fault->private_call_rva;
+	const bool crosses_frame = fault && fault->callee_rva;
 	const bool preserve_nonvolatile = !fault || crosses_frame;
 	const auto rsp = block_->input.registers[regESP];
-	const auto parent_stack = crosses_frame ? Value(SourceOp::Add, 64, {rsp, Constant(64, fault->callee_stack_bytes + 8)}) : rsp;
+	// Private unwind materializes this value only after checking the active chain.
+	const auto parent_stack = crosses_frame ? Value(SourceOp::RestoredStackPointer, 64, {}, 0, SourceValueKind::Bits, false) : rsp;
 	for (size_t i = 0; i < state.registers.size(); ++i) {
 		if (i == regESP || (enters_cleanup && i == regEDX)) {
 			state.registers[i] = parent_stack;
@@ -919,6 +921,10 @@ void LiftBuilder::AddControl(SourceBlockId block, SourceEdgeRole role, SourceVal
 
 void LiftBuilder::BeginBlocks()
 {
+	for (const auto &call : ownership_.private_unwind_calls) {
+		if (ownership_.instructions.at(call.first).region_id == region_.region_id)
+			region_.private_unwind_calls.emplace(call);
+	}
 	for (const auto &owned : ownership_.instructions) {
 		if (owned.second.region_id != region_.region_id)
 			continue;

@@ -41,10 +41,15 @@ struct LocalSourceCatch {
 	uint32_t scope_rva = 0;
 	uint32_t frame_bytes = 0;
 	uint32_t first_cleanup_rva = 0;
-	uint32_t private_call_rva = 0;
-	uint32_t private_continuation_rva = 0;
 	uint32_t callee_rva = 0;
 	uint32_t callee_stack_bytes = 0;
+};
+
+struct PrivateUnwindCall {
+	uint32_t caller_rva = 0;
+	uint32_t callee_rva = 0;
+	uint32_t continuation_rva = 0;
+	uint32_t caller_frame_bytes = 0;
 };
 
 struct LocalSourceCleanup {
@@ -68,6 +73,7 @@ struct RegionOwnershipPlan {
 	std::vector<SourceDiagnostic> diagnostics;
 	// Source-only transfer witness indexed by the protected original instruction.
 	std::map<uint32_t, LocalSourceCatch> local_catches;
+	std::map<uint32_t, PrivateUnwindCall> private_unwind_calls;
 	std::map<uint32_t, LocalSourceCleanup> local_cleanups;
 };
 
