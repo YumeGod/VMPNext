@@ -393,11 +393,12 @@ int main(int argc, char **argv)
 		return RunAbiReplay(argc, argv);
 	const bool describe_returns = argc > 1 && std::string(argv[1]) == "--describe-returns";
 	const bool describe_graph = argc > 1 && std::string(argv[1]) == "--describe-source-graph";
+	const bool describe_control_loop = argc > 1 && std::string(argv[1]) == "--describe-control-loop-graph";
 	const bool private_replay_fixed = argc > 1 && std::string(argv[1]) == "--private-object";
 	const bool private_replay = private_replay_fixed || (argc > 1 && std::string(argv[1]) == "--private-object-fresh");
 	const bool predication_enabled = argc > 1 && std::string(argv[1]) == "--predication-enabled";
 	const bool predication_replay = predication_enabled || (argc > 1 && std::string(argv[1]) == "--predication-disabled");
-	const int input_index = describe_returns || describe_graph || private_replay || predication_replay ? 2 : 1;
+	const int input_index = describe_returns || describe_graph || describe_control_loop || private_replay || predication_replay ? 2 : 1;
 	PEFile image;
 	if (argc < input_index + 2 || image.Open(argv[input_index], foRead) != osSuccess || !image.arch_pe())
 		return 2;
@@ -436,8 +437,11 @@ int main(int argc, char **argv)
 		PrintLeafFrames(regions.front());
 		return 0;
 	}
-	if (describe_graph) {
-		if (verification.status != SourceVerificationStatus::VerifiedStructure || !PrintSourceProofGraph(source, regions.front())) {
+	if (describe_graph || describe_control_loop) {
+		// The loop proof checks the guarded private return alternatives against
+		// original caller slots. Export them without treating them as proved.
+		if ((!describe_control_loop && verification.status != SourceVerificationStatus::VerifiedStructure) ||
+			!PrintSourceProofGraph(source, regions.front())) {
 			std::cerr << "The proof requires one checked source function with original range and identities\n";
 			return 3;
 		}

@@ -9,6 +9,7 @@ import subprocess
 from functools import reduce
 from pathlib import Path
 
+import control_loop_obligations
 import recursion_obligations
 
 
@@ -265,12 +266,20 @@ def main():
         recursive_checks, recursive_identity, native_instructions = recursion_obligations.prepare(
             Obligation, args.business.resolve(), args.replay.resolve(), output)
         checks.extend(recursive_checks)
+        first_control_loop = len(checks)
+        control_loop_checks, control_loop_identity, control_loop_images = control_loop_obligations.prepare(
+            Obligation, args.business.resolve(), args.replay.resolve(), output, native_instructions)
+        checks.extend(control_loop_checks)
     rows = [solve(item, binary, SOLVER_OPTIONS, output) for item in checks]
     matches = all(row["expected"] == row["result"] for row in rows)
     recursive = {"status": "not_run", "reason": "original-recursive-business-inputs-absent"}
+    control_loop = {"status": "not_run", "reason": "original-counted-loop-business-inputs-absent"}
     if args.business:
-        recursive = recursion_obligations.record(output, recursive_identity, native_instructions, rows[first_recursive:])
-        matches = matches and recursive["status"] == "pass"
+        recursive = recursion_obligations.record(output, recursive_identity, native_instructions,
+                                                 rows[first_recursive:first_control_loop])
+        control_loop = control_loop_obligations.record(output, control_loop_identity, control_loop_images,
+                                                       rows[first_control_loop:], recursive)
+        matches = matches and recursive["status"] == "pass" and control_loop["status"] == "pass"
     report = {"profile": "Debug x64", "scope": "source-templates-and-fixture-control", "solver": version,
               "solver_sha256": digest(binary), "solver_package_sha256": lock["archive_sha256"],
               "dependency_lock_sha256": digest(lock_path),
@@ -284,12 +293,14 @@ def main():
                                      "Inductive preservation across arbitrary source and candidate loop iterations",
                                      "Whole-region source-to-candidate equivalence"]
               },
-              "recursion": recursive, "proof": rows, "matches": matches}
+              "recursion": recursive, "control_loop": control_loop, "proof": rows, "matches": matches}
     (output / "proof.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"RegionVM source obligations {sum(row['expected'] == row['result'] for row in rows)}/{len(rows)}")
     if args.business:
         print(f"RegionVM original recursion {recursive['status']}, {recursive['obligations']} obligations, "
               f"{recursive['concrete_counterexamples']} concrete counterexamples")
+        print(f"RegionVM original counted loop {control_loop['status']}, {control_loop['obligations']} obligations, "
+              f"{control_loop['concrete_counterexamples']} concrete counterexamples")
     return int(not matches)
 
 

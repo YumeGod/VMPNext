@@ -87,7 +87,7 @@
       "implementation": ["core/regionvm_source_ir.cc", "core/regionvm_call_binding.cc", "core/regionvm_reference.cc"],
       "positive_tests": ["tests/regionvm/replay/verify_reviewed_abi.py"],
       "negative_tests": ["tests/regionvm/fixtures/stack-borrow/contract.json"],
-      "source_analysis_evidence": ["tmp/regionvm/source-reference-integrated-main/evidence.json", "tmp/regionvm/original-recursion-proof-main-unit-command/independent-recursion-review.json"],
+      "source_analysis_evidence": ["tmp/regionvm/source-reference-integrated-main/evidence.json", "tmp/regionvm/original-recursion-proof-main-unit-command/independent-recursion-review.json", "tmp/regionvm/original-control-loop-main-unit-command/independent-loop-review/review.json", "tmp/regionvm/original-control-loop-main-native/evidence.json"],
       "product_evidence": []
     },
     {

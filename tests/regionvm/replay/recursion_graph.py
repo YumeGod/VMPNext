@@ -13,6 +13,7 @@ from run_fixture import PeBytes
 INVALID = 0xffffffff
 RAX, RCX, RDX, RSP, ZF, TOKEN = 0, 1, 2, 4, 16, 17
 ENTRY, DIRECT, TAKEN, NOT_TAKEN, CALL, RETURN, NORMAL, FAULT, EXIT = range(9)
+UNBOUND = 9
 MEMBER = "FixtureControlRecursive"
 
 
@@ -51,6 +52,14 @@ def truth(predicate):
 
 def is_zero(value, width):
     return op("=", value, bv(0, width))
+
+
+def unsigned_resize(term, prior, width):
+    if prior > width:
+        return op(f"(_ extract {width - 1} 0)", term)
+    if prior < width:
+        return op(f"(_ zero_extend {width - prior})", term)
+    return term
 
 
 @dataclass(frozen=True)
@@ -159,16 +168,16 @@ class Graph:
     def effect(self, identifier, kind):
         block = self.blocks[identifier]
         effects = [(key, value) for key, value in self.effects.items() if value[0] == identifier]
-        if kind not in ("call", "ret"):
+        if kind not in ("call", "ret", "push", "pop"):
             require(not effects and block[3][TOKEN] == block[4][TOKEN], "Unexpected memory effect in recursive arithmetic")
             return None
-        require(len(effects) == 1, "The original CALL or RET requires one source memory effect")
+        require(len(effects) == 1, "The original stack operation requires one source memory effect")
         [(effect, (owner, position, rva, operation, width, alignment, order, reads, writes, write_access, may_fault,
                    fault_kind, address, token, *arguments))] = effects
-        load = kind == "ret"
+        load = kind in ("ret", "pop")
         require(rva == block[0] and operation == int(not load) and
                 (width, alignment, order, reads, writes, write_access, may_fault, fault_kind) == (64, 1, 0, load, not load, not load, 1, 1) and
-                token == block[3][TOKEN] and len(arguments) == int(not load), "Source CALL/RET memory contract mismatch")
+                token == block[3][TOKEN] and len(arguments) == int(not load), "Source stack memory contract mismatch")
         require({key for key in self.outcomes if key[0] == effect} == {(effect, 0), (effect, 1)}, "Unexpected source memory outcomes")
         condition, next_token, normal, *values = self.outcomes[effect, 0]
         fault_condition, _, fault_edge = self.outcomes[effect, 1]
@@ -176,10 +185,10 @@ class Graph:
         require(condition == fault_condition == INVALID and next_token == block[4][TOKEN] and
                 len(values) == int(load) and self.edges[normal] == (owner, position, owner, INVALID, position + 1, NORMAL, INVALID, effect) and
                 self.edges[fault_edge] == (owner, position, INVALID, target, 0, FAULT, INVALID, effect) and
-                self.exits[target][0] == 1, "Source memory outcome does not certify a normal aligned CALL/RET")
+                self.exits[target][0] == 1, "Source stack memory outcome mismatch")
         return address, (values[0] if load else None), (arguments[0] if arguments else None)
 
-    def local(self, instruction, inputs, loaded):
+    def local(self, instruction, inputs, loaded, *, keyed_edges=False):
         identifier = self.by_rva[instruction.rva]
         block = self.blocks[identifier]
         terms = dict(zip(block[3][:TOKEN], inputs, strict=True))
@@ -198,7 +207,7 @@ class Graph:
                 result = op(f"(_ extract {immediate + width - 1} {immediate})", expr(operands[0]))
             elif operation == 9:
                 prior = self.values[operands[0]][1]
-                result = op(f"(_ zero_extend {width - prior})", expr(operands[0])) if prior != width else expr(operands[0])
+                result = unsigned_resize(expr(operands[0]), prior, width)
             elif operation in (11, 12):
                 left, right, *carry = operands
                 operator = "bvadd" if operation == 11 else "bvsub"
@@ -210,18 +219,35 @@ class Graph:
                 result = truth(op("=", *map(expr, operands)))
             elif operation == 26 and immediate & 0xff == 3:
                 result = truth(is_zero(expr(operands[2]), self.values[operands[2]][1]))
+            elif operation in (21, 31):
+                left, count = operands
+                require(width in (32, 64), "Unexpected projected shift width")
+                amount = op("bvand", unsigned_resize(expr(count), self.values[count][1], width), bv(width - 1, width))
+                result = op("bvshl", expr(left), amount)
+                if operation == 31:
+                    result = op("bvor", result, op("bvlshr", expr(left), sub(bv(width, width), amount)))
+            elif operation == 27 and immediate == (21 << 8) | 3:
+                original, count, shifted, incoming = operands
+                width = self.values[original][1]
+                require(width in (32, 64), "Unexpected projected shift flag width")
+                amount = op("bvand", unsigned_resize(expr(count), self.values[count][1], width), bv(width - 1, width))
+                result = op("ite", is_zero(amount, width), expr(incoming), truth(is_zero(expr(shifted), width)))
             else:
-                operators = {13: "bvand", 14: "bvor", 16: "bvnot"}
+                operators = {13: "bvand", 14: "bvor", 15: "bvxor", 16: "bvnot", 17: "bvmul"}
                 require(operation in operators, f"Unsupported projected source expression {operation}")
                 result = op(operators[operation], *map(expr, operands))
             terms[value] = result
             return result
 
         state = tuple(expr(value) for value in block[4][:TOKEN])
-        guards = {row[5]: (expr(row[6]) if row[6] != INVALID else "#b1") for row in self.main_edges(identifier).values()}
-        external = next((row[3] for row in self.main_edges(identifier).values() if row[5] == EXIT), None)
+        edges = self.main_edges(identifier)
+        guards = {(edge if keyed_edges else row[5]): (expr(row[6]) if row[6] != INVALID else "#b1")
+                  for edge, row in edges.items()}
+        external = next((row[3] for row in edges.values() if row[5] == EXIT or (keyed_edges and row[5] == UNBOUND)), None)
         if external is not None:
-            require(self.exits[external][0] == 0 and self.exits[external][2:] == block[4], "Incorrect original normal return exit")
+            expected_exit = 4 if any(row[5] == UNBOUND for row in edges.values()) else 0
+            require(self.exits[external][0] == expected_exit and self.exits[external][2:] == block[4],
+                    "Incorrect original return exit")
         return state, guards, expr(effect[0]) if effect else None, expr(effect[2]) if effect and effect[2] is not None else None, (
             expr(self.exits[external][1]) if external is not None else None)
 
