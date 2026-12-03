@@ -293,6 +293,8 @@ bool NormalizeWin64Signature(const InterfaceSignature &signature, const CallSite
 		if (!slot.width || (index < fixed && (argument.type != signature.arguments[index].type ||
 			argument.callback != signature.arguments[index].callback)) || (index >= fixed && (slot.width < 32 || argument.type == InterfaceType::F32)))
 			return Fail(error, argument.location, "unsupported-call-shape", "CallSite has a mismatched or unpromoted argument", selector);
+		if (slot.type == InterfaceType::FunctionPointer)
+			slot.callback_descriptor_id = index < fixed ? signature.arguments[index].callback : argument.callback;
 		const size_t position = normalized.arguments.size();
 		if (position < 4) {
 			slot.register_index = static_cast<uint8_t>(position);
@@ -304,7 +306,7 @@ bool NormalizeWin64Signature(const InterfaceSignature &signature, const CallSite
 			slot.location = Win64ArgumentLocation::StackSlot;
 			slot.stack_offset = static_cast<uint32_t>(position * 8);
 		}
-		normalized.arguments.push_back(slot);
+		normalized.arguments.push_back(std::move(slot));
 	}
 	shape = std::move(normalized);
 	return true;

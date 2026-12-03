@@ -17,6 +17,7 @@ struct Win64Argument {
 	uint32_t stack_offset = 0;
 	bool duplicate_to_integer_register = false;
 	bool hidden_return_buffer = false;
+	std::string callback_descriptor_id;
 };
 
 struct Win64CallShape {

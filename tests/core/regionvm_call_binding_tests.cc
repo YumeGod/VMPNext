@@ -81,10 +81,12 @@ TEST(RegionVMCallBindingTest, NormalizesShadowSpaceStackAndDuplicateVariadicVect
 	signature.fixed_count = 1;
 	signature.returns = InterfaceType::Pointer;
 	signature.sret_bytes = 24;
-	signature.arguments = {Argument(InterfaceType::U32)};
+	signature.arguments = {Argument(InterfaceType::FunctionPointer)};
+	signature.arguments.front().callback = "fixed-callback";
 	CallSite site;
-	site.arguments = {Argument(InterfaceType::U32), Argument(InterfaceType::F64),
-		Argument(InterfaceType::U64), Argument(InterfaceType::I32), Argument(InterfaceType::Pointer)};
+	site.arguments = {signature.arguments.front(), Argument(InterfaceType::F64),
+		Argument(InterfaceType::U64), Argument(InterfaceType::I32), Argument(InterfaceType::FunctionPointer)};
+	site.arguments.back().callback = "variadic-callback";
 	Win64CallShape shape;
 	ProjectError error;
 	ASSERT_TRUE(NormalizeWin64Signature(signature, &site, shape, error)) << error.reason;
@@ -93,13 +95,16 @@ TEST(RegionVMCallBindingTest, NormalizesShadowSpaceStackAndDuplicateVariadicVect
 	EXPECT_EQ(64u, shape.return_width);
 	ASSERT_EQ(6u, shape.arguments.size());
 	EXPECT_TRUE(shape.arguments[0].hidden_return_buffer);
+	EXPECT_TRUE(shape.arguments[0].callback_descriptor_id.empty());
 	EXPECT_EQ(1u, shape.arguments[1].register_index);
+	EXPECT_EQ("fixed-callback", shape.arguments[1].callback_descriptor_id);
 	EXPECT_EQ(Win64ArgumentLocation::VectorRegister, shape.arguments[2].location);
 	EXPECT_EQ(2u, shape.arguments[2].register_index);
 	EXPECT_TRUE(shape.arguments[2].duplicate_to_integer_register);
 	EXPECT_EQ(Win64ArgumentLocation::StackSlot, shape.arguments[4].location);
 	EXPECT_EQ(32u, shape.arguments[4].stack_offset);
 	EXPECT_EQ(40u, shape.arguments[5].stack_offset);
+	EXPECT_EQ("variadic-callback", shape.arguments[5].callback_descriptor_id);
 	site.arguments[2] = Argument(InterfaceType::F32);
 	EXPECT_FALSE(NormalizeWin64Signature(signature, &site, shape, error));
 	EXPECT_EQ("unsupported-call-shape", error.reason);

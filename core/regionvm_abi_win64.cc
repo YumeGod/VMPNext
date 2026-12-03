@@ -890,7 +890,7 @@ bool CheckFrameArgument(const CallDescriptor &call, const BoundCallTarget &targe
 	}
 	if (slot.type == InterfaceType::FunctionPointer) {
 		const auto callback = std::find_if(bindings.callbacks.begin(), bindings.callbacks.end(), [&](const BoundCallback &entry) {
-			return argument && entry.descriptor_id == argument->callback && entry.entry_rva == actual.code_rva;
+			return entry.descriptor_id == slot.callback_descriptor_id && entry.entry_rva == actual.code_rva;
 		});
 		if (actual.origin != Win64ValueOrigin::PublicCodeAddress || callback == bindings.callbacks.end())
 			return Fail(error, call.location, "unproved-callback-target", "Original argument does not prove the declared callback address", selector);

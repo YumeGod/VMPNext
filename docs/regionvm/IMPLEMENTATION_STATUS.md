@@ -291,6 +291,8 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 ## 源语义与外部调用
 
+Win64 变参调用现保留 `CallSite/Arg` 指定的回调身份。实际 Debug DLL 中，两个调用分别用 RDX 和第 5 个实参的栈槽传回调。主仓 CLI 在这两处均核实了预期入口，改成同一 DLL 中的另一个入口时均报 `unproved-callback-target`。两个正确声明随后都在回调生命周期检查被拒绝。原生调用分别返回 20 和 89，主仓回放在 `tmp/regionvm/vararg-callback-main-focused-01/result.json`。
+
 主仓注册 Debug CLI 现能在源程序中定位两类不支持的操作。实测局部栈地址减去外部地址在原始 RVA `0x1061` 报 `stack-address-observed`，把返回槽当数据读取在 `0x1069` 报 `stack-return-address-observed`。旧的栈实参别名用例仍在调用处 `0x10aa` 报 `stack-outgoing-alias`。四个正常对照全部通过新增检查，包括返回前仍留有临时栈地址的 void 函数。七份旧输出字节与修改时间均保全。命令、原指令和报告在 `tmp/regionvm/registered-c03r-main-focused-01/evidence.json`。动态栈与其他未建模的地址观察仍待处理。
 
 主仓库候选 Debug 控制台 SHA-256 为 `db9857e6a5b6784c917339078a5e037b8e7784c38f465d3c38c0fca729c5842b`，大小 23,838,720 字节。用原始 DLL 检查所选 249 条指令、157 个具有外部可见后果的操作，208 项结构对账通过。运费和库存业务分别核对 35 和 65 条指令，逐项比对 900 和 1,725 个前驱状态绑定以及 20 和 47 个可能故障的位置。库存原始回边、私有调用及其返回地址均对上。两份业务仍以 `backend-not-ready` 退出。原始调用及报告保存在 `tmp/regionvm/source-semantics-main/` 和 `tmp/regionvm/source-semantics-main-business/`。
