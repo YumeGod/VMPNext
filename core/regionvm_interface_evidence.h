@@ -3,6 +3,7 @@
 
 #include "regionvm_abi_win64.h"
 #include "regionvm_pdb_signature.h"
+#include "regionvm_source_ir.h"
 
 #include <memory>
 
@@ -37,8 +38,12 @@ struct SRetCalleeEvidence {
 	bool confined_buffer_effects = false;
 };
 
-struct SynchronousCalleeEvidence {
+struct SynchronousBodyEvidence {
 	std::shared_ptr<const SourceRegionIR> source;
+	std::map<SourceEffectId, int64_t> stack_offsets;
+};
+
+struct SynchronousCalleeEvidence : SynchronousBodyEvidence {
 	uint32_t image_size = 0;
 	uint32_t call_rva = 0;
 	uint32_t continuation_rva = 0;
@@ -64,7 +69,7 @@ struct InterfaceEvidenceMatch {
 	std::vector<InterfaceArtifactDigest> fixture_references;
 };
 
-bool ProveScalarCallbackEntry(const SourceAnalysis &source, uint32_t entry_rva);
+SynchronousBodyEvidence InspectScalarCallbackEntry(const SourceAnalysis &source, uint32_t entry_rva);
 
 bool MatchInterfaceEvidence(const ProjectConfig &project, const std::string &project_directory,
 	const SourceAnalysis &source, const InterfaceBindingPlan &bindings, const std::vector<Win64CallFrame> &frames,

@@ -425,7 +425,10 @@ bool VerifySynchronousCallback(const ProjectConfig &project, IArchitecture &imag
 	InterfaceSignature callback_type;
 	std::string failure;
 	if (!caller || !pdb || !ReadWin64PdbSignature(*caller, pdb->resolved_path, pdb->sha256, callback->entry_rva, callback_type, failure) ||
-		!CompilerSignatureMatches(callback->shape, callback_type) || !ProveScalarCallbackEntry(source, callback->entry_rva))
+		!CompilerSignatureMatches(callback->shape, callback_type))
+		return false;
+	auto body = InspectScalarCallbackEntry(source, callback->entry_rva);
+	if (!body.source)
 		return false;
 	contract.id = "compiler-pdb/win64-synchronous-callback";
 	contract.version = 1;
@@ -442,6 +445,7 @@ bool VerifySynchronousCallback(const ProjectConfig &project, IArchitecture &imag
 	contract.callback_descriptor_id = id;
 	contract.callback_pdb_sha256 = pdb->sha256;
 	contract.synchronous_callee = callee->synchronous;
+	contract.synchronous_body = std::move(body);
 	contract.synchronous_callback = true;
 	contract.reviewed_effects = true;
 	return true;

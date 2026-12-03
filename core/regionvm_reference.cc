@@ -294,33 +294,50 @@ SourceRuntimeBits ScalarCallbackResult(const SourceExecutionInput &entry, const 
 	return {width, returned.value & mask, mask};
 }
 
-class SynchronousWrapperEnvironment : public SourceEnvironment {
+class SynchronousStackEnvironment : public SourceEnvironment {
 public:
-	SynchronousWrapperEnvironment(SourceEnvironment &parent, const SourceRegionIR &region, const SourceExecutionInput &input,
+	SynchronousStackEnvironment(SourceEnvironment &parent, const SynchronousBodyEvidence &body, uint64_t stack)
+		: parent_(parent), stack_(stack), body_(body) {}
+	SourceEffectReply Perform(const SourceEffectRequest &request) override
+	{
+		const auto offset = body_.stack_offsets.find(request.effect->id);
+		Require(!request.reviewed_call && request.has_address && offset != body_.stack_offsets.end() &&
+			request.address == BorrowAddress(stack_, offset->second),
+			"A synchronous source stack access differs from its proved frame slot", SourceExecutionStatus::Unmodeled);
+		return parent_.Perform(request);
+	}
+protected:
+	SourceEnvironment &parent_;
+	uint64_t stack_;
+private:
+	const SynchronousBodyEvidence &body_;
+};
+
+class SynchronousWrapperEnvironment : public SynchronousStackEnvironment {
+public:
+	SynchronousWrapperEnvironment(SourceEnvironment &parent, const SourceExecutionInput &input,
 		const VerifiedInterfaceContract &proof, uint16_t width, uint64_t stack, uint64_t inner_return,
 		SourceCallbackTrace &trace)
-		: parent_(parent), region_(region), input_(input), proof_(proof), width_(width), stack_(stack),
+		: SynchronousStackEnvironment(parent, proof.synchronous_callee, stack), input_(input), proof_(proof), width_(width),
 		inner_return_(inner_return), trace_(trace) {}
 	SourceEffectReply Perform(const SourceEffectRequest &request) override
 	{
 		const auto &known = proof_.synchronous_callee;
 		const uint64_t child_stack = BorrowAddress(stack_, known.stack_offset - 8);
 		if (!request.reviewed_call) {
-			Require(request.has_address && request.effect->contract.width == 64,
-				"The reviewed wrapper has an unexpected memory access", SourceExecutionStatus::Unmodeled);
-			if (request.effect->kind == SourceEffectKind::Load && request.address == stack_)
-				return parent_.Perform(request);
-			Require(request.effect->kind == SourceEffectKind::Store && request.address == child_stack &&
-				request.arguments.size() == 1 && request.arguments.front().bits == 64 &&
-				request.arguments.front().defined_mask == UINT64_MAX && request.arguments.front().value == inner_return_,
-				"The reviewed wrapper did not push the actual callback continuation", SourceExecutionStatus::Unmodeled);
-			return parent_.Perform(request);
+			if (request.effect->kind == SourceEffectKind::Store && request.effect->origin.instruction_rva == known.call_rva) {
+				Require(request.address == child_stack && request.arguments.size() == 1 && request.arguments.front().bits == 64 &&
+					request.arguments.front().defined_mask == UINT64_MAX && request.arguments.front().value == inner_return_,
+					"The reviewed wrapper did not push the actual callback continuation", SourceExecutionStatus::Unmodeled);
+			}
+			return SynchronousStackEnvironment::Perform(request);
 		}
 		Require(!trace_.entry_rva && request.effect->id.index == known.effect && request.callee_stack == child_stack &&
 			request.has_address && request.address == CheckedAddress(input_.image_base, proof_.callback_rva, "Callback address overflows"),
 			"The wrapper call differs from the proved synchronous callback", SourceExecutionStatus::Unmodeled);
 		const auto child = SourceCallInput(input_, input_.image_base, proof_.callback_rva, child_stack, request.arguments);
-		trace_.body = std::make_shared<SourceExecutionResult>(ExecuteSourceRegion(region_, child, parent_));
+		SynchronousStackEnvironment child_environment(parent_, proof_.synchronous_body, child_stack);
+		trace_.body = std::make_shared<SourceExecutionResult>(ExecuteSourceRegion(*proof_.synchronous_body.source, child, child_environment));
 		trace_.entry_rva = proof_.callback_rva;
 		trace_.callee_call_rva = known.call_rva;
 		trace_.callee_continuation_rva = known.continuation_rva;
@@ -333,12 +350,9 @@ public:
 		return reply;
 	}
 private:
-	SourceEnvironment &parent_;
-	const SourceRegionIR &region_;
 	const SourceExecutionInput &input_;
 	const VerifiedInterfaceContract &proof_;
 	uint16_t width_;
-	uint64_t stack_;
 	uint64_t inner_return_;
 	SourceCallbackTrace &trace_;
 };
@@ -354,7 +368,8 @@ SourceEffectReply ReplaySynchronousWrapper(const SourceEffectRequest &request, c
 			bound.entry_rva == proof.callback_rva && bound.lifetime == CallbackLifetime::Call;
 	});
 	Require(callback != original_bindings.callbacks.end() && request.has_address && proof.source_target_is_iat &&
-		proof.synchronous_callback && proof.reviewed_effects && proof.borrowed_stack.empty() && !proof.callee_sha256.empty(),
+		proof.synchronous_callback && proof.reviewed_effects && proof.synchronous_body.source &&
+		proof.borrowed_stack.empty() && !proof.callee_sha256.empty(),
 		"The source wrapper lacks its reviewed scalar callback binding", SourceExecutionStatus::Unmodeled);
 	const uint64_t slot = CheckedAddress(input.image_base, proof.iat_rva, "Callback wrapper IAT address overflows");
 	SourceImportMapping mapping;
@@ -392,7 +407,7 @@ SourceEffectReply ReplaySynchronousWrapper(const SourceEffectRequest &request, c
 	wrapper.call_bindings = &bindings;
 	wrapper.verified_calls = &contracts;
 	wrapper.call_frames = &frames;
-	SynchronousWrapperEnvironment child_environment(environment, region, input, proof, callback->shape.return_width,
+	SynchronousWrapperEnvironment child_environment(environment, input, proof, callback->shape.return_width,
 		request.callee_stack, inner_return, trace);
 	trace.wrapper = std::make_shared<SourceExecutionResult>(ExecuteSourceRegion(*known.source, wrapper, child_environment));
 	SourceEffectReply reply;

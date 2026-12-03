@@ -319,7 +319,7 @@ std::vector<InterfaceArtifactDigest> MatchReferences(const Json &references, con
 	return result;
 }
 
-struct SRetValueOrigin {
+struct ValueOrigin {
 	SourceValueId entry;
 	uint64_t offset = 0;
 	uint64_t number = 0;
@@ -329,7 +329,7 @@ struct SRetValueOrigin {
 	bool Is(SourceValueId value, uint64_t displacement = 0) const { return entry == value && offset == displacement; }
 };
 
-void MergeSRetValue(SRetValueOrigin &joined, const SRetValueOrigin &incoming)
+void MergeValueOrigin(ValueOrigin &joined, const ValueOrigin &incoming)
 {
 	if (!incoming.Is(joined.entry, joined.offset))
 		joined.entry = {};
@@ -337,35 +337,37 @@ void MergeSRetValue(SRetValueOrigin &joined, const SRetValueOrigin &incoming)
 	joined.depends_on_address |= incoming.depends_on_address;
 }
 
-struct SRetStackByte {
-	SRetValueOrigin value;
+struct StackByteOrigin {
+	ValueOrigin value;
 	uint16_t width = 0;
 	uint16_t index = 0;
 };
 
+using StackOrigins = std::map<int64_t, StackByteOrigin>;
+
 struct SRetXmmOrigin {
-	SRetValueOrigin low;
-	SRetValueOrigin high;
+	ValueOrigin low;
+	ValueOrigin high;
 };
 
 struct SRetState {
-	std::array<SRetValueOrigin, 16> registers;
-	std::array<SRetValueOrigin, static_cast<size_t>(SourceFlag::Count)> flags;
-	SRetValueOrigin rflags_rest;
+	std::array<ValueOrigin, 16> registers;
+	std::array<ValueOrigin, static_cast<size_t>(SourceFlag::Count)> flags;
+	ValueOrigin rflags_rest;
 	std::array<SRetXmmOrigin, 16> xmm;
-	std::map<int64_t, SRetStackByte> stack;
+	StackOrigins stack;
 };
 
 void MergeSRetState(SRetState &joined, const SRetState &incoming)
 {
 	for (size_t index = 0; index < joined.registers.size(); ++index)
-		MergeSRetValue(joined.registers[index], incoming.registers[index]);
+		MergeValueOrigin(joined.registers[index], incoming.registers[index]);
 	for (size_t index = 0; index < joined.flags.size(); ++index)
-		MergeSRetValue(joined.flags[index], incoming.flags[index]);
-	MergeSRetValue(joined.rflags_rest, incoming.rflags_rest);
+		MergeValueOrigin(joined.flags[index], incoming.flags[index]);
+	MergeValueOrigin(joined.rflags_rest, incoming.rflags_rest);
 	for (size_t index = 0; index < joined.xmm.size(); ++index) {
-		MergeSRetValue(joined.xmm[index].low, incoming.xmm[index].low);
-		MergeSRetValue(joined.xmm[index].high, incoming.xmm[index].high);
+		MergeValueOrigin(joined.xmm[index].low, incoming.xmm[index].low);
+		MergeValueOrigin(joined.xmm[index].high, incoming.xmm[index].high);
 	}
 	for (auto byte = joined.stack.begin(); byte != joined.stack.end();) {
 		const auto other = incoming.stack.find(byte->first);
@@ -374,40 +376,40 @@ void MergeSRetState(SRetState &joined, const SRetState &incoming)
 			continue;
 		}
 		auto &cell = byte->second;
-		MergeSRetValue(cell.value, other->second.value);
+		MergeValueOrigin(cell.value, other->second.value);
 		if (cell.width != other->second.width || cell.index != other->second.index)
 			cell.width = 0;
 		++byte;
 	}
 }
 
-int64_t SignedSRetOffset(uint64_t offset)
+int64_t SignedStackOffset(uint64_t offset)
 {
 	return offset <= INT64_MAX ? static_cast<int64_t>(offset) : -1 - static_cast<int64_t>(~offset);
 }
 
-bool SRetLocalRange(int64_t start, uint64_t bytes, int64_t rsp)
+bool LocalStackRange(int64_t start, uint64_t bytes, int64_t rsp)
 {
 	return start >= rsp && start < 0 && bytes <= uint64_t(0) - uint64_t(start);
 }
 
-bool SRetStackRange(int64_t start, uint64_t bytes, int64_t rsp)
+bool Win64OwnedStackRange(int64_t start, uint64_t bytes, int64_t rsp)
 {
 	// Home space belongs to the callee during the call. The return address and incoming stack arguments do not.
-	return SRetLocalRange(start, bytes, rsp) || (start >= 8 && start < 40 && bytes <= uint64_t(40 - start));
+	return LocalStackRange(start, bytes, rsp) || (start >= 8 && start < 40 && bytes <= uint64_t(40 - start));
 }
 
-bool ReadSRetStack(const SRetState &state, int64_t start, uint64_t bytes, SRetValueOrigin &value)
+bool ReadStackOrigin(const StackOrigins &stack, int64_t start, uint64_t bytes, ValueOrigin &value)
 {
-	auto byte = state.stack.lower_bound(start);
+	auto byte = stack.lower_bound(start);
 	for (uint64_t index = 0; index < bytes; ++index, ++byte) {
-		if (byte == state.stack.end() || byte->first != start + static_cast<int64_t>(index))
+		if (byte == stack.end() || byte->first != start + static_cast<int64_t>(index))
 			return false;
 		const auto &cell = byte->second;
 		if (index == 0)
 			value = cell.value;
 		else
-			MergeSRetValue(value, cell.value);
+			MergeValueOrigin(value, cell.value);
 		// A partial or overlapping access keeps the taint, but cannot reconstruct the complete stored value.
 		if (cell.width != bytes || cell.index != index) {
 			value.entry = {};
@@ -417,15 +419,21 @@ bool ReadSRetStack(const SRetState &state, int64_t start, uint64_t bytes, SRetVa
 	return true;
 }
 
-uint64_t SRetBitMask(uint16_t width)
+void WriteStackOrigin(StackOrigins &stack, int64_t start, uint16_t bytes, const ValueOrigin &value)
+{
+	for (uint16_t index = 0; index < bytes; ++index)
+		stack[start + index] = {value, bytes, index};
+}
+
+uint64_t OriginBitMask(uint16_t width)
 {
 	return width == 64 ? UINT64_MAX : (uint64_t(1) << width) - 1;
 }
 
-SRetValueOrigin EvaluateSRetValue(const SourceRegionIR &region, const SourceValue &node, const std::vector<SRetValueOrigin> &values)
+ValueOrigin EvaluateValueOrigin(const SourceRegionIR &region, const SourceValue &node, const std::vector<ValueOrigin> &values)
 {
 	const auto &inputs = node.operands;
-	SRetValueOrigin result;
+	ValueOrigin result;
 	result.depends_on_address = std::any_of(inputs.begin(), inputs.end(), [&](SourceValueId id) {
 		return values[id.index].depends_on_address;
 	});
@@ -448,14 +456,33 @@ SRetValueOrigin EvaluateSRetValue(const SourceRegionIR &region, const SourceValu
 		if (!value.constant)
 			return result;
 		const uint16_t width = region.values[id.index].bits;
-		arguments.emplace_back(width, value.number, SRetBitMask(width));
+		arguments.emplace_back(width, value.number, OriginBitMask(width));
 	}
 	SourceRuntimeBits calculated;
-	if (EvaluateSourceValue(node, arguments, 0, 0, calculated) && calculated.defined_mask == SRetBitMask(node.bits)) {
+	if (EvaluateSourceValue(node, arguments, 0, 0, calculated) && calculated.defined_mask == OriginBitMask(node.bits)) {
 		result.constant = true;
 		result.number = calculated.value;
 	}
 	return result;
+}
+
+template <typename VisitEffect>
+bool WalkSourceOrigins(const SourceRegionIR &region, const SourceBlock &block, std::vector<ValueOrigin> &values, VisitEffect visit_effect)
+{
+	size_t next_effect = 0;
+	for (const SourceValueId value : block.values) {
+		const auto &node = region.values[value.index];
+		while (next_effect < block.effects.size() && region.effects[block.effects[next_effect].index].point.position <= node.point.position) {
+			if (!visit_effect(region.effects[block.effects[next_effect++].index]))
+				return false;
+		}
+		values[value.index] = EvaluateValueOrigin(region, node, values);
+	}
+	while (next_effect < block.effects.size()) {
+		if (!visit_effect(region.effects[block.effects[next_effect++].index]))
+			return false;
+	}
+	return true;
 }
 
 class SRetCalleeTrace {
@@ -478,22 +505,22 @@ private:
 	const SourceValueId buffer_;
 	const SourceValueId stack_;
 	const uint32_t size_;
-	std::vector<SRetValueOrigin> values_;
+	std::vector<ValueOrigin> values_;
 	SRetCalleeEvidence result_;
 	uint32_t unproved_effect_ = 0;
 };
 
 void SRetCalleeTrace::Effect(const SourceInstruction &instruction, const SourceEffect &effect, int64_t rsp, SRetState &state)
 {
-	const auto address = effect.address.valid() ? values_[effect.address.index] : SRetValueOrigin();
+	const auto address = effect.address.valid() ? values_[effect.address.index] : ValueOrigin();
 	const uint16_t bytes = effect.contract.width / 8;
-	const int64_t start = SignedSRetOffset(address.offset);
+	const int64_t start = SignedStackOffset(address.offset);
 	const bool pushed = instruction.opcode == cmPush && bytes == 8 && rsp >= INT64_MIN + 8 && start == rsp - 8;
-	const bool on_stack = address.entry == stack_ && (pushed || SRetStackRange(start, bytes, rsp));
+	const bool on_stack = address.entry == stack_ && (pushed || Win64OwnedStackRange(start, bytes, rsp));
 	if (effect.kind == SourceEffectKind::Load) {
-		SRetValueOrigin loaded;
+		ValueOrigin loaded;
 		const bool original_return = instruction.opcode == cmRet && bytes == 8 && address.Is(stack_);
-		if (!original_return && (!on_stack || !ReadSRetStack(state, start, bytes, loaded))) {
+		if (!original_return && (!on_stack || !ReadStackOrigin(state.stack, start, bytes, loaded))) {
 			UnprovedEffect(instruction.rva);
 			loaded.depends_on_address = true;
 		}
@@ -506,8 +533,7 @@ void SRetCalleeTrace::Effect(const SourceInstruction &instruction, const SourceE
 	if (effect.kind == SourceEffectKind::Store && effect.arguments.size() == 1) {
 		const auto &written = values_[effect.arguments.front().index];
 		if (on_stack) {
-			for (uint16_t index = 0; index < bytes; ++index)
-				state.stack[start + index] = {written, bytes, index};
+			WriteStackOrigin(state.stack, start, bytes, written);
 			return;
 		}
 		if (address.entry == buffer_ && address.offset < size_ && bytes <= size_ - address.offset && !written.depends_on_address) {
@@ -535,9 +561,9 @@ bool SRetCalleeTrace::Copy(const SourceInstruction &instruction, int64_t rsp, SR
 	const uint32_t bytes = static_cast<uint32_t>(count.number * (width / 8));
 	auto &from = state.registers[regESI];
 	auto &to = state.registers[regEDI];
-	const int64_t offset = SignedSRetOffset(from.offset);
-	SRetValueOrigin copied;
-	if (from.entry != stack_ || !SRetLocalRange(offset, bytes, rsp) || !ReadSRetStack(state, offset, bytes, copied) ||
+	const int64_t offset = SignedStackOffset(from.offset);
+	ValueOrigin copied;
+	if (from.entry != stack_ || !LocalStackRange(offset, bytes, rsp) || !ReadStackOrigin(state.stack, offset, bytes, copied) ||
 		copied.depends_on_address || to.entry != buffer_ || to.offset >= size_ || bytes > size_ - to.offset)
 		return false;
 	result_.buffer_write_rvas.push_back(instruction.rva);
@@ -574,7 +600,7 @@ bool SRetCalleeTrace::Step(const SourceBlock &block, SRetState &state)
 {
 	const SourceInstruction &instruction = source_.instructions.at(block.origin.instruction_rva);
 	const auto &stack = state.registers[regESP];
-	const int64_t rsp = SignedSRetOffset(stack.offset);
+	const int64_t rsp = SignedStackOffset(stack.offset);
 	if (stack.entry != stack_ || rsp > 0)
 		return false;
 	// Source lifting represents REP as a virtual loop. Advance its native successor only after proving the whole copy.
@@ -591,15 +617,10 @@ bool SRetCalleeTrace::Step(const SourceBlock &block, SRetState &state)
 			values_[block.input.xmm[reg].high.index] = state.xmm[reg].high;
 		}
 	}
-	size_t next_effect = 0;
-	for (const SourceValueId value : block.values) {
-		const auto &node = region_.values[value.index];
-		while (next_effect < block.effects.size() && region_.effects[block.effects[next_effect].index].point.position <= node.point.position)
-			Effect(instruction, region_.effects[block.effects[next_effect++].index], rsp, state);
-		values_[value.index] = EvaluateSRetValue(region_, node, values_);
-	}
-	while (next_effect < block.effects.size())
-		Effect(instruction, region_.effects[block.effects[next_effect++].index], rsp, state);
+	WalkSourceOrigins(region_, block, values_, [&](const SourceEffect &effect) {
+		Effect(instruction, effect, rsp, state);
+		return true;
+	});
 	for (const SourceEdgeId edge_id : block.outgoing) {
 		const auto &edge = region_.edges[edge_id.index];
 		if (edge.guard.valid() && values_[edge.guard.index].depends_on_address)
@@ -619,9 +640,9 @@ bool SRetCalleeTrace::Step(const SourceBlock &block, SRetState &state)
 	if (instruction.opcode == cmRet)
 		return Return(block, state);
 	const auto &next_stack = state.registers[regESP];
-	if (next_stack.entry != stack_ || SignedSRetOffset(next_stack.offset) > 0)
+	if (next_stack.entry != stack_ || SignedStackOffset(next_stack.offset) > 0)
 		return false;
-	state.stack.erase(state.stack.begin(), state.stack.lower_bound(SignedSRetOffset(next_stack.offset)));
+	state.stack.erase(state.stack.begin(), state.stack.lower_bound(SignedStackOffset(next_stack.offset)));
 	return true;
 }
 
@@ -787,7 +808,8 @@ bool BuildSynchronousWrapper(const SourceAnalysis &source, uint32_t entry, Regio
 				return edge->kind == SourceEdgeKind::IndirectCall && !edge->has_target;
 			});
 			const auto &operand = instruction.operands[0];
-			if (!needs_callback || proof.call_rva || edges.size() != 2 || indirect == edges.end() || operand.native_kind != otRegistr ||
+			if (!needs_callback || proof.call_rva || edges.size() != 2 || indirect == edges.end() ||
+				(operand.native_kind != otRegistr && !(operand.native_kind & otMemory)) ||
 				operand.width != 64 || instruction.options & roFar)
 				return false;
 			proof.call_rva = pc;
@@ -801,7 +823,8 @@ bool BuildSynchronousWrapper(const SourceAnalysis &source, uint32_t entry, Regio
 	}
 }
 
-bool ProveSynchronousWrapper(const SourceRegionIR &region, const CompilerCallbackSignature *callback, SynchronousCalleeEvidence &proof)
+bool ProveSynchronousWrapper(const SourceAnalysis &source, const SourceRegionIR &region, const CompilerCallbackSignature *callback,
+	SynchronousCalleeEvidence &proof)
 {
 	const unsigned argument_registers[] = {regECX, regEDX, regR8, regR9};
 	const uint8_t nonvolatile[] = {regEBX, regEBP, regESI, regEDI, regR12, regR13, regR14, regR15};
@@ -809,7 +832,8 @@ bool ProveSynchronousWrapper(const SourceRegionIR &region, const CompilerCallbac
 	const SourceState &entry = region.entries.front().state;
 	const SourceValueId stack = entry.registers[regESP];
 	const SourceValueId function = callback ? entry.registers[argument_registers[callback->argument]] : SourceValueId();
-	std::vector<SRetValueOrigin> values(region.values.size());
+	std::vector<ValueOrigin> values(region.values.size());
+	StackOrigins slots;
 	for (SourceValueId reg : entry.registers) {
 		values[reg.index].entry = reg;
 		values[reg.index].depends_on_address = reg == function || reg == stack;
@@ -818,34 +842,26 @@ bool ProveSynchronousWrapper(const SourceRegionIR &region, const CompilerCallbac
 	const SourceEffect *push = nullptr;
 	bool normal_return = false;
 	for (const SourceBlock &block : region.blocks) {
+		const auto &instruction = source.instructions.at(block.origin.instruction_rva);
 		for (const SourcePhi &phi : block.phis) {
 			if (phi.incoming.size() != 1)
 				return false;
 			values[phi.value.index] = values[phi.incoming.front().value.index];
 		}
+		const auto &frame = values[block.input.registers[regESP].index];
+		const int64_t frame_offset = SignedStackOffset(frame.offset);
+		if (frame.entry != stack || frame_offset > 0)
+			return false;
 		const auto process_effect = [&](const SourceEffect &effect) {
 			if (!effect.address.valid())
 				return false;
 			const auto &address = values[effect.address.index];
-			if (callback && effect.kind == SourceEffectKind::Store && !push && effect.origin.instruction_rva == proof.call_rva &&
-				effect.contract.width == 64 && effect.arguments.size() == 1 && address.entry == stack) {
-				const auto &destination = region.values[effect.arguments.front().index];
-				if (destination.operation != SourceOp::ImageAddress || destination.immediate != proof.continuation_rva)
-					return false;
-				push = &effect;
-				return true;
-			}
-			if (effect.kind == SourceEffectKind::Load)
-				return effect.contract.width == 64 && address.Is(stack) &&
-					std::any_of(region.exits.begin(), region.exits.end(), [&](const SourceExit &exit) {
-						return exit.kind == SourceExitKind::Return && exit.origin.instruction_rva == effect.origin.instruction_rva;
-					});
 			if (!callback || effect.kind != SourceEffectKind::UnboundCall || effect.origin.instruction_rva != proof.call_rva || !push ||
 				proof.effect != uint32_t(-1) || !address.Is(function))
 				return false;
 			const auto &rsp = values[effect.call_state.registers[regESP].index];
 			const auto &df = values[effect.call_state.flags[direction].index];
-			const auto offset = SignedSRetOffset(rsp.offset);
+			const auto offset = SignedStackOffset(rsp.offset);
 			if (rsp.entry != stack || offset > -40 || offset < INT32_MIN || (offset + 8) % 16 || !df.constant || df.number ||
 				!values[push->address.index].Is(stack, rsp.offset - 8))
 				return false;
@@ -857,22 +873,62 @@ bool ProveSynchronousWrapper(const SourceRegionIR &region, const CompilerCallbac
 			values[block.output.flags[direction].index] = df;
 			for (uint8_t reg : nonvolatile)
 				values[block.output.registers[reg].index] = values[effect.call_state.registers[reg].index];
+			// The inner callee can overwrite its caller-provided home slots.
+			slots.erase(slots.lower_bound(offset), slots.lower_bound(offset + 32));
 			proof.stack_offset = offset;
 			proof.effect = effect.id.index;
 			return true;
 		};
-		size_t effect_index = 0;
-		for (const SourceValueId id : block.values) {
-			const auto &node = region.values[id.index];
-			while (effect_index < block.effects.size() && region.effects[block.effects[effect_index].index].point.position <= node.point.position) {
-				if (!process_effect(region.effects[block.effects[effect_index++].index]))
-					return false;
-			}
-			values[id.index] = EvaluateSRetValue(region, node, values);
-		}
-		while (effect_index < block.effects.size()) {
-			if (!process_effect(region.effects[block.effects[effect_index++].index]))
+		const auto process_memory = [&](const SourceEffect &effect) {
+			if (effect.kind == SourceEffectKind::UnboundCall)
+				return process_effect(effect);
+			if (!effect.address.valid() || values[effect.address.index].entry != stack)
 				return false;
+			const auto width = effect.contract.width;
+			const uint16_t bytes = width / 8;
+			if (!bytes || width > 64 || width % 8)
+				return false;
+			const int64_t offset = SignedStackOffset(values[effect.address.index].offset);
+			const bool owned = Win64OwnedStackRange(offset, bytes, frame_offset);
+			if (effect.kind == SourceEffectKind::Load) {
+				if (instruction.opcode == cmRet) {
+					if (offset || bytes != 8)
+						return false;
+				} else {
+					ValueOrigin loaded;
+					if (!owned || !ReadStackOrigin(slots, offset, bytes, loaded))
+						return false;
+					for (const auto &outcome : effect.outcomes) {
+						if (outcome.kind == SourceOutcome::Normal)
+							values[outcome.results.front().index] = loaded;
+					}
+				}
+			} else if (effect.kind == SourceEffectKind::Store && effect.arguments.size() == 1) {
+				if (instruction.opcode == cmCall) {
+					const auto &destination = region.values[effect.arguments.front().index];
+					if (!callback || push || bytes != 8 || destination.operation != SourceOp::ImageAddress ||
+						destination.immediate != proof.continuation_rva)
+						return false;
+					push = &effect;
+				} else {
+					const bool pushed = instruction.opcode == cmPush && bytes == 8 && frame_offset >= INT64_MIN + 8 && offset == frame_offset - 8;
+					if (!owned && !pushed)
+						return false;
+					WriteStackOrigin(slots, offset, bytes, values[effect.arguments.front().index]);
+				}
+			} else {
+				return false;
+			}
+			return proof.stack_offsets.emplace(effect.id, offset).second;
+		};
+		if (!WalkSourceOrigins(region, block, values, process_memory))
+			return false;
+		if (instruction.opcode != cmRet) {
+			const auto &next = values[block.output.registers[regESP].index];
+			const auto next_offset = SignedStackOffset(next.offset);
+			if (next.entry != stack || next_offset > 0)
+				return false;
+			slots.erase(slots.begin(), slots.lower_bound(next_offset));
 		}
 	}
 	for (const SourceExit &exit : region.exits) {
@@ -918,7 +974,7 @@ SynchronousCalleeEvidence InspectSynchronousCallee(PEArchitecture &image, const 
 		return proof;
 	if (!LiftSourceRegions(source, ownership, regions, error, SourceLiftMode::SynchronousCallback) || regions.size() != 1 ||
 		VerifySourceStructure(regions.front(), ownership).status == SourceVerificationStatus::InvalidStructure ||
-		!ProveSynchronousWrapper(regions.front(), &callback, proof))
+		!ProveSynchronousWrapper(source, regions.front(), &callback, proof))
 		return {};
 	proof.image_size = source.image_size;
 	proof.source = std::make_shared<SourceRegionIR>(std::move(regions.front()));
@@ -1098,16 +1154,18 @@ bool MatchDescriptorEvidence(const std::vector<EvidenceReference> &references, c
 
 } // namespace
 
-bool ProveScalarCallbackEntry(const SourceAnalysis &source, uint32_t entry_rva)
+SynchronousBodyEvidence InspectScalarCallbackEntry(const SourceAnalysis &source, uint32_t entry_rva)
 {
 	RegionOwnershipPlan ownership;
 	std::vector<SourceRegionIR> regions;
-	SynchronousCalleeEvidence unused;
+	SynchronousCalleeEvidence proof;
 	ProjectError error;
-	return BuildSynchronousWrapper(source, entry_rva, ownership, unused, false) &&
-		LiftSourceRegions(source, ownership, regions, error) && regions.size() == 1 &&
-		VerifySourceStructure(regions.front(), ownership).status == SourceVerificationStatus::VerifiedStructure &&
-		ProveSynchronousWrapper(regions.front(), nullptr, unused);
+	if (!BuildSynchronousWrapper(source, entry_rva, ownership, proof, false) ||
+		!LiftSourceRegions(source, ownership, regions, error) || regions.size() != 1 ||
+		VerifySourceStructure(regions.front(), ownership).status != SourceVerificationStatus::VerifiedStructure ||
+		!ProveSynchronousWrapper(source, regions.front(), nullptr, proof))
+		return {};
+	return {std::make_shared<SourceRegionIR>(std::move(regions.front())), std::move(proof.stack_offsets)};
 }
 
 bool MatchInterfaceEvidence(const ProjectConfig &project, const std::string &project_directory,

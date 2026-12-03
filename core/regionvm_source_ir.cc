@@ -1262,7 +1262,8 @@ void LiftBuilder::LiftCall()
 	});
 	const bool callback = mode_ == SourceLiftMode::SynchronousCallback && target != edges.end() &&
 		(*target)->kind == RegionEdgeKind::ExternalCall && (*target)->source.kind == SourceEdgeKind::IndirectCall &&
-		!(*target)->source.has_target && instruction_->operands[0].native_kind == otRegistr && instruction_->operands[0].width == 64;
+		!(*target)->source.has_target && instruction_->operands[0].width == 64 &&
+		(instruction_->operands[0].native_kind == otRegistr || (instruction_->operands[0].native_kind & otMemory));
 	RequireLift(target != edges.end() && ((*target)->source.has_target || callback) && call_continuations_.count(instruction_->rva),
 		"The call has no resolved source target and continuation");
 	const bool local = (*target)->kind == RegionEdgeKind::PrivateCall;
