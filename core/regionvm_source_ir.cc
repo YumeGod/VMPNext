@@ -650,9 +650,16 @@ SourceState LiftBuilder::NewState(SourceOp op)
 SourceState LiftBuilder::LocalCatchState(bool enters_cleanup)
 {
 	SourceState state;
-	for (size_t i = 0; i < state.registers.size(); ++i)
-		state.registers[i] = i == regESP || (enters_cleanup && i == regEBP) ?
-			block_->input.registers[regESP] : Value(SourceOp::Undefined, 64);
+	for (size_t i = 0; i < state.registers.size(); ++i) {
+		if (i == regESP || (enters_cleanup && (i == regEBP || i == regEDX))) {
+			state.registers[i] = block_->input.registers[regESP];
+		} else {
+			const auto unknown = Value(SourceOp::Undefined, 64);
+			// PTERMINATION_HANDLER takes a BOOLEAN in CL and the establisher
+			// frame in RDX. C dispatch invokes this funclet with TRUE.
+			state.registers[i] = enters_cleanup && i == regECX ? Value(SourceOp::Insert, 64, {unknown, Constant(8, 1)}) : unknown;
+		}
+	}
 	for (auto &flag : state.flags)
 		flag = Value(SourceOp::Undefined, 1);
 	state.rflags_rest = Value(SourceOp::Undefined, 64);
@@ -1563,9 +1570,10 @@ void LiftBuilder::BindTerminator()
 {
 	const uint32_t rva = instruction_->rva;
 	const auto cleanup = region_.local_cleanups.find(rva);
-	if (cleanup != region_.local_cleanups.end() && cleanup->second.exceptional) {
-		if (cleanup->second.last)
-			state_.registers[regEBP] = Value(SourceOp::Undefined, 64);
+	if (cleanup != region_.local_cleanups.end() && cleanup->second.last) {
+		const auto token = state_.token;
+		state_ = LocalCatchState(false);
+		state_.token = token;
 		AddControl(blocks_.at(cleanup->second.next_rva), SourceEdgeRole::CleanupContinuation);
 		return;
 	}
@@ -1683,7 +1691,9 @@ bool LiftBuilder::Build(ProjectError &error)
 			return_address_ = {};
 			unbound_call_ = {};
 			instruction_ = &source_.instructions.at(block.origin.instruction_rva);
-			LiftInstruction();
+			const auto cleanup = region_.local_cleanups.find(block.origin.instruction_rva);
+			if (cleanup == region_.local_cleanups.end() || !cleanup->second.last)
+				LiftInstruction();
 			BindTerminator();
 			block.output = state_;
 		}

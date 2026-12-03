@@ -92,6 +92,16 @@ struct SourceCleanupCopy {
 	uint32_t value = 0;
 };
 
+enum class SourceCleanupAccess { None, Read, Write };
+
+struct SourceCleanupStep {
+	uint32_t rva = 0;
+	uint32_t frame_offset = 0;
+	uint16_t width = 0;
+	SourceCleanupAccess access = SourceCleanupAccess::None;
+	bool completes = false;
+};
+
 struct SourceExceptionScope {
 	uint32_t begin_rva = 0;
 	uint32_t end_rva = 0;
@@ -101,6 +111,7 @@ struct SourceExceptionScope {
 	SourceExceptionScopeKind kind = SourceExceptionScopeKind::Filter;
 	bool constant_accept = false;
 	std::vector<SourceCleanupCopy> cleanup_copies;
+	std::vector<SourceCleanupStep> cleanup_body;
 };
 
 // Original unwind metadata with optional evidence for a fixed-frame local catch.

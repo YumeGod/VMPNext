@@ -1072,17 +1072,94 @@ uint64_t CleanupFrameOffset(const SourceOperand &operand)
 	return operand.native_kind & otValue ? operand.value : 0;
 }
 
+bool IsCleanupFrameOperand(const SourceOperand &address, uint8_t base, uint32_t frame_bytes)
+{
+	const auto kind = address.native_kind & ~otValue;
+	const bool single_register = (kind == (otMemory | otBaseRegistr) && address.base_reg == base) ||
+		(kind == (otMemory | otRegistr) && address.reg == base && !address.scale_shift);
+	const unsigned bytes = address.width / 8;
+	return single_register && address.address_width == 64 && !address.has_relocation &&
+		(address.width == 8 || address.width == 16 || address.width == 32 || address.width == 64) &&
+		bytes <= frame_bytes && CleanupFrameOffset(address) <= frame_bytes - bytes;
+}
+
 bool IsFrameCleanupStore(const SourceInstruction &instruction, uint8_t base, uint32_t frame_bytes)
 {
 	const auto &address = instruction.operands[0];
 	const auto &value = instruction.operands[1];
-	const auto kind = address.native_kind & ~otValue;
-	const bool single_register = (kind == (otMemory | otBaseRegistr) && address.base_reg == base) ||
-		(kind == (otMemory | otRegistr) && address.reg == base && !address.scale_shift);
 	return instruction.opcode == cmMov && instruction.segment != segFS && instruction.segment != segGS &&
-		single_register &&
-		address.address_width == 64 && address.width == 32 && !address.has_relocation && CleanupFrameOffset(address) <= frame_bytes - 4 &&
+		IsCleanupFrameOperand(address, base, frame_bytes) && address.width == 32 &&
 		value.native_kind == otValue && !value.has_relocation;
+}
+
+bool CleanupDataStep(const SourceInstruction &instruction, uint32_t frame_bytes, SourceCleanupStep &step)
+{
+	const auto opcode = instruction.opcode;
+	const bool moves = opcode == cmMov || opcode == cmMovzx || opcode == cmMovsx || opcode == cmMovsxd;
+	if (!moves && opcode != cmTest && opcode != cmCmp)
+		return false;
+	if (instruction.segment == segFS || instruction.segment == segGS || instruction.operands[2].native_kind)
+		return false;
+	for (unsigned i = 0; i < 2; ++i) {
+		const auto &operand = instruction.operands[i];
+		if (operand.native_kind & otMemory) {
+			if (step.width || !IsCleanupFrameOperand(operand, regEBP, frame_bytes))
+				return false;
+			step.access = moves && !i ? SourceCleanupAccess::Write : SourceCleanupAccess::Read;
+			step.width = operand.width;
+			step.frame_offset = static_cast<uint32_t>(CleanupFrameOffset(operand));
+		} else {
+			const bool gpr = operand.native_kind == otRegistr && operand.reg < 16 && operand.reg != regESP && operand.reg != regEBP;
+			const bool immediate = operand.native_kind == otValue && i;
+			if ((!gpr && !immediate) || operand.has_relocation)
+				return false;
+		}
+	}
+	return true;
+}
+
+bool ReadCleanupBody(const SourceAnalysis &analysis, uint32_t frame_bytes, uint32_t establish_rva,
+	const std::map<uint32_t, const SourceInstruction *> &instructions, std::vector<SourceCleanupStep> &body)
+{
+	std::map<uint32_t, std::vector<const SourceControlEdge *>> successors;
+	const uint32_t entry = instructions.begin()->first;
+	const uint32_t end = instructions.rbegin()->first;
+	for (const auto &edge : analysis.edges) {
+		const bool from_body = edge.from_rva >= entry && edge.from_rva < end && instructions.count(edge.from_rva);
+		const bool to_body = edge.has_target && instructions.count(edge.target_rva);
+		if (from_body) {
+			if (!to_body || edge.target_rva <= edge.from_rva)
+				return false;
+			successors[edge.from_rva].push_back(&edge);
+		} else if (to_body && (edge.from_rva != establish_rva || edge.target_rva != entry || edge.kind != SourceEdgeKind::Fallthrough)) {
+			return false;
+		}
+	}
+	for (const auto &root : analysis.roots) {
+		if ((root.external_ingress || root.function_entry) && instructions.count(root.rva))
+			return false;
+	}
+	for (const auto &item : instructions) {
+		SourceCleanupStep step;
+		step.rva = item.first;
+		step.completes = item.first == end;
+		if (!step.completes) {
+			const auto &edges = successors[item.first];
+			if (edges.size() == 1 && edges.front()->kind == SourceEdgeKind::Fallthrough) {
+				if (!CleanupDataStep(*item.second, frame_bytes, step))
+					return false;
+			} else if (edges.size() != 1 || edges.front()->kind != SourceEdgeKind::DirectJump) {
+				if (edges.size() != 2 || std::count_if(edges.begin(), edges.end(), [](const SourceControlEdge *edge) {
+					return edge->kind == SourceEdgeKind::BranchTaken;
+				}) != 1 || std::count_if(edges.begin(), edges.end(), [](const SourceControlEdge *edge) {
+					return edge->kind == SourceEdgeKind::BranchNotTaken;
+				}) != 1)
+					return false;
+			}
+		}
+		body.push_back(step);
+	}
+	return true;
 }
 
 bool ReadFrameCleanup(const ImageView &image, const SourceAnalysis &analysis, const std::set<uint32_t> &slots,
@@ -1101,17 +1178,23 @@ bool ReadFrameCleanup(const ImageView &image, const SourceAnalysis &analysis, co
 		!IsFrameRegister(establish->operands[1], regEDX))
 		return false;
 
-	// The dispatcher owns the funclet's private stack. Admit only the actual
-	// frame-relative writes between its balanced save/restore and an ordinary RET.
+	// The dispatcher owns the funclet's private stack. The body uses only the
+	// established frame, scalar values and forward control within the funclet.
 	std::vector<SourceCleanupCopy> copies;
+	std::map<uint32_t, const SourceInstruction *> instructions;
 	const auto *body = NextSourceInstruction(analysis, exceptional, range->end_rva);
-	while (body && IsFrameCleanupStore(*body, regEBP, frame_bytes)) {
-		copies.push_back({0, body->rva, static_cast<uint32_t>(CleanupFrameOffset(body->operands[0])),
-			static_cast<uint32_t>(body->operands[1].value)});
+	while (body && body->opcode != cmPop) {
+		instructions.emplace(body->rva, body);
+		if (IsFrameCleanupStore(*body, regEBP, frame_bytes)) {
+			copies.push_back({0, body->rva, static_cast<uint32_t>(CleanupFrameOffset(body->operands[0])),
+				static_cast<uint32_t>(body->operands[1].value)});
+		}
 		body = NextSourceInstruction(analysis, exceptional, range->end_rva);
 	}
-	if (copies.empty() || !body || body->opcode != cmPop || !IsFrameRegister(body->operands[0], regEBP))
+	if (instructions.empty() || !body || !IsFrameRegister(body->operands[0], regEBP))
 		return false;
+	const bool linear_stores = copies.size() == instructions.size();
+	instructions.emplace(body->rva, body);
 	const auto *ret = NextSourceInstruction(analysis, exceptional, range->end_rva);
 	if (!ret || ret->bytes.size() != 1 || ret->bytes.front() != 0xc3)
 		return false;
@@ -1121,28 +1204,17 @@ bool ReadFrameCleanup(const ImageView &image, const SourceAnalysis &analysis, co
 			return false;
 	}
 
-	std::map<uint32_t, uint32_t> linear_incoming;
-	uint32_t previous = establish->rva;
-	for (const auto &copy : copies) {
-		linear_incoming.emplace(copy.exceptional_rva, previous);
-		previous = copy.exceptional_rva;
-	}
-	for (const auto &edge : analysis.edges) {
-		const auto expected = linear_incoming.find(edge.target_rva);
-		if (edge.has_target && expected != linear_incoming.end() &&
-			(edge.from_rva != expected->second || edge.kind != SourceEdgeKind::Fallthrough))
-			return false;
-	}
-	for (const auto &root : analysis.roots) {
-		if (root.external_ingress && linear_incoming.count(root.rva))
-			return false;
-	}
+	std::vector<SourceCleanupStep> steps;
+	if (!ReadCleanupBody(analysis, frame_bytes, establish->rva, instructions, steps))
+		return false;
 	// Optionally identify duplicate inline writes for reporting. Ordinary control
 	// executes its own code even when the compiler emits a different normal path.
 	uint32_t normal = cleanup.end_rva;
 	std::map<uint32_t, uint32_t> inline_incoming;
-	previous = 0;
+	uint32_t previous = 0;
 	for (auto &copy : copies) {
+		if (!linear_stores)
+			break;
 		const auto *inline_store = NextSourceInstruction(analysis, normal, catch_scope.end_rva);
 		if (!inline_store || !NoRelocations(slots, inline_store->rva, normal) ||
 			!IsFrameCleanupStore(*inline_store, regESP, frame_bytes) || CleanupFrameOffset(inline_store->operands[0]) != copy.frame_offset ||
@@ -1165,6 +1237,7 @@ bool ReadFrameCleanup(const ImageView &image, const SourceAnalysis &analysis, co
 			copy.normal_rva = 0;
 	}
 	cleanup.cleanup_copies = std::move(copies);
+	cleanup.cleanup_body = std::move(steps);
 	return true;
 }
 

@@ -336,6 +336,15 @@ void AppendArray(std::string &json, const Items &items, Encode encode)
 	json += ']';
 }
 
+const char *CleanupAccessName(SourceCleanupAccess access)
+{
+	if (access == SourceCleanupAccess::Read)
+		return "read";
+	if (access == SourceCleanupAccess::Write)
+		return "write";
+	return "none";
+}
+
 void AppendRvas(std::string &json, const std::vector<uint32_t> &rvas)
 {
 	AppendArray(json, rvas, [](std::string &text, uint32_t rva) { text += std::to_string(rva); });
@@ -464,6 +473,13 @@ std::string SourceOwnershipJson(const BuildResult &result, const std::string &id
 						write += "{\"normal_rva\":" + optional_rva(copy.normal_rva) + ",\"exceptional_rva\":" +
 							std::to_string(copy.exceptional_rva) + ",\"frame_offset\":" + std::to_string(copy.frame_offset) +
 							",\"value\":" + std::to_string(copy.value) + "}";
+					});
+				}
+				if (!scope.cleanup_body.empty()) {
+					row += ",\"cleanup_body\":";
+					AppendArray(row, scope.cleanup_body, [](std::string &step, const SourceCleanupStep &item) {
+						step += "{\"rva\":" + std::to_string(item.rva) + ",\"access\":" + JsonString(CleanupAccessName(item.access)) +
+							",\"completes\":" + (item.completes ? "true" : "false") + "}";
 					});
 				}
 				row += '}';
@@ -648,7 +664,7 @@ std::string SourceLiftJson(const BuildResult &result, const std::string &id)
 				AppendSourceState(entry, item.second.state);
 				if (witness.first_cleanup_rva)
 					entry += ",\"cleanup_entry_rva\":" + std::to_string(witness.first_cleanup_rva) +
-						",\"cleanup_entry_block\":" + SourceIdJson(edge.to.block);
+						",\"cleanup_entry_block\":" + SourceIdJson(edge.to.block) + ",\"abnormal_termination\":true";
 				entry += '}';
 			});
 		}
@@ -657,8 +673,11 @@ std::string SourceLiftJson(const BuildResult &result, const std::string &id)
 			AppendArray(text, region.local_cleanups, [](std::string &entry, const auto &item) {
 				const auto &cleanup = item.second;
 				entry += "{\"rva\":" + std::to_string(item.first) + ",\"scope_rva\":" + std::to_string(cleanup.scope_rva) +
-					",\"frame_offset\":" + std::to_string(cleanup.frame_offset) + ",\"value\":" + std::to_string(cleanup.value) +
+					",\"access\":" + JsonString(CleanupAccessName(cleanup.access)) + ",\"width\":" + std::to_string(cleanup.width) +
+					",\"frame_offset\":" + std::to_string(cleanup.frame_offset) +
+					",\"value\":" + (cleanup.known_value ? std::to_string(cleanup.value) : "null") +
 					",\"exceptional\":" + (cleanup.exceptional ? "true" : "false") +
+					",\"completes\":" + (cleanup.last ? "true" : "false") +
 					",\"next_rva\":" + (cleanup.next_rva ? std::to_string(cleanup.next_rva) : "null") + "}";
 			});
 		}

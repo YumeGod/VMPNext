@@ -667,13 +667,11 @@ void Execution::ObserveTransition(const SourceEdge &edge)
 		const auto &block = region_.blocks.at(edge.from.block.index);
 		const auto &cleanup = region_.local_cleanups.at(block.origin.instruction_rva);
 		const auto &target = region_.blocks.at(edge.to.block.index);
-		Require(pending_local_catch_.handler_rva && cleanup.exceptional && cleanup.next_rva == target.origin.instruction_rva,
+		Require(cleanup.exceptional && cleanup.last && pending_local_catch_.handler_rva &&
+			cleanup.next_rva == pending_local_catch_.handler_rva && target.origin.instruction_rva == cleanup.next_rva,
 			"An exceptional C cleanup ran outside its original dispatch sequence");
-		if (cleanup.last) {
-			Require(cleanup.next_rva == pending_local_catch_.handler_rva, "An exceptional C cleanup ends outside its enclosing handler");
-			result_.caught_faults.push_back(pending_local_catch_);
-			pending_local_catch_ = {};
-		}
+		result_.caught_faults.push_back(pending_local_catch_);
+		pending_local_catch_ = {};
 	}
 	if (edge.role != SourceEdgeRole::PrivateCall && edge.role != SourceEdgeRole::PrivateReturn)
 		return;
@@ -809,7 +807,11 @@ void Execution::EnterLocalCatch(const SourceEffect &effect, const SourceEdge &ed
 	const SourceCaughtFault caught{effect.origin, witness.handler_rva, witness.scope_rva, effect.contract.fault,
 		result_.effects.back().memory_fault};
 	if (witness.first_cleanup_rva) {
-		Require(transfer.state.registers[5] == block.input.registers[4], "A C cleanup lacks its original establisher frame binding");
+		const auto &abnormal = Read(transfer.state.registers[1]).bits;
+		Require(transfer.state.registers[2] == block.input.registers[4] && transfer.state.registers[5] == block.input.registers[4],
+			"A C cleanup lacks its original establisher frame binding");
+		Require(abnormal.bits == 64 && abnormal.defined_mask == 0xff && (abnormal.value & 0xff) == 1,
+			"A C cleanup lacks its Win64 abnormal-termination BOOLEAN");
 		pending_local_catch_ = caught;
 	} else {
 		result_.caught_faults.push_back(caught);
@@ -819,6 +821,9 @@ void Execution::EnterLocalCatch(const SourceEffect &effect, const SourceEdge &ed
 SourceEdgeId Execution::Step(const SourceBlock &block, SourceEdgeId incoming)
 {
 	result_.origin = block.origin;
+	const auto cleanup = region_.local_cleanups.find(block.origin.instruction_rva);
+	if (cleanup != region_.local_cleanups.end() && cleanup->second.exceptional)
+		Require(pending_local_catch_.handler_rva != 0, "An exceptional C cleanup lacks an active local dispatch");
 	++visits_.at(block.id.index);
 	InstallPhi(block, incoming);
 	Require(Read(block.input.token).token == effect_token_, "Block input did not preserve the preceding effect token");

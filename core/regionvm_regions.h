@@ -50,6 +50,9 @@ struct LocalSourceCleanup {
 	uint32_t value = 0;
 	bool exceptional = false;
 	bool last = false;
+	SourceCleanupAccess access = SourceCleanupAccess::None;
+	uint16_t width = 0;
+	bool known_value = false;
 };
 
 struct RegionOwnershipPlan {

@@ -262,7 +262,7 @@ bool OwnershipBuilder::ClaimFrom(const SelectedMember &member, uint32_t entry_rv
 		if (local_scope && rva >= local_scope->begin_rva && rva < local_scope->end_rva) {
 			reached_scope = true;
 			const uint32_t first_cleanup = cleanup && rva >= cleanup->begin_rva && rva < cleanup->end_rva ?
-				cleanup->cleanup_copies.front().exceptional_rva : 0;
+				cleanup->cleanup_body.front().rva : 0;
 			const LocalSourceCatch witness{member.rva, local_scope->handler_rva, local_scope->record_rva,
 				local->fixed_frame_bytes, first_cleanup};
 			plan_.local_catches.emplace(rva, witness);
@@ -521,20 +521,49 @@ bool OwnershipBuilder::ClaimCleanup(const LocalSourceCatch &witness, const std::
 	if (handler == source_.exception_handlers.end() || handler->scopes.size() != 2)
 		return true;
 	const auto &scope = handler->scopes.front();
-	for (size_t i = 0; i < scope.cleanup_copies.size(); ++i) {
-		const auto &copy = scope.cleanup_copies[i];
-		const bool last = i + 1 == scope.cleanup_copies.size();
+	if (!std::any_of(plan_.local_catches.begin(), plan_.local_catches.end(), [&](const auto &site) {
+		return site.second.function_rva == witness.function_rva && site.second.first_cleanup_rva;
+	}))
+		return true;
+	std::map<uint32_t, uint32_t> fixed_values;
+	for (const auto &copy : scope.cleanup_copies) {
+		fixed_values.emplace(copy.exceptional_rva, copy.value);
 		const auto *normal = FindOwner(copy.normal_rva);
-		if (FindOwner(copy.exceptional_rva) || !IsVerifiedEntry(source_, copy.exceptional_rva))
-			return Fail("unmodeled-source-exception-cleanup", "The original C cleanup copies do not have exclusive ownership in the local frame",
-				copy.exceptional_rva, nullptr, &scope.record_rva);
-		plan_.instructions.emplace(copy.exceptional_rva, OwnedSourceInstruction{region, {witness.function_rva}});
-		const uint32_t next = last ? witness.handler_rva : scope.cleanup_copies[i + 1].exceptional_rva;
-		plan_.local_cleanups.emplace(copy.exceptional_rva,
-			LocalSourceCleanup{scope.record_rva, next, copy.frame_offset, copy.value, true, last});
 		if (normal && normal->region_id == region)
 			plan_.local_cleanups.emplace(copy.normal_rva,
-				LocalSourceCleanup{scope.record_rva, 0, copy.frame_offset, copy.value, false, last});
+				LocalSourceCleanup{scope.record_rva, 0, copy.frame_offset, copy.value, false, false, SourceCleanupAccess::Write, 32, true});
+	}
+	for (const auto &step : scope.cleanup_body) {
+		if (FindOwner(step.rva) || !IsVerifiedEntry(source_, step.rva))
+			return Fail("unmodeled-source-exception-cleanup", "The original exceptional C cleanup does not have exclusive local ownership",
+				step.rva, nullptr, &scope.record_rva);
+		plan_.instructions.emplace(step.rva, OwnedSourceInstruction{region, {witness.function_rva}});
+		const auto known_value = fixed_values.find(step.rva);
+		const uint32_t next = step.completes ? witness.handler_rva : 0;
+		const uint32_t value = known_value == fixed_values.end() ? 0 : known_value->second;
+		plan_.local_cleanups.emplace(step.rva, LocalSourceCleanup{scope.record_rva, next, step.frame_offset, value, true,
+			step.completes, step.access, step.width, known_value != fixed_values.end()});
+	}
+	const uint32_t setup = scope.handler_rva + static_cast<uint32_t>(source_.instructions.at(scope.handler_rva).bytes.size());
+	const auto is_exceptional_step = [&](auto row) {
+		return row != plan_.local_cleanups.end() && row->second.scope_rva == scope.record_rva && row->second.exceptional;
+	};
+	for (auto &edge : plan_.edges) {
+		const auto from = plan_.local_cleanups.find(edge.source.from_rva);
+		const auto to = plan_.local_cleanups.find(edge.source.target_rva);
+		if (!edge.source.has_target || !is_exceptional_step(to))
+			continue;
+		if (!is_exceptional_step(from)) {
+			if (edge.source.from_rva != setup || to->first != scope.cleanup_body.front().rva || edge.source.kind != SourceEdgeKind::Fallthrough)
+				return Fail("unmodeled-source-exception-cleanup", "An original transfer bypasses the C cleanup's frame setup",
+					edge.source.from_rva, nullptr, &scope.record_rva);
+			continue;
+		}
+		edge.kind = RegionEdgeKind::PrivateControl;
+		edge.source_region = region;
+		edge.target_region = region;
+		if (!from->second.next_rva && outgoing_.at(from->first).size() == 1)
+			from->second.next_rva = to->first;
 	}
 	return true;
 }
