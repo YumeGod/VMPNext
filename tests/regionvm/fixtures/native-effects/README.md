@@ -12,4 +12,6 @@ python .\tests\regionvm\fixtures\source-ownership\run_fixture.py --suite native-
 
 只读页上的两种 LOCK CMPXCHG 比较失败均触发写访问违规。32 位比较在可写页成功时保留 RAX 高半部，失败时 EAX 写入更新低半部并将高半部清零。使用 NOACCESS 页时，CMOVNE 在两种条件下均触发读访问违规。SEH 捕获器记录 Windows 异常码、原始 RVA、访问类型及故障现场的 RAX 和 EFLAGS。除零单独对照已完成的正常除法和中断时未发生的结果写入。[Intel 指令参考](https://cdrdv2-public.intel.com/782156/325383-sdm-vol-2abcd.pdf#page=318) · [Windows 异常记录](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-exception_record)
 
+ROL、ROR、SHL、SHR 和 SAR 的内存形式覆盖四种操作数宽度、可写页、只读页和 NOACCESS 页。可写页使用 Windows WriteWatch 检查掩码零计数的同值写回。保护页核对原指令位置、写访问违规、周边原始字节和故障前状态。清单包含 CL、立即数和隐式一位编码。
+
 这组运行记录原生行为。语义提升覆盖和保护产物执行分别由各自的证据记录。

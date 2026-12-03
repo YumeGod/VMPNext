@@ -110,6 +110,7 @@ struct SourceEffectContract {
 	SourceMemoryOrder order = SourceMemoryOrder::ProgramOrder;
 	bool reads_memory = false;
 	bool writes_memory = false;
+	// A read can require write permission when it is the first step of a memory update.
 	bool requires_write_access = false;
 	bool conditional_byte_replacement = false;
 	bool may_fault = false;

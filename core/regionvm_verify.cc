@@ -2,6 +2,7 @@
 #include "regionvm_verify.h"
 
 #include <algorithm>
+#include <iterator>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -40,6 +41,7 @@ struct Verification {
 	void CheckBlock(const SourceBlock &block);
 	void CheckValue(const SourceValue &value, SourceValueId id) const;
 	void CheckEffect(const SourceEffect &effect, const SourceBlock &block, SourceValueId &token);
+	bool IsMemoryShiftLoad(const SourceEffect &effect, const SourceBlock &block) const;
 	void CheckState(const SourceState &state) const;
 	void CheckDominates(SourceValueId id, SourcePoint use, SourceValueKind kind, uint16_t width = 0) const;
 	void CheckReturnEdge(const SourceEdge &edge) const;
@@ -219,6 +221,40 @@ void Verification::CheckEdge(const SourceEdge &edge)
 	++result.checked_edges;
 }
 
+bool Verification::IsMemoryShiftLoad(const SourceEffect &effect, const SourceBlock &block) const
+{
+	if (effect.kind != SourceEffectKind::Load || !effect.contract.reads_memory || effect.contract.writes_memory ||
+		effect.contract.order != SourceMemoryOrder::ProgramOrder || effect.point.position == UINT32_MAX)
+		return false;
+	const auto current = std::find(block.effects.begin(), block.effects.end(), effect.id);
+	if (current == block.effects.end())
+		return false;
+	const auto next = std::next(current);
+	if (next == block.effects.end() || next->index >= ir.effects.size())
+		return false;
+	const auto &store = ir.effects[next->index];
+	if (store.kind != SourceEffectKind::Store || store.address != effect.address || store.contract.width != effect.contract.width ||
+		!store.contract.writes_memory || store.contract.reads_memory || store.contract.order != SourceMemoryOrder::ProgramOrder ||
+		store.point.block != block.id || store.point.position <= effect.point.position ||
+		store.origin.instruction_rva != effect.origin.instruction_rva || store.arguments.size() != 1 ||
+		store.arguments.front().index >= ir.values.size())
+		return false;
+	const auto &value = ir.values[store.arguments.front().index];
+	const auto normal = std::find_if(effect.outcomes.begin(), effect.outcomes.end(), [](const SourceEffectOutcome &outcome) {
+		return outcome.kind == SourceOutcome::Normal;
+	});
+	if (normal == effect.outcomes.end() || store.input_token != normal->token || normal->results.size() != 1 ||
+		value.bits != effect.contract.width || value.operands.size() != 2 || value.operands.front() != normal->results.front())
+		return false;
+	switch (value.operation) {
+	case SourceOp::RotateLeft: case SourceOp::RotateRight:
+	case SourceOp::ShiftLeft: case SourceOp::ShiftRight: case SourceOp::ShiftArithmetic:
+		return true;
+	default:
+		return false;
+	}
+}
+
 void Verification::CheckEffect(const SourceEffect &effect, const SourceBlock &block, SourceValueId &token)
 {
 	const auto &contract = effect.contract;
@@ -239,7 +275,8 @@ void Verification::CheckEffect(const SourceEffect &effect, const SourceBlock &bl
 		CheckDominates(effect.call_state.token, effect.point, SourceValueKind::EffectToken);
 	}
 	Require(!memory || (ScalarWidth(contract.width) && effect.address.valid() && contract.fault == SourceFaultKind::Memory &&
-		contract.requires_write_access == contract.writes_memory), "source-effect-contract", "A memory effect has incompatible access, fault or width information");
+		contract.requires_write_access == (contract.writes_memory || IsMemoryShiftLoad(effect, block))),
+		"source-effect-contract", "A memory effect has incompatible access, fault or width information");
 	Require(!atomic || (contract.reads_memory && contract.writes_memory && contract.requires_write_access &&
 		contract.conditional_byte_replacement == (effect.kind == SourceEffectKind::AtomicCompareExchange) &&
 		contract.order == SourceMemoryOrder::Locked), "source-atomic-contract", "An atomic effect lost its required memory access or order");

@@ -23,7 +23,11 @@ class Observation(ct.Structure):
 
 class PageObservation(ct.Structure):
     _fields_ = [("instruction", Observation), ("memory_after", ct.c_uint64), ("fault_address", ct.c_size_t),
-                ("access", ct.c_size_t), ("fault_rax", ct.c_uint64), ("completed", ct.c_uint32)]
+                ("access", ct.c_size_t), ("fault_rax", ct.c_uint64), ("completed", ct.c_uint32), ("written_pages", ct.c_uint32)]
+
+
+class MemoryShiftObservation(ct.Structure):
+    _fields_ = [("page", PageObservation), ("bytes_after", ct.c_ubyte * 16)]
 
 
 def require(condition, message):
@@ -100,6 +104,53 @@ def shift_cases(contract):
             yield case
 
 
+def memory_shift_forms(contract):
+    for operation in contract["operations"]:
+        for width in contract["widths"]:
+            counts = contract["raw_counts"]
+            if contract["also_count_operand_width_and_width_plus_one"]:
+                counts = [*counts, width, width + 1]
+            yield operation, width, f"M22Memory{operation.capitalize()}{width}", list(dict.fromkeys(counts))
+    for row in contract["immediate_forms"]:
+        yield row["operation"], row["width"], row["symbol"], [row["raw_count"]]
+
+
+def memory_shift_result(operation, width, incoming, raw_count):
+    value_mask = (1 << width) - 1
+    count = raw_count & (63 if width == 64 else 31)
+    value = incoming & value_mask
+    sign = value >> (width - 1)
+    if count == 0:
+        return incoming, dict(INPUT_FLAGS)
+    if operation in ("rol", "ror"):
+        rotation = count % width
+        left = rotation if operation == "rol" else (width - rotation) % width
+        result = ((value << left) | (value >> (width - left))) & value_mask
+        high = result >> (width - 1)
+        flags = {**INPUT_FLAGS, "CF": (result & 1) if operation == "rol" else high}
+        if count == 1:
+            flags["OF"] = high ^ (flags["CF"] if operation == "rol" else ((result >> (width - 2)) & 1))
+        else:
+            del flags["OF"]
+    else:
+        if operation == "shl":
+            result = (value << count) & value_mask
+        elif operation == "shr":
+            result = value >> count
+        else:
+            signed = value - (1 << width) if sign else value
+            result = (signed >> count) & value_mask
+        high = result >> (width - 1)
+        flags = {"DF": 0, "ZF": int(result == 0), "SF": high, "PF": int((result & 255).bit_count() % 2 == 0)}
+        if operation == "shl" and count < width:
+            flags["CF"] = (value >> (width - count)) & 1
+        elif operation == "sar" or (operation == "shr" and count < width):
+            flags["CF"] = (value >> (min(count, width) - 1)) & 1
+        if count == 1:
+            flags["OF"] = {"shl": sign ^ high, "shr": sign, "sar": 0}[operation]
+    return (incoming & ~value_mask) | result, flags
+
+
 def witnesses(image, map_file, disassembly, contract):
     symbols = {m[1]: int(m[2], 16) - image.image_base for line in map_file.read_text(encoding="oem").splitlines()
                if (m := MAP_SITE.match(line))}
@@ -112,6 +163,9 @@ def witnesses(image, map_file, disassembly, contract):
         sites[case["symbol"] + "Effect"] = "add" if case["symbol"].startswith("M22Add") else "mov"
     for row in contract["shift_inputs"]:
         sites[f"M22Shift{row['width']}Effect"] = "shl"
+    if "memory_shifts" in contract:
+        for operation, _, symbol, _ in memory_shift_forms(contract["memory_shifts"]):
+            sites[symbol + "Effect"] = operation
     for case in contract["store_cases"]:
         sites[case["symbol"] + "Effect"] = "mov"
     for case in contract["alias_cases"]:
@@ -170,6 +224,55 @@ def observe_page_cases(library, cases, sites):
                     f"{case['id']} register or completion differs: {outputs.value:#x}")
             raw.update(snapshot(outputs, case["flags"]))
         yield {**case, "effect_sites": [site], "observed": raw}
+
+
+def observe_memory_shifts(library, contract, sites):
+    protections = {"no_access": 1, "read_only": 2, "read_write": 4}
+    call = library.M22ObserveMemoryShift
+    call.argtypes = (ct.c_uint32, ct.c_uint32, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.POINTER(MemoryShiftObservation))
+    call.restype = ct.c_bool
+    initial = (SENTINEL, SENTINEL, SENTINEL)
+    initial_memory = int(contract["initial_memory"], 0)
+    initial_rax = int(contract["initial_rax"], 0)
+    offset = contract["operand_offset"]
+    require(0 <= offset <= 8, "the guarded memory shift operand leaves its observed buffer")
+    bytes_before = bytes(offset) + initial_memory.to_bytes(8, "little") + bytes(8 - offset)
+    for index, (operation, width, symbol, counts) in enumerate(memory_shift_forms(contract)):
+        site = symbol + "Effect"
+        for page in contract["pages"]:
+            for count in counts:
+                row = f"{symbol.lower()}-{count}-{page}"
+                result = MemoryShiftObservation(PageObservation(Observation(*initial)))
+                require(call(index, protections[page], initial_memory, initial_rax, count, ct.byref(result)),
+                        f"{row} did not complete memory observation setup and cleanup")
+                outputs = result.page.instruction
+                actual_bytes = bytes(result.bytes_after)
+                access = {"id": row, "symbol": symbol, "memory_shift": operation, "width": width,
+                          "page": page, "raw_count": count, "masked_count": count & (63 if width == 64 else 31),
+                          "operand_offset": offset, "input_rax": hex(initial_rax), "effect_sites": [site]}
+                observed = {"bytes_before": bytes_before.hex(), "bytes_after": actual_bytes.hex(),
+                            "written_pages": result.page.written_pages, "exception_code": hex(outputs.exception_code),
+                            "output_slots": output_slots(initial, outputs),
+                            "pre_instruction_flags": classify_flags(outputs.pre_flags, INPUT_FLAGS)}
+                if page == "read_write":
+                    expected, flags = memory_shift_result(operation, width, initial_memory, count)
+                    expected_bytes = bytes_before[:offset] + expected.to_bytes(8, "little") + bytes_before[offset + 8:]
+                    require(result.page.completed and outputs.exception_code == 0 and outputs.value == initial_rax and
+                            outputs.auxiliary == result.page.memory_after == expected and actual_bytes == expected_bytes and
+                            result.page.written_pages == 1, f"{row} did not write back the original-width memory operand")
+                    observed.update(snapshot(outputs, flags))
+                else:
+                    fault_rva = outputs.exception_pc - library._handle
+                    require(not result.page.completed and outputs.exception_code == 0xc0000005 and
+                            fault_rva == sites[site]["rva"] and result.page.access == 1 and result.page.fault_address and
+                            result.page.fault_rax == initial_rax and result.page.written_pages == 0 and
+                            result.page.memory_after == initial_memory and actual_bytes == bytes_before and
+                            (outputs.value, outputs.auxiliary, outputs.flags) == initial,
+                            f"{row} did not fault on its original write access before committing state")
+                    observed.update({"fault_rva": fault_rva, "fault_access": "write", "fault_address_confirmed": True,
+                                     "fault_context_rax": hex(result.page.fault_rax),
+                                     "fault_flags": instruction_fault_flags(outputs, INPUT_FLAGS)})
+                yield {**access, "observed": observed}
 
 
 def observe_native_effects(dll, map_file, disassembly, contract_file, image_type):
@@ -267,6 +370,8 @@ def observe_native_effects(dll, map_file, disassembly, contract_file, image_type
                         "observed": {**snapshot(result, case["flags"]), "memory_after": hex(cell.value)}})
 
     records.extend(observe_page_cases(library, contract["page_cases"], sites))
+    if "memory_shifts" in contract:
+        records.extend(observe_memory_shifts(library, contract["memory_shifts"], sites))
     require(len({row["id"] for row in records}) == len(records), "duplicate effect observation ID")
     return {"fixture_version": contract["version"], "loaded_base": hex(library._handle), "case_count": len(records),
             "records": records, "instruction_sites": sites, "divide_instruction": divide_site}

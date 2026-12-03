@@ -65,6 +65,8 @@ def check(native_path, capture_path):
     verify("normal source IR contains exactly the owned RVAs", sorted(blocks), sorted(owned))
     verify("fixture lifts require no external ABI", lift["unbound_external_effect_count"], 0)
     sites = native["native_effects"]["instruction_sites"]
+    memory_shifts = {case["symbol"] + "Effect": case["width"]
+                     for case in native["native_effects"]["records"] if "memory_shift" in case}
     for label, witness in sites.items():
         rva = witness["rva"]
         original = owned.get(rva)
@@ -72,26 +74,39 @@ def check(native_path, capture_path):
         verify(label + " original byte span", observed, [witness["file_offset"], witness["bytes"]])
         block = blocks.get(rva)
         verify(label + " has normal IR token", bool(block and block["output"]["token"] is not None), True)
-        expected = effect_expectations(label)
-        if expected is None or block is None:
+        ordinary = effect_expectations(label)
+        if label in memory_shifts:
+            width = memory_shifts[label]
+            expected = [("load", width, True, False, True), ("store", width, False, True, True)]
+        elif ordinary is not None:
+            expected = [(*ordinary, ordinary[-1])]
+        else:
+            continue
+        if block is None:
             continue
         emitted = [effects[effect] for effect in block["effects"]]
-        verify(label + " effect-site cardinality", len(emitted), 1)
-        if len(emitted) != 1:
+        verify(label + " effect-site cardinality", len(emitted), len(expected))
+        if len(emitted) != len(expected):
             continue
-        effect, = emitted
-        kind, width, reads, writes = expected
-        verify(label + " effect access contract",
-               tuple(effect[field] for field in ("kind", "width", "reads_memory", "writes_memory",
-                                                  "requires_write_access", "conditional_byte_replacement", "may_fault")),
-               (kind, width, reads, writes, writes, kind == "atomic-compare-exchange", True))
-        outcomes = effect["outcomes"]
-        verify(label + " normal and fault outcomes", [outcome["kind"] for outcome in outcomes], [0, 1])
-        verify(label + " fault outcome does not commit a value", outcomes[-1]["results"], [])
-        verify(label + " distinct outcome tokens", len({row["token"] for row in outcomes}), 2)
+        for effect, (kind, width, reads, writes, needs_write) in zip(emitted, expected, strict=True):
+            name = f"{label} {kind}" if len(expected) > 1 else label
+            verify(name + " effect access contract",
+                   tuple(effect[field] for field in ("kind", "width", "reads_memory", "writes_memory",
+                                                      "requires_write_access", "conditional_byte_replacement", "may_fault")),
+                   (kind, width, reads, writes, needs_write, kind == "atomic-compare-exchange", True))
+            outcomes = effect["outcomes"]
+            verify(name + " normal and fault outcomes", [outcome["kind"] for outcome in outcomes], [0, 1])
+            verify(name + " fault outcome does not commit a value", outcomes[-1]["results"], [])
+            verify(name + " distinct outcome tokens", len({row["token"] for row in outcomes}), 2)
+        if label in memory_shifts:
+            load, store = emitted
+            verify(label + " same address and program-order writeback",
+                   (store["address"], store["input_token"], load["position"] < store["position"],
+                    load["ordering"], store["ordering"]),
+                   (load["address"], load["outcomes"][0]["token"], True, 0, 0))
         if label == "M22ConditionalReadEffect":
             verify("CMOV source read does not use the selection predicate as a load guard",
-                   [row["condition"] for row in outcomes], [None, None])
+                   [row["condition"] for row in emitted[0]["outcomes"]], [None, None])
     for width in (8, 16, 32, 64):
         prefix = f"M22Alias{width}"
         rvas = [sites[prefix + name]["rva"] for name in ("Read", "Write", "ReadAgain")]

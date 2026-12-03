@@ -28,3 +28,4 @@ EXPORTS
     M22CompareExchangeDword
     M22ConditionalRead
     M22ObservePageEffect
+    M22ObserveMemoryShift

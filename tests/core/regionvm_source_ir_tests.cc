@@ -1,4 +1,5 @@
 #include "../../core/regionvm_source_ir.h"
+#include "../../core/regionvm_verify.h"
 #include "../../core/regionvm_project_xml.h"
 #include "../../runtime/common.h"
 #include "../../runtime/crypto.h"
@@ -219,6 +220,93 @@ TEST(RegionVMSourceIRTest, CompareExchangeAlwaysRequiresWriteAccessAndHasDistinc
 	const auto &second = region.blocks.at(1);
 	ASSERT_EQ(1u, second.phis.front().incoming.size());
 	EXPECT_EQ(block.output.registers[regEAX], second.phis.front().incoming.front().value);
+}
+
+TEST(RegionVMSourceIRTest, MemoryShiftsCheckWritePermissionBeforeOrderedWriteback)
+{
+	constexpr uint32_t shift_rva = 0x1000;
+	constexpr uint32_t ret_rva = shift_rva + 3;
+	SourceAnalysis source;
+	SourceInstruction ret;
+	ret.rva = ret_rva;
+	ret.opcode = cmRet;
+	ret.bytes = {0xc3};
+	source.instructions.emplace(ret_rva, ret);
+	RegionOwnershipPlan ownership;
+	ownership.accepted = true;
+	ownership.instructions.emplace(shift_rva, OwnedSourceInstruction{"shift-memory", {shift_rva}});
+	ownership.instructions.emplace(ret_rva, OwnedSourceInstruction{"shift-memory", {shift_rva}});
+	ownership.edges.push_back({{shift_rva, ret_rva, true, SourceEdgeKind::Fallthrough}, RegionEdgeKind::PrivateControl,
+		"shift-memory", "shift-memory"});
+	ownership.edges.push_back({{ret_rva, 0, false, SourceEdgeKind::Return}, RegionEdgeKind::Return, "shift-memory", {}});
+	ownership.public_entries.push_back({"shift-memory", shift_rva});
+
+	struct Case {
+		IntelCommandType opcode;
+		uint8_t modrm;
+		SourceOp operation;
+	};
+	const Case cases[] = {
+		{cmRol, 0x01, SourceOp::RotateLeft}, {cmRor, 0x09, SourceOp::RotateRight}, {cmShl, 0x21, SourceOp::ShiftLeft},
+		{cmShr, 0x29, SourceOp::ShiftRight}, {cmSar, 0x39, SourceOp::ShiftArithmetic}
+	};
+	for (const Case &form : cases) {
+		SCOPED_TRACE(form.opcode);
+		SourceInstruction instruction;
+		instruction.rva = shift_rva;
+		instruction.opcode = form.opcode;
+		instruction.bytes = {0xc1, form.modrm, 32}; // A masked-zero count still performs a writable memory access.
+		instruction.operands[0].native_kind = otMemory | otRegistr;
+		instruction.operands[0].width = 32;
+		instruction.operands[0].address_width = 64;
+		instruction.operands[0].reg = regECX;
+		instruction.operands[1].native_kind = otValue;
+		instruction.operands[1].width = 8;
+		instruction.operands[1].value = 32;
+		source.instructions[shift_rva] = instruction;
+		std::vector<SourceRegionIR> result;
+		ProjectError error;
+		ASSERT_TRUE(LiftSourceRegions(source, ownership, result, error)) << error.detail;
+		ASSERT_EQ(1u, result.size());
+		const auto &region = result.front();
+		EXPECT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(region, ownership).status);
+		const auto &block = region.blocks.front();
+		ASSERT_EQ(2u, block.effects.size());
+		const auto &load = region.effects.at(block.effects[0].index);
+		const auto &store = region.effects.at(block.effects[1].index);
+		EXPECT_EQ(SourceEffectKind::Load, load.kind);
+		EXPECT_EQ(SourceEffectKind::Store, store.kind);
+		EXPECT_FALSE(load.contract.writes_memory);
+		EXPECT_TRUE(load.contract.reads_memory);
+		EXPECT_TRUE(load.contract.requires_write_access);
+		EXPECT_EQ(SourceMemoryOrder::ProgramOrder, load.contract.order);
+		EXPECT_EQ(SourceMemoryOrder::ProgramOrder, store.contract.order);
+		EXPECT_EQ(32u, load.contract.width);
+		EXPECT_EQ(load.contract.width, store.contract.width);
+		EXPECT_EQ(load.address, store.address);
+		EXPECT_LT(load.point.position, store.point.position);
+		EXPECT_EQ(load.outcomes.at(0).token, store.input_token);
+		const auto &shift = region.values.at(store.arguments.at(0).index);
+		EXPECT_EQ(form.operation, shift.operation);
+		EXPECT_EQ(load.outcomes.at(0).results.at(0), shift.operands.at(0));
+		EXPECT_EQ(32u, region.values.at(shift.operands.at(1).index).immediate);
+		for (const SourceEffect *effect : {&load, &store}) {
+			const auto &fault = region.edges.at(effect->outcomes.at(1).edge.index);
+			const auto &state = region.exits.at(fault.to.exit.index).state;
+			EXPECT_EQ(SourceEdgeRole::Fault, fault.role);
+			EXPECT_EQ(block.input.flags, state.flags);
+			EXPECT_EQ(block.input.registers, state.registers);
+		}
+		auto unverified = region;
+		unverified.effects.at(load.id.index).contract.requires_write_access = false;
+		EXPECT_EQ("source-effect-contract", VerifySourceStructure(unverified, ownership).reason);
+		unverified = region;
+		unverified.effects.at(store.id.index).address = block.input.registers[regESP];
+		EXPECT_EQ("source-effect-contract", VerifySourceStructure(unverified, ownership).reason);
+		source.instructions[shift_rva].options = roLockPrefix;
+		EXPECT_FALSE(LiftSourceRegions(source, ownership, result, error));
+		EXPECT_FALSE(error.reason.empty());
+	}
 }
 
 } // namespace

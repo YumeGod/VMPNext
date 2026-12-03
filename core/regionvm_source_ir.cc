@@ -476,9 +476,11 @@ private:
 	SourceValueId ReadRegister(RegisterView view);
 	void WriteRegister(RegisterView view, SourceValueId value);
 	SourceValueId ReadOperand(const SourceOperand &operand, uint16_t width = 0);
+	SourceValueId ReadShiftDestination(const SourceOperand &operand, SourceValueId &address);
 	void WriteOperand(const SourceOperand &operand, SourceValueId result, SourceValueId address = {});
 	SourceValueId Address(const SourceOperand &operand);
-	SourceValueId EmitMemory(SourceEffectKind kind, uint16_t width, SourceValueId location, std::vector<SourceValueId> args = {});
+	SourceValueId EmitMemory(SourceEffectKind kind, uint16_t width, SourceValueId location, std::vector<SourceValueId> args = {},
+		bool requires_write_access = false);
 	SourceValueId Effect(SourceEffectKind kind, const SourceEffectContract &contract, SourceValueId address,
 		std::vector<SourceValueId> args = {}, SourceValueId normal_condition = {});
 	SourceState NewState(SourceOp op);
@@ -747,14 +749,15 @@ SourceValueId LiftBuilder::Effect(SourceEffectKind kind, const SourceEffectContr
 	return result;
 }
 
-SourceValueId LiftBuilder::EmitMemory(SourceEffectKind kind, uint16_t width, SourceValueId location, std::vector<SourceValueId> args)
+SourceValueId LiftBuilder::EmitMemory(SourceEffectKind kind, uint16_t width, SourceValueId location,
+	std::vector<SourceValueId> args, bool requires_write_access)
 {
 	RequireLift(IntegerWidth(width) && Width(location) == 64, "Unsupported memory effect width");
 	SourceEffectContract contract;
 	contract.width = width;
 	contract.reads_memory = kind != SourceEffectKind::Store;
 	contract.writes_memory = kind != SourceEffectKind::Load;
-	contract.requires_write_access = contract.writes_memory;
+	contract.requires_write_access = requires_write_access || contract.writes_memory;
 	contract.conditional_byte_replacement = kind == SourceEffectKind::AtomicCompareExchange;
 	contract.order = contract.reads_memory && contract.writes_memory ? SourceMemoryOrder::Locked : SourceMemoryOrder::ProgramOrder;
 	contract.may_fault = true;
@@ -921,12 +924,23 @@ void LiftBuilder::Arithmetic(IntelCommandType opcode)
 		WriteOperand(destination, result, address);
 }
 
+SourceValueId LiftBuilder::ReadShiftDestination(const SourceOperand &operand, SourceValueId &address)
+{
+	RequireLift(IntegerWidth(operand.width), "Unsupported shift or rotate operand width");
+	RequireLift(!(instruction_->options & roLockPrefix), "LOCK is invalid on a shift or rotate");
+	if (!(operand.native_kind & otMemory))
+		return ReadOperand(operand);
+	address = Address(operand);
+	// Memory forms require write permission and write the operand back even when the masked count is zero.
+	return EmitMemory(SourceEffectKind::Load, operand.width, address, {}, true);
+}
+
 void LiftBuilder::ShiftInstruction(IntelCommandType opcode)
 {
 	const auto &destination = instruction_->operands[0];
-	RequireLift(!(destination.native_kind & otMemory), "Memory shifts require an independent conditional effect contract");
+	SourceValueId address;
 	const uint16_t width = destination.width;
-	const auto operand = ReadOperand(destination);
+	const auto operand = ReadShiftDestination(destination, address);
 	const auto count = ReadOperand(instruction_->operands[1], 8);
 	const SourceOp operation = (opcode == cmShl || opcode == cmSal) ? SourceOp::ShiftLeft :
 		(opcode == cmShr ? SourceOp::ShiftRight : SourceOp::ShiftArithmetic);
@@ -935,13 +949,14 @@ void LiftBuilder::ShiftInstruction(IntelCommandType opcode)
 		state_.flags[i] = Value(SourceOp::ShiftFlag, 1, {operand, count, result, state_.flags[i]},
 			(static_cast<uint64_t>(operation) << 8) | i);
 	}
-	WriteRegister(RegisterOperand(destination), result);
+	WriteOperand(destination, result, address);
 }
 
 void LiftBuilder::RotateInstruction(IntelCommandType opcode)
 {
-	const auto destination = RegisterOperand(instruction_->operands[0]);
-	const auto current = ReadRegister(destination);
+	const auto &destination = instruction_->operands[0];
+	SourceValueId address;
+	const auto current = ReadShiftDestination(destination, address);
 	const auto count = ReadOperand(instruction_->operands[1], 8);
 	const SourceOp operation = opcode == cmRol ? SourceOp::RotateLeft : SourceOp::RotateRight;
 	const auto rotated = Value(operation, destination.width, {current, count});
@@ -950,7 +965,7 @@ void LiftBuilder::RotateInstruction(IntelCommandType opcode)
 		state = Value(SourceOp::RotateFlag, 1, {rotated, count, state},
 			(static_cast<uint64_t>(operation) << 8) | static_cast<uint64_t>(flag));
 	}
-	WriteRegister(destination, rotated);
+	WriteOperand(destination, rotated, address);
 }
 
 void LiftBuilder::Atomic(IntelCommandType opcode)

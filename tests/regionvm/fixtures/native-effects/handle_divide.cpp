@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 struct Observation {
     uint64_t value;
@@ -47,6 +48,7 @@ struct PageObservation {
     uintptr_t access;
     uint64_t fault_rax;
     uint32_t completed;
+    uint32_t written_pages;
 };
 
 static_assert(offsetof(PageObservation, completed) == 88, "page completion offset");
@@ -56,6 +58,18 @@ using PageInstruction = void (*)(uint64_t *, uint64_t, uint64_t, Observation *);
 extern "C" void M22CompareExchangeDword(uint64_t *, uint64_t, uint64_t, Observation *);
 extern "C" void M22CompareExchange(uint64_t *, uint64_t, uint64_t, Observation *);
 extern "C" void M22ConditionalRead(uint64_t *, uint64_t, uint64_t, Observation *);
+
+#define DECLARE_SHIFT(name) extern "C" void name(uint64_t *, uint64_t, uint64_t, Observation *);
+#define DECLARE_SHIFT_WIDTHS(name) DECLARE_SHIFT(name##8) DECLARE_SHIFT(name##16) DECLARE_SHIFT(name##32) DECLARE_SHIFT(name##64)
+DECLARE_SHIFT_WIDTHS(M22MemoryRol)
+DECLARE_SHIFT_WIDTHS(M22MemoryRor)
+DECLARE_SHIFT_WIDTHS(M22MemoryShl)
+DECLARE_SHIFT_WIDTHS(M22MemoryShr)
+DECLARE_SHIFT_WIDTHS(M22MemorySar)
+DECLARE_SHIFT(M22MemoryRorImmediate)
+DECLARE_SHIFT(M22MemorySarOne)
+#undef DECLARE_SHIFT_WIDTHS
+#undef DECLARE_SHIFT
 
 static LONG RecordPageFault(EXCEPTION_POINTERS *exception, PageObservation *result, const uint64_t *page)
 {
@@ -72,29 +86,70 @@ static LONG RecordPageFault(EXCEPTION_POINTERS *exception, PageObservation *resu
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
-extern "C" bool M22ObservePageEffect(uint32_t operation, DWORD protection, uint64_t memory_initial,
-                                    uint64_t initial_rax, uint64_t source, PageObservation *result)
+static bool ObservePageInstruction(PageInstruction instruction, DWORD protection, uint64_t memory_initial,
+                                   uint64_t initial_rax, uint64_t source, PageObservation *result, uint8_t *observed_bytes)
 {
-    const PageInstruction instructions[] = {M22CompareExchangeDword, M22CompareExchange, M22ConditionalRead};
-    if (operation >= sizeof(instructions) / sizeof(*instructions))
-        return false;
-    auto *page = static_cast<uint64_t *>(VirtualAlloc(nullptr, sizeof(uint64_t), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    constexpr size_t page_size = 4096;
+    constexpr size_t shift_operand_offset = 7;
+    const DWORD allocation = MEM_COMMIT | MEM_RESERVE | (observed_bytes ? MEM_WRITE_WATCH : 0);
+    auto *page = static_cast<uint8_t *>(VirtualAlloc(nullptr, page_size, allocation, PAGE_READWRITE));
     if (!page)
         return false;
-    *page = memory_initial;
+    auto *operand = reinterpret_cast<uint64_t *>(page + (observed_bytes ? shift_operand_offset : 0));
+    std::memcpy(operand, &memory_initial, sizeof(memory_initial));
     DWORD previous = 0;
-    if (!VirtualProtect(page, sizeof(*page), protection, &previous)) {
+    if ((observed_bytes && ResetWriteWatch(page, page_size) != 0) || !VirtualProtect(page, page_size, protection, &previous)) {
         VirtualFree(page, 0, MEM_RELEASE);
         return false;
     }
     __try {
-        instructions[operation](page, initial_rax, source, &result->instruction);
+        instruction(operand, initial_rax, source, &result->instruction);
         result->completed = 1;
-    } __except (RecordPageFault(GetExceptionInformation(), result, page)) {
+    } __except (RecordPageFault(GetExceptionInformation(), result, operand)) {
     }
-    const auto restored = VirtualProtect(page, sizeof(*page), PAGE_READWRITE, &previous) != 0;
-    if (restored)
-        result->memory_after = *page;
+    bool monitored = true;
+    if (observed_bytes) {
+        void *addresses[1]{};
+        ULONG_PTR writes = 1;
+        DWORD granularity = 0;
+        monitored = GetWriteWatch(0, page, page_size, addresses, &writes, &granularity) == 0 &&
+            (writes == 0 || (writes == 1 && addresses[0] == page));
+        result->written_pages = static_cast<uint32_t>(writes);
+    }
+    const auto restored = VirtualProtect(page, page_size, PAGE_READWRITE, &previous) != 0;
+    if (restored) {
+        std::memcpy(&result->memory_after, operand, sizeof(result->memory_after));
+        if (observed_bytes)
+            std::memcpy(observed_bytes, page, 16);
+    }
     const auto released = VirtualFree(page, 0, MEM_RELEASE) != 0;
-    return restored && released;
+    return monitored && restored && released;
+}
+
+extern "C" bool M22ObservePageEffect(uint32_t operation, DWORD protection, uint64_t memory_initial,
+                                    uint64_t initial_rax, uint64_t source, PageObservation *result)
+{
+    const PageInstruction instructions[] = {M22CompareExchangeDword, M22CompareExchange, M22ConditionalRead};
+    return operation < sizeof(instructions) / sizeof(*instructions) &&
+        ObservePageInstruction(instructions[operation], protection, memory_initial, initial_rax, source, result, nullptr);
+}
+
+struct MemoryShiftObservation {
+    PageObservation page;
+    uint8_t bytes_after[16];
+};
+
+extern "C" bool M22ObserveMemoryShift(uint32_t operation, DWORD protection, uint64_t memory_initial,
+                                     uint64_t initial_rax, uint64_t count, MemoryShiftObservation *result)
+{
+    const PageInstruction instructions[] = {
+        M22MemoryRol8, M22MemoryRol16, M22MemoryRol32, M22MemoryRol64,
+        M22MemoryRor8, M22MemoryRor16, M22MemoryRor32, M22MemoryRor64,
+        M22MemoryShl8, M22MemoryShl16, M22MemoryShl32, M22MemoryShl64,
+        M22MemoryShr8, M22MemoryShr16, M22MemoryShr32, M22MemoryShr64,
+        M22MemorySar8, M22MemorySar16, M22MemorySar32, M22MemorySar64,
+        M22MemoryRorImmediate, M22MemorySarOne
+    };
+    return operation < sizeof(instructions) / sizeof(*instructions) &&
+        ObservePageInstruction(instructions[operation], protection, memory_initial, initial_rax, count, &result->page, result->bytes_after);
 }

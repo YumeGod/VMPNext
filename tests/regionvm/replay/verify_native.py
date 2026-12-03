@@ -37,6 +37,8 @@ def line(case):
     mode = {"read_only": "ro", "no_access": "na"}.get(case.get("page"), "rw")
     if "inputs" in case:
         args = [*map(number, case["inputs"]), OUT, 0]
+    elif "memory_shift" in case:
+        args = [BUFFER + case["operand_offset"], number(case["input_rax"]), case["raw_count"], OUT]
     elif member == "M22Direction":
         args = [case["input"], OUT, 0, 0]
     elif member.startswith("M22Store"):
@@ -157,7 +159,23 @@ for case in records:
         check(case, "memory_bits", number(observed["memory_after"]), int.from_bytes(bytes.fromhex(bytes_after[:16]), "little"))
     transitions = [(effect[-2], effect[-1]) for effect in ordered_effects[case["id"]]]
     check(case, "effect_token_sequence", [(i, i + 1) for i in range(len(transitions))], transitions)
-    if member.startswith("M22Alias"):
+    if "memory_shift" in case:
+        site, = case["effect_sites"]
+        rva = manifest["native_effects"]["instruction_sites"][site]["rva"]
+        offset = case["operand_offset"]
+        address = BUFFER + offset
+        accesses = [effect for effect in ordered_effects[case["id"]] if effect[0] == rva]
+        positions = [effect[1] for effect in accesses]
+        expected = [(0, case["width"], address, int(failure))]
+        if not failure:
+            expected.append((1, case["width"], address, 0))
+            contents = bytes.fromhex(observed["bytes_after"])[offset:offset + 8]
+            check(case, "shift_memory_value_read_back_after_store", int.from_bytes(contents, "little"), slot2)
+            check(case, "shift_memory_read_back_defined_mask", 0xffffffffffffffff, mask2)
+        check(case, "ordered_memory_shift_effects", expected, [effect[2:6] for effect in accesses])
+        check(case, "distinct_memory_shift_source_positions", sorted(set(positions)), positions)
+        check(case, "native_memory_shift_write_watch", int(not failure), observed["written_pages"])
+    elif member.startswith("M22Alias"):
         width = case["width"]
         operations = (0, 1, 0)
         addresses = (BUFFER + case["read_offset"], BUFFER + case["write_offset"], BUFFER + case["read_offset"])

@@ -27,7 +27,7 @@
       "implementation": ["core/regionvm_source_ir.cc", "core/regionvm_reference.cc", "core/regionvm_verify.cc", "core/regionvm_rewrite.cc"],
       "positive_tests": ["tests/regionvm/replay/verify_native.py", "tests/core/regionvm_source_ir_tests.cc", "tests/core/regionvm_frontend_tests.cc"],
       "negative_tests": ["tests/core/regionvm_source_ir_tests.cc", "tests/regionvm/replay/verify_native.py"],
-      "source_analysis_evidence": ["tmp/regionvm/source-reference-integrated-main/evidence.json", "tmp/regionvm/c01-source-evidence-01/evidence.json", "tmp/regionvm/c01-source-evidence-01/coverage.json", "tmp/regionvm/rotate-primitives-main-debug/physical-reference/evidence.json"],
+      "source_analysis_evidence": ["tmp/regionvm/source-reference-integrated-main/evidence.json", "tmp/regionvm/c01-source-evidence-01/evidence.json", "tmp/regionvm/c01-source-evidence-01/coverage.json", "tmp/regionvm/rotate-primitives-main-debug/physical-reference/evidence.json", "tmp/regionvm/memory-shifts-code-review/evidence.json", "tmp/regionvm/memory-shift-main-debug/evidence.json"],
       "native_fragment_evidence": ["tmp/regionvm/rotate-primitives-main-debug/native-matrix/evidence.json"],
       "product_evidence": []
     },

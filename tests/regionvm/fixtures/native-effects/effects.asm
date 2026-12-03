@@ -71,6 +71,50 @@ SHIFT_FORM M22Shift16, M22Shift16Effect, ax
 SHIFT_FORM M22Shift32, M22Shift32Effect, eax
 SHIFT_FORM M22Shift64, M22Shift64Effect, rax
 
+MEMORY_SHIFT_FORM MACRO routine, effect, operation, operand_size, count
+PUBLIC routine, effect
+routine PROC
+    mov rax, rdx
+    mov r11, rcx
+    mov ecx, r8d
+    xor r10d, r10d
+    stc
+    RECORD_PRE_FLAGS r9
+effect::
+    operation operand_size ptr [r11], count
+    pushfq
+    pop r10
+    mov rdx, qword ptr [r11]
+    mov qword ptr [r9], rax
+    mov qword ptr [r9+8], rdx
+    mov qword ptr [r9+16], r10
+    ret
+routine ENDP
+ENDM
+
+MEMORY_SHIFT_FORM M22MemoryRol8, M22MemoryRol8Effect, rol, byte, cl
+MEMORY_SHIFT_FORM M22MemoryRol16, M22MemoryRol16Effect, rol, word, cl
+MEMORY_SHIFT_FORM M22MemoryRol32, M22MemoryRol32Effect, rol, dword, cl
+MEMORY_SHIFT_FORM M22MemoryRol64, M22MemoryRol64Effect, rol, qword, cl
+MEMORY_SHIFT_FORM M22MemoryRor8, M22MemoryRor8Effect, ror, byte, cl
+MEMORY_SHIFT_FORM M22MemoryRor16, M22MemoryRor16Effect, ror, word, cl
+MEMORY_SHIFT_FORM M22MemoryRor32, M22MemoryRor32Effect, ror, dword, cl
+MEMORY_SHIFT_FORM M22MemoryRor64, M22MemoryRor64Effect, ror, qword, cl
+MEMORY_SHIFT_FORM M22MemoryShl8, M22MemoryShl8Effect, shl, byte, cl
+MEMORY_SHIFT_FORM M22MemoryShl16, M22MemoryShl16Effect, shl, word, cl
+MEMORY_SHIFT_FORM M22MemoryShl32, M22MemoryShl32Effect, shl, dword, cl
+MEMORY_SHIFT_FORM M22MemoryShl64, M22MemoryShl64Effect, shl, qword, cl
+MEMORY_SHIFT_FORM M22MemoryShr8, M22MemoryShr8Effect, shr, byte, cl
+MEMORY_SHIFT_FORM M22MemoryShr16, M22MemoryShr16Effect, shr, word, cl
+MEMORY_SHIFT_FORM M22MemoryShr32, M22MemoryShr32Effect, shr, dword, cl
+MEMORY_SHIFT_FORM M22MemoryShr64, M22MemoryShr64Effect, shr, qword, cl
+MEMORY_SHIFT_FORM M22MemorySar8, M22MemorySar8Effect, sar, byte, cl
+MEMORY_SHIFT_FORM M22MemorySar16, M22MemorySar16Effect, sar, word, cl
+MEMORY_SHIFT_FORM M22MemorySar32, M22MemorySar32Effect, sar, dword, cl
+MEMORY_SHIFT_FORM M22MemorySar64, M22MemorySar64Effect, sar, qword, cl
+MEMORY_SHIFT_FORM M22MemoryRorImmediate, M22MemoryRorImmediateEffect, ror, dword, 33
+MEMORY_SHIFT_FORM M22MemorySarOne, M22MemorySarOneEffect, sar, word, 1
+
 PUBLIC M22Direction, M22DirectionSet, M22DirectionRestore, M22Divide, M22DivideSite
 M22Direction PROC
     cld
