@@ -527,14 +527,30 @@ bool StagedOutputView::CompilePolicyOutput(IFile &output, CompileOptions &option
 
 #ifdef _WIN32
 bool FinalizeStagedOutput(RegionVMTransaction &transaction, const std::function<void()> &close_writer,
-	const std::function<void()> &final_hook, const RegionVMTransaction::Validator &verify, std::string &error)
+	const std::function<void()> &final_hook, const RegionVMTransaction::Validator &verify, std::string &error, BuildResult *report)
 {
 	close_writer();
 	if (!transaction.Seal(error))
 		return false;
 	if (final_hook)
 		final_hook();
-	return transaction.Publish(verify, error);
+	if (!report || !verify)
+		return transaction.Publish(verify, error);
+	bool verified = false;
+	if (transaction.Publish([&](HANDLE file, std::string &verify_error) {
+		return verified = verify(file, verify_error);
+	}, error))
+		return true;
+	if (verified && report->status == "verified") {
+		report->stage = "publication";
+		report->status = "error";
+		report->reason = "regionvm-publish-failed";
+		report->detail = error;
+		std::string report_error;
+		if (!report->directory.empty() && !WritePublicationReceipt(*report, report_error))
+			error += " [regionvm-publication-evidence-failed] " + report_error;
+	}
+	return false;
 }
 #endif
 

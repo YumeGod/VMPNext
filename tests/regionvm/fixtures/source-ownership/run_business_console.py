@@ -15,6 +15,9 @@ def verdict(row):
     build = row.get("build", {})
     receipt = row.get("publication", {})
     digest = receipt.get("product_pe_sha256")
+    same_run = (receipt.get("schema_version") == 1 and receipt.get("scope") == "build" and
+                receipt.get("schema_kind") == "regionvm-build-publication" and receipt.get("run_id") == build.get("run_id") and
+                receipt.get("stage") == "publication")
     expected_rejection = row.get("expected_rejection")
     for kind, expected in (("image", "artifact_sha256"), ("map", "map_sha256"), ("project", "project_sha256")):
         if row["inputs"][kind]["sha256"] != row[expected]:
@@ -25,9 +28,7 @@ def verdict(row):
             build.get("input_sha256") != row["artifact_sha256"] or build.get("project_sha256") != row["project_sha256"]):
         return "invalid-capture"
     if (row["exit_code"] == 0 and build.get("status") == "verified" and build.get("stage") == "verification" and
-            receipt.get("schema_version") == 1 and receipt.get("scope") == "build" and
-            receipt.get("schema_kind") == "regionvm-build-publication" and receipt.get("run_id") == build.get("run_id") and
-            receipt.get("stage") == "publication" and receipt.get("status") == "published" and
+            same_run and receipt.get("status") == "published" and
             digest == build.get("verified_staged_pe_sha256") and
             not expected_rejection and digest and row["output_after"] and digest == row["output_after"]["artifact"]["sha256"] and
             digest != row["output_before"]["artifact"]["sha256"]):
@@ -36,9 +37,13 @@ def verdict(row):
             digest is None and build.get("product_pe_sha256") is None and row["old_output_unchanged"] and
             (not expected_rejection or build["reason"] == expected_rejection)):
         return "strict-rejection"
+    terminal_failure = (same_run and receipt.get("status") == "error" and receipt.get("reason") == "regionvm-publish-failed" and
+                        receipt.get("detail") and "product_pe_sha256" in receipt and digest is None and
+                        receipt.get("verified_staged_pe_sha256") == build.get("verified_staged_pe_sha256") and
+                        build.get("verified_staged_pe_sha256") and build.get("product_pe_sha256") is None)
+    legacy_failure = not receipt and "regionvm-publish-failed" in row["diagnostic_tags"]
     if (row["exit_code"] not in (0, None) and build.get("status") == "verified" and build.get("stage") == "verification" and
-            not receipt and row["old_output_unchanged"] and not expected_rejection and
-            "regionvm-publish-failed" in row["diagnostic_tags"]):
+            (terminal_failure or legacy_failure) and row["old_output_unchanged"] and not expected_rejection):
         return "publication-rejected"
     return "invalid-capture"
 

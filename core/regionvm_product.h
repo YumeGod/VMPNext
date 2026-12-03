@@ -81,7 +81,7 @@ bool CompileRegionVMArchitecture(IArchitecture &architecture, CompileOptions &op
 
 #ifdef _WIN32
 bool FinalizeStagedOutput(RegionVMTransaction &transaction, const std::function<void()> &close_writer,
-	const std::function<void()> &final_hook, const RegionVMTransaction::Validator &verify, std::string &error);
+	const std::function<void()> &final_hook, const RegionVMTransaction::Validator &verify, std::string &error, BuildResult *report = nullptr);
 #endif
 
 } // namespace regionvm

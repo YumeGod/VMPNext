@@ -1286,19 +1286,29 @@ bool WriteBuildResult(BuildResult &result, const std::string &root, std::string 
 
 bool WritePublicationReceipt(const BuildResult &result, std::string &error)
 {
-	if (result.status != "published" || !result.staged_image_verified || !result.max_profile_verified ||
+	const bool published = result.status == "published";
+	const bool rejected = result.stage == "publication" && result.status == "error" && result.reason == "regionvm-publish-failed" &&
+		!result.detail.empty();
+	if ((!published && !rejected) || !result.staged_image_verified || !result.max_profile_verified ||
 		result.directory.empty() || result.run_id.empty() ||
 		result.output_sha256.empty())
 		return Fail(error, "report-publication-state");
+	if (!ValidText(result))
+		return Fail(error, "report-invalid-data");
 	try {
 		const std::wstring directory = os::FromUTF8(result.directory);
 		if (directory.empty())
 			return Fail(error, "report-publication-directory");
 		const std::wstring staged = Child(directory, L"publication.tmp");
 		const std::wstring target = Child(directory, L"publication.json");
-		const std::string json = "{\n  \"schema_version\": 1,\n  \"scope\": \"build\",\n  \"schema_kind\": \"regionvm-build-publication\",\n"
-			"  \"run_id\": " + JsonString(result.run_id) + ",\n  \"stage\": \"publication\",\n  \"status\": \"published\",\n"
-			"  \"product_pe_sha256\": " + JsonString(result.output_sha256) + "\n}\n";
+		std::string json = "{\n  \"schema_version\": 1,\n  \"scope\": \"build\",\n  \"schema_kind\": \"regionvm-build-publication\",\n"
+			"  \"run_id\": " + JsonString(result.run_id) + ",\n  \"stage\": \"publication\",\n  \"status\": " + JsonString(result.status) +
+			",\n  \"product_pe_sha256\": " + (published ? JsonString(result.output_sha256) : "null");
+		if (rejected) {
+			json += ",\n  \"verified_staged_pe_sha256\": " + JsonString(result.output_sha256) +
+				",\n  \"reason\": " + JsonString(result.reason) + ",\n  \"detail\": " + JsonString(result.detail);
+		}
+		json += "\n}\n";
 		if (!WriteJson(staged, json, error))
 			return false;
 		if (!MoveFileExW(staged.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) {

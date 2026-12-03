@@ -220,7 +220,10 @@ def layout_identity(output, row):
     if rewrite["run_id"] != row["build"]["run_id"] or rewrite["input_pe_sha256"] != row["artifact_sha256"]:
         raise ValueError("Selected seed plan does not match its publication")
     product = row["output_after"]["artifact"]
-    if product != row["protected_execution"]["artifact"] or product["sha256"] != row["publication"]["product_pe_sha256"]:
+    receipt = row["publication"]
+    if (product != row["protected_execution"]["artifact"] or
+            (receipt.get("stage"), receipt.get("status"), receipt.get("run_id"), receipt.get("product_pe_sha256")) !=
+            ("publication", "published", row["build"]["run_id"], product["sha256"])):
         raise ValueError("Seed plan was not loaded from the same published PE")
     regions = []
     for region in rewrite["regions"]:

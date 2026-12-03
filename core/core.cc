@@ -2374,7 +2374,7 @@ bool Core::CompileRegionVM(CompileOptions &options)
 		report.status = "verified";
 		return WriteRegionVMReport();
 	};
-	if (!regionvm::FinalizeStagedOutput(transaction, close_writer, final_hook, verify_and_report, error)) {
+	if (!regionvm::FinalizeStagedOutput(transaction, close_writer, final_hook, verify_and_report, error, &report)) {
 		Notify(mtError, NULL, (report.stage == "staging" ? "[regionvm-staging-failed] " : "[regionvm-publish-failed] ") + error);
 		return false;
 	}

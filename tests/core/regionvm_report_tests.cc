@@ -3,6 +3,7 @@
 #ifdef _WIN32
 
 #include "../../core/osutils.h"
+#include "../../core/regionvm_product.h"
 #include "../../core/streams.h"
 
 #include <aclapi.h>
@@ -337,8 +338,96 @@ TEST(RegionVMReportTest, PublicationReceiptRequiresTheObservedCommit)
 	EXPECT_NE(std::string::npos, receipt.find(result.run_id));
 	EXPECT_NE(std::string::npos, receipt.find(abc_digest));
 	EXPECT_NE(std::string::npos, receipt.find("\"status\": \"published\""));
+	EXPECT_EQ(std::string::npos, receipt.find("\"reason\""));
+	EXPECT_EQ(std::string::npos, receipt.find("\"detail\""));
 	std::string temp;
 	EXPECT_FALSE(ReadText(result.directory, "publication.tmp", temp));
+}
+
+TEST(RegionVMReportTest, RecordsPublicationFailureAfterVerifyingStageBytes)
+{
+	for (const bool occupy_target : {false, true}) {
+		SCOPED_TRACE(occupy_target ? "rename blocked" : "target changed");
+		ScratchDirectory scratch;
+		ASSERT_FALSE(scratch.root().empty());
+		const std::string target = os::CombinePaths(scratch.root().c_str(), "output.bin");
+		scratch.AddFile(target);
+		FileStream original;
+		ASSERT_TRUE(original.Open(target.c_str(), fmCreate | fmOpenWrite | fmShareExclusive));
+		ASSERT_EQ(3u, original.Write("old", 3));
+		original.Close();
+
+		BuildResult report;
+		report.requested = true;
+		std::string error;
+		std::string evidence_before;
+		std::string coverage_before;
+		const auto target_path = os::FromUTF8(target);
+		HANDLE occupied = INVALID_HANDLE_VALUE;
+		{
+			RegionVMTransaction transaction;
+			ASSERT_TRUE(transaction.Begin(target, error)) << error;
+			const HANDLE writer = transaction.DuplicateWriter(error);
+			ASSERT_NE(INVALID_HANDLE_VALUE, writer) << error;
+			DWORD written = 0;
+			ASSERT_TRUE(WriteFile(writer, "abc", 3, &written, nullptr));
+			ASSERT_EQ(3u, written);
+			const auto verify = [&](HANDLE reader, std::string &problem) {
+				if (!Sha256(reader, report.output_sha256) || report.output_sha256 != abc_digest)
+					return false;
+				report.staged_image_verified = true;
+				report.max_profile_verified = true;
+				report.stage = "verification";
+				report.status = "verified";
+				if (!WriteBuildResult(report, scratch.root(), problem))
+					return false;
+				scratch.AddRun(report);
+				EXPECT_TRUE(ReadText(report.directory, "evidence.json", evidence_before));
+				EXPECT_TRUE(ReadText(report.directory, "coverage.json", coverage_before));
+				if (occupy_target) {
+					occupied = CreateFileW(target_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+					return occupied != INVALID_HANDLE_VALUE;
+				}
+				const HANDLE file = CreateFileW(target_path.c_str(), FILE_WRITE_ATTRIBUTES,
+					FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+				if (file == INVALID_HANDLE_VALUE)
+					return false;
+				const FILETIME modified{1024, 1024};
+				const bool changed = SetFileTime(file, nullptr, nullptr, &modified) != FALSE;
+				EXPECT_TRUE(CloseHandle(file));
+				return changed;
+			};
+			EXPECT_FALSE(FinalizeStagedOutput(transaction, [&] { EXPECT_TRUE(CloseHandle(writer)); }, {}, verify, error, &report)) << error;
+			if (occupied != INVALID_HANDLE_VALUE)
+				EXPECT_TRUE(CloseHandle(occupied));
+		}
+
+		EXPECT_EQ("publication", report.stage);
+		EXPECT_EQ("error", report.status);
+		EXPECT_EQ("regionvm-publish-failed", report.reason);
+		EXPECT_EQ(error, report.detail);
+		RecordProperty(occupy_target ? "rename_error" : "target_check_error", error);
+		if (occupy_target) {
+			EXPECT_TRUE(error.find("transaction-target-occupied") == 0 || error.find("transaction-target-replace") == 0) << error;
+		} else {
+			EXPECT_EQ("transaction-target-changed", error);
+		}
+		std::string evidence, coverage, receipt, contents;
+		ASSERT_TRUE(ReadText(report.directory, "evidence.json", evidence));
+		ASSERT_TRUE(ReadText(report.directory, "coverage.json", coverage));
+		ASSERT_TRUE(ReadText(report.directory, "publication.json", receipt));
+		EXPECT_EQ(evidence_before, evidence);
+		EXPECT_EQ(coverage_before, coverage);
+		EXPECT_NE(std::string::npos, receipt.find(report.run_id));
+		EXPECT_NE(std::string::npos, receipt.find("\"stage\": \"publication\""));
+		EXPECT_NE(std::string::npos, receipt.find("\"status\": \"error\""));
+		EXPECT_NE(std::string::npos, receipt.find("\"reason\": \"regionvm-publish-failed\""));
+		EXPECT_NE(std::string::npos, receipt.find(error));
+		EXPECT_NE(std::string::npos, receipt.find("\"product_pe_sha256\": null"));
+		EXPECT_NE(std::string::npos, receipt.find(std::string("\"verified_staged_pe_sha256\": \"") + abc_digest + "\""));
+		EXPECT_TRUE(ReadText(scratch.root(), "output.bin", contents));
+		EXPECT_EQ("old", contents);
+	}
 }
 
 } // namespace
