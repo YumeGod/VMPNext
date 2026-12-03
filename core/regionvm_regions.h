@@ -2,6 +2,7 @@
 #define REGIONVM_REGIONS_H
 
 #include "regionvm_frontend.h"
+#include <set>
 
 namespace regionvm {
 
@@ -73,6 +74,7 @@ struct RegionOwnershipPlan {
 	std::vector<SourceDiagnostic> diagnostics;
 	// Source-only transfer witness indexed by the protected original instruction.
 	std::map<uint32_t, LocalSourceCatch> local_catches;
+	std::set<uint32_t> callback_catch_sites;
 	std::map<uint32_t, PrivateUnwindCall> private_unwind_calls;
 	std::map<uint32_t, LocalSourceCleanup> local_cleanups;
 };

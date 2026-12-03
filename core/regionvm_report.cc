@@ -1148,6 +1148,11 @@ std::string CallBindingJson(const BuildResult &result, const std::string &id)
 					",\"continuation_rva\":" + std::to_string(contract.synchronous_callee.continuation_rva) +
 					",\"rsp_offset_from_entry\":" + std::to_string(contract.synchronous_callee.stack_offset) + "}";
 			}
+			if (contract.synchronous_exception)
+				text += ",\"synchronous_callback_unwind\":{\"wrapper_frame_bytes\":" +
+					std::to_string(contract.synchronous_callee.fixed_frame_bytes) + ",\"callback_frame_bytes\":" +
+					std::to_string(contract.synchronous_body.fixed_frame_bytes) + ",\"callback_image_sha256\":" +
+					JsonString(contract.callback_image_sha256) + "}";
 			text += ",\"borrowed_stack\":";
 			AppendArray(text, contract.borrowed_stack, [](std::string &entry, const ReviewedBorrowWindow &window) {
 				entry += "{\"argument\":" + std::to_string(window.argument) + ",\"offset_from_entry_rsp\":" + std::to_string(window.original_stack_offset) +

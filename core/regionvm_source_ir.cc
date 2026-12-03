@@ -537,7 +537,8 @@ private:
 	SourceValueId Effect(SourceEffectKind kind, const SourceEffectContract &contract, SourceValueId address,
 		std::vector<SourceValueId> args = {}, SourceValueId normal_condition = {});
 	SourceState NewState(SourceOp op);
-	SourceState LocalCatchState(const LocalSourceCatch *fault);
+	SourceState LocalCatchState(const LocalSourceCatch *fault, bool callback = false);
+	SourceEdgeId AddCatch(const SourceEffect &effect, const SourceEffectOutcome &fault, const LocalSourceCatch &witness, SourceState state);
 	void AppendInputs(SourceBlock &block, SourceEdgeId edge, const SourceState &state);
 	void BeginBlocks();
 	void BuildEntries();
@@ -648,12 +649,12 @@ SourceState LiftBuilder::NewState(SourceOp op)
 	return result;
 }
 
-SourceState LiftBuilder::LocalCatchState(const LocalSourceCatch *fault)
+SourceState LiftBuilder::LocalCatchState(const LocalSourceCatch *fault, bool callback)
 {
 	SourceState state;
 	const bool enters_cleanup = fault && fault->first_cleanup_rva;
 	const bool crosses_frame = fault && fault->callee_rva;
-	const bool preserve_nonvolatile = !fault || crosses_frame;
+	const bool preserve_nonvolatile = !fault || crosses_frame || callback;
 	const auto rsp = block_->input.registers[regESP];
 	// Private unwind materializes this value only after checking the active chain.
 	const auto parent_stack = crosses_frame ? Value(SourceOp::RestoredStackPointer, 64, {}, 0, SourceValueKind::Bits, false) : rsp;
@@ -809,6 +810,18 @@ SourceEdgeId LiftBuilder::AddExit(SourceExitKind kind, SourcePoint point, Source
 	return AddEdge(point, target, role, guard, effect);
 }
 
+SourceEdgeId LiftBuilder::AddCatch(const SourceEffect &effect, const SourceEffectOutcome &fault,
+	const LocalSourceCatch &witness, SourceState state)
+{
+	SourceTarget target;
+	target.block = blocks_.at(witness.first_cleanup_rva ? witness.first_cleanup_rva : witness.handler_rva);
+	state.token = fault.token;
+	const auto edge = AddEdge(effect.point, target, SourceEdgeRole::LocalCatch, fault.condition, effect.id);
+	AppendInputs(region_.blocks.at(target.block.index), edge, state);
+	region_.local_catches.emplace(edge, SourceCatchTransfer{witness, state});
+	return edge;
+}
+
 SourceValueId LiftBuilder::Effect(SourceEffectKind kind, const SourceEffectContract &contract, SourceValueId address,
 	std::vector<SourceValueId> args, SourceValueId normal_condition)
 {
@@ -853,13 +866,7 @@ SourceValueId LiftBuilder::Effect(SourceEffectKind kind, const SourceEffectContr
 		fault.condition = fault_condition;
 		fault.token = Value(SourceOp::EffectToken, 0, {}, 0, SourceValueKind::EffectToken, false);
 		if (has_local_catch) {
-			SourceTarget target;
-			const auto target_rva = local->second.first_cleanup_rva ? local->second.first_cleanup_rva : local->second.handler_rva;
-			target.block = blocks_.at(target_rva);
-			catch_state.token = fault.token;
-			fault.edge = AddEdge(effect.point, target, SourceEdgeRole::LocalCatch, fault.condition, effect.id);
-			AppendInputs(region_.blocks.at(target.block.index), fault.edge, catch_state);
-			region_.local_catches.emplace(fault.edge, SourceCatchTransfer{local->second, catch_state});
+			fault.edge = AddCatch(effect, fault, local->second, catch_state);
 		} else {
 			SourceState restored = block_->input;
 			restored.token = fault.token;
@@ -1304,6 +1311,9 @@ void LiftBuilder::LiftCall()
 	Push(ImageAddress(call_continuations_.at(instruction_->rva)), 64);
 	if (local)
 		return;
+	const bool callback_catch = iat && ownership_.callback_catch_sites.count(instruction_->rva);
+	const auto *witness = callback_catch ? &ownership_.local_catches.at(instruction_->rva) : nullptr;
+	const auto catch_state = witness ? LocalCatchState(witness, true) : SourceState();
 
 	SourceEffect effect;
 	effect.id = NextId<SourceEffectId>(region_.effects);
@@ -1317,6 +1327,10 @@ void LiftBuilder::LiftCall()
 	effect.binding_is_iat = iat;
 	effect.call_state = call_state;
 	effect.contract.may_reenter = true;
+	if (witness) {
+		effect.contract.may_fault = true;
+		effect.contract.fault = SourceFaultKind::External;
+	}
 	SourceEffectOutcome pending;
 	pending.kind = SourceOutcome::Unbound;
 	pending.token = Value(SourceOp::EffectToken, 0, {}, 0, SourceValueKind::EffectToken, false);
@@ -1340,6 +1354,13 @@ void LiftBuilder::LiftCall()
 		}
 	}
 	effect.outcomes.push_back(std::move(pending));
+	if (witness) {
+		SourceEffectOutcome fault;
+		fault.kind = SourceOutcome::Fault;
+		fault.token = Value(SourceOp::EffectToken, 0, {}, 0, SourceValueKind::EffectToken, false);
+		fault.edge = AddCatch(effect, fault, *witness, catch_state);
+		effect.outcomes.push_back(std::move(fault));
+	}
 	unbound_call_ = effect.id;
 	block_->effects.push_back(effect.id);
 	region_.effects.push_back(std::move(effect));

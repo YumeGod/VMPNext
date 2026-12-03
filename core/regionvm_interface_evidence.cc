@@ -858,6 +858,9 @@ bool ProveSynchronousWrapper(const SourceAnalysis &source, const SourceRegionIR 
 	const uint8_t nonvolatile[] = {regEBX, regEBP, regESI, regEDI, regR12, regR13, regR14, regR15};
 	const auto direction = static_cast<size_t>(SourceFlag::Direction);
 	const SourceState &entry = region.entries.front().state;
+	const auto frame_record = std::find_if(source.function_ranges.begin(), source.function_ranges.end(), [&](const SourceFunctionRange &range) {
+		return range.begin_rva == region.entries.front().rva && !range.unwind_flags && range.fixed_frame_bytes != 0;
+	});
 	const SourceValueId stack = entry.registers[regESP];
 	const SourceValueId function = callback ? entry.registers[argument_registers[callback_argument]] : SourceValueId();
 	std::vector<ValueOrigin> values(region.values.size());
@@ -877,6 +880,7 @@ bool ProveSynchronousWrapper(const SourceAnalysis &source, const SourceRegionIR 
 	values[entry.flags[direction].index].constant = true;
 	const SourceEffect *push = nullptr;
 	bool normal_return = false;
+	bool preserves_nonvolatile = true;
 	for (const SourceBlock &block : region.blocks) {
 		const auto &instruction = source.instructions.at(block.origin.instruction_rva);
 		for (const SourcePhi &phi : block.phis) {
@@ -936,6 +940,17 @@ bool ProveSynchronousWrapper(const SourceAnalysis &source, const SourceRegionIR 
 		const auto process_memory = [&](const SourceEffect &effect) {
 			if (effect.kind == SourceEffectKind::UnboundCall)
 				return process_effect(effect);
+			if (effect.kind == SourceEffectKind::IntegerDivide && !callback) {
+				if (std::any_of(effect.arguments.begin(), effect.arguments.end(), [&](SourceValueId id) {
+					return values[id.index].depends_on_address;
+				}))
+					return false;
+				if (frame_record == source.function_ranges.end() || instruction.rva < frame_record->prologue_end_rva ||
+					frame_offset != -static_cast<int64_t>(frame_record->fixed_frame_bytes))
+					return false;
+				proof.unwind_divides.insert(effect.id);
+				return true;
+			}
 			if (!effect.address.valid() || values[effect.address.index].entry != stack)
 				return false;
 			const auto width = effect.contract.width;
@@ -977,6 +992,12 @@ bool ProveSynchronousWrapper(const SourceAnalysis &source, const SourceRegionIR 
 		};
 		if (!WalkSourceOrigins(region, block, values, process_memory))
 			return false;
+		for (uint8_t reg : nonvolatile)
+			preserves_nonvolatile &= values[block.output.registers[reg].index].Is(entry.registers[reg]);
+		for (size_t reg = 6; reg < entry.xmm.size(); ++reg) {
+			preserves_nonvolatile &= values[block.output.xmm[reg].low.index].Is(entry.xmm[reg].low) &&
+				values[block.output.xmm[reg].high.index].Is(entry.xmm[reg].high);
+		}
 		if (instruction.opcode != cmRet) {
 			const auto &next = values[block.output.registers[regESP].index];
 			const auto next_offset = SignedStackOffset(next.offset);
@@ -1004,6 +1025,11 @@ bool ProveSynchronousWrapper(const SourceAnalysis &source, const SourceRegionIR 
 		}
 		normal_return = true;
 	}
+	if (preserves_nonvolatile && frame_record != source.function_ranges.end() && (!callback ||
+		(proof.call_rva >= frame_record->prologue_end_rva && proof.stack_offset == -static_cast<int64_t>(frame_record->fixed_frame_bytes))))
+		proof.fixed_frame_bytes = frame_record->fixed_frame_bytes;
+	else if (!proof.unwind_divides.empty())
+		return false;
 	return normal_return && (!callback || proof.effect != uint32_t(-1));
 }
 
@@ -1227,7 +1253,8 @@ SynchronousBodyEvidence InspectScalarCallbackEntry(const SourceAnalysis &source,
 		VerifySourceStructure(regions.front(), ownership).status != SourceVerificationStatus::VerifiedStructure ||
 		!ProveSynchronousWrapper(source, regions.front(), shape, nullptr, 0, proof))
 		return {};
-	return {std::make_shared<SourceRegionIR>(std::move(regions.front())), std::move(proof.stack_offsets)};
+	return {std::make_shared<SourceRegionIR>(std::move(regions.front())), std::move(proof.stack_offsets),
+		proof.fixed_frame_bytes, std::move(proof.unwind_divides)};
 }
 
 bool MatchInterfaceEvidence(const ProjectConfig &project, const std::string &project_directory,

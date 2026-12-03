@@ -477,7 +477,17 @@ void PrintCallbackReplayEffects(const std::vector<SourceTraceEffect> &effects)
 				<< ",\"wrapper_continuation_rva\":" << callback.callee_continuation_rva << ",\"arguments\":";
 			PrintReplayValues(callback.arguments);
 			std::cout << ",\"result\":";
-			PrintReplayValue(callback.result);
+			if (callback.body->status == SourceExecutionStatus::Returned)
+				PrintReplayValue(callback.result);
+			else
+				std::cout << "null";
+			if (callback.fault_unwound) {
+				std::cout << ",\"fault\":{\"image_sha256\":\"" << callback.fault_image_sha256 << "\",\"rva\":"
+					<< callback.body->origin.instruction_rva << ",\"exception_code\":\"0x" << std::hex
+					<< callback.wrapper->external_fault.exception_code << "\",\"image_base\":\"0x" << callback.fault_image_base
+					<< "\",\"wrapper_image_sha256\":\"" << callback.wrapper_image_sha256 << "\",\"wrapper_image_base\":\"0x"
+					<< callback.wrapper_image_base << "\"}" << std::dec;
+			}
 			std::cout << ",\"wrapper_effects\":";
 			PrintCallbackReplayEffects(callback.wrapper->effects);
 			std::cout << ",\"body_effects\":";
@@ -869,6 +879,20 @@ int RunCallbackReplay(IArchitecture &architecture, const regionvm::BuildResult &
 			}
 			std::cout << "],\"effects\":";
 			PrintCallbackReplayEffects(result.effects);
+			if (!result.caught_faults.empty()) {
+				std::cout << ",\"caught_faults\":[";
+				const char *separator = "";
+				for (const auto &caught : result.caught_faults) {
+					std::cout << separator << "{\"rva\":" << caught.origin.instruction_rva << ",\"substep\":" << caught.origin.substep
+						<< ",\"handler_rva\":" << caught.handler_rva << ",\"scope_rva\":" << caught.scope_rva;
+					if (caught.callback_call_rva)
+						std::cout << ",\"caller_call_rva\":" << caught.callback_call_rva << ",\"image_sha256\":\"" << caught.fault_image_sha256
+							<< "\",\"image_base\":\"0x" << std::hex << caught.fault_image_base << '"' << std::dec;
+					std::cout << '}';
+					separator = ",";
+				}
+				std::cout << ']';
+			}
 			std::cout << "}\n";
 		}
 		return 0;

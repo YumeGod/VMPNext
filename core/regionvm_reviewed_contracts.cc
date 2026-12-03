@@ -444,9 +444,12 @@ bool VerifySynchronousCallback(const ProjectConfig &project, IArchitecture &imag
 	contract.callback_argument = position;
 	contract.callback_descriptor_id = id;
 	contract.callback_pdb_sha256 = pdb->sha256;
+	contract.callback_image_sha256 = source.input_sha256;
 	contract.synchronous_callee = callee->synchronous;
 	contract.synchronous_body = std::move(body);
 	contract.synchronous_callback = true;
+	contract.synchronous_exception = contract.synchronous_callee.fixed_frame_bytes && contract.synchronous_body.fixed_frame_bytes &&
+		!contract.synchronous_body.unwind_divides.empty();
 	contract.reviewed_effects = true;
 	return true;
 }

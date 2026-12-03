@@ -306,7 +306,21 @@ bool OwnershipBuilder::ClaimFrom(const SelectedMember &member, uint32_t entry_rv
 			const bool private_candidate = local_scope && edge->kind == SourceEdgeKind::DirectCall && edge->has_target &&
 				rva >= local_scope->begin_rva && rva < local_scope->end_rva && selected != members_.end() &&
 				selected->second != &member && selected->second->region_id == member.region_id;
-			if (local_scope && !private_candidate && (IsCall(edge->kind) || IsImport(edge->kind) || !edge->has_target ||
+			const bool callback_candidate = local_scope && edge->kind == SourceEdgeKind::ImportCall && edge->has_target &&
+				rva >= local_scope->begin_rva && rva < local_scope->end_rva;
+			if (callback_candidate) {
+				const uint32_t resume = rva + static_cast<uint32_t>(source_.instructions.at(rva).bytes.size());
+				const bool crosses_cleanup = cleanup && ((rva < cleanup->end_rva && rva >= cleanup->begin_rva) !=
+					(resume < cleanup->end_rva && resume >= cleanup->begin_rva));
+				if (resume >= local_scope->end_rva || crosses_cleanup || !IsVerifiedEntry(source_, resume) ||
+					std::count_if(edges.begin(), edges.end(), [&](const SourceControlEdge *normal) {
+						return normal->kind == SourceEdgeKind::CallContinuation && normal->has_target && normal->target_rva == resume;
+					}) != 1)
+					return Fail("unmodeled-source-exception-transfer", "The imported CALL and its original continuation must share a C exception scope",
+						rva, &member, &resume);
+				plan_.callback_catch_sites.insert(rva);
+			}
+			if (local_scope && !private_candidate && !callback_candidate && (IsCall(edge->kind) || IsImport(edge->kind) || !edge->has_target ||
 				edge->target_rva < local->function_begin_rva || edge->target_rva >= local->function_end_rva)) {
 				if (!cross_frame)
 					cross_frame = edge;

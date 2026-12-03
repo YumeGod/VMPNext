@@ -28,12 +28,14 @@ struct VerifiedInterfaceContract {
 	std::string callee_sha256;
 	std::string pdb_sha256;
 	std::string callback_pdb_sha256;
+	std::string callback_image_sha256;
 	std::string source_region;
 	uint32_t source_effect = uint32_t(-1);
 	uint32_t sret_bytes = 0;
 	SynchronousCalleeEvidence synchronous_callee;
 	SynchronousBodyEvidence synchronous_body;
 	bool synchronous_callback = false;
+	bool synchronous_exception = false;
 	bool reviewed_effects = false;
 	std::vector<ReviewedBorrowWindow> borrowed_stack;
 };

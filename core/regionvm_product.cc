@@ -43,6 +43,10 @@ bool LinkReviewedCallEffects(BuildContext &build)
 				if (effect.kind != SourceEffectKind::UnboundCall || effect.origin.instruction_rva != contract.call_rva ||
 					effect.binding_is_iat != contract.source_target_is_iat || effect.binding_rva != contract.source_target_rva)
 					continue;
+				if (effect.contract.fault == SourceFaultKind::External && !contract.synchronous_exception)
+					return project_xml::Fail(build.error, SourceLocation(), "unmodeled-source-exception-transfer",
+						"The original import CALL in this C exception scope requires a reviewed synchronous callback and fixed unwind frames",
+						project_xml::FormatRva(contract.call_rva));
 				contract.source_region = region.region_id;
 				contract.source_effect = effect.id.index;
 				++matches;

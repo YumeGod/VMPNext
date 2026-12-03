@@ -6,6 +6,7 @@
 #include "regionvm_source_ir.h"
 
 #include <memory>
+#include <set>
 
 namespace regionvm {
 
@@ -41,6 +42,8 @@ struct SRetCalleeEvidence {
 struct SynchronousBodyEvidence {
 	std::shared_ptr<const SourceRegionIR> source;
 	std::map<SourceEffectId, int64_t> stack_offsets;
+	uint32_t fixed_frame_bytes = 0;
+	std::set<SourceEffectId> unwind_divides;
 };
 
 struct SynchronousCalleeEvidence : SynchronousBodyEvidence {

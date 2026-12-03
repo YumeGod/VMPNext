@@ -11,9 +11,17 @@
 namespace regionvm {
 namespace {
 
+constexpr uint32_t win64_integer_divide_by_zero = 0xc0000094u;
+
 uint64_t WidthMask(uint16_t bits)
 {
 	return bits == 64 ? ~uint64_t(0) : (uint64_t(1) << bits) - 1;
+}
+
+bool MatchesFixedStack(const SourceRuntimeBits &entry, const SourceRuntimeBits &current, uint32_t bytes)
+{
+	return entry.bits == 64 && current.bits == 64 && entry.defined_mask == WidthMask(64) && current.defined_mask == WidthMask(64) &&
+		entry.value >= bytes && current.value == entry.value - bytes;
 }
 
 uint16_t ScalarXmmWidth(InterfaceType type)
@@ -297,6 +305,23 @@ SourceExecutionInput SourceCallInput(const SourceExecutionInput &parent, uint64_
 	return input;
 }
 
+void CheckSynchronousNonvolatile(const SourceExecutionInput &entry, const SourceMachineState &state)
+{
+	const auto preserved = [](const SourceRuntimeBits &before, const SourceRuntimeBits &after) {
+		return after.bits == before.bits && after.defined_mask == before.defined_mask && !((after.value ^ before.value) & before.defined_mask);
+	};
+	for (unsigned reg : win64_nonvolatile_gprs) {
+		Require(preserved(entry.state.registers[reg], state.registers[reg]),
+			"The synchronous callee changed its nonvolatile Win64 register state", SourceExecutionStatus::Unmodeled);
+	}
+	for (size_t reg = 6; reg < entry.state.xmm.size(); ++reg) {
+		const auto &before = entry.state.xmm[reg];
+		const auto &after = state.xmm[reg];
+		Require(preserved(before.low, after.low) && preserved(before.high, after.high),
+			"The synchronous callee changed its nonvolatile Win64 XMM state", SourceExecutionStatus::Unmodeled);
+	}
+}
+
 SourceRuntimeBits ScalarCallbackResult(const SourceExecutionInput &entry, const SourceExecutionResult &result,
 	const Win64CallShape &shape, uint64_t destination)
 {
@@ -310,23 +335,24 @@ SourceRuntimeBits ScalarCallbackResult(const SourceExecutionInput &entry, const 
 	Require(rsp.bits == 64 && rsp.defined_mask == UINT64_MAX &&
 		rsp.value == CheckedAddress(entry.state.registers[4].value, 8, "Callback stack return overflows") && df.defined_mask == 1 && !df.value,
 		"The synchronous callee returned with a different Win64 stack or direction state", SourceExecutionStatus::Unmodeled);
-	const auto preserved = [](const SourceRuntimeBits &before, const SourceRuntimeBits &after) {
-		return after.bits == before.bits && after.defined_mask == before.defined_mask && !((after.value ^ before.value) & before.defined_mask);
-	};
-	for (unsigned reg : win64_nonvolatile_gprs) {
-		Require(preserved(entry.state.registers[reg], result.state.registers[reg]),
-			"The synchronous callee changed its nonvolatile Win64 register state", SourceExecutionStatus::Unmodeled);
-	}
-	for (size_t reg = 6; reg < entry.state.xmm.size(); ++reg) {
-		const auto &before = entry.state.xmm[reg];
-		const auto &after = result.state.xmm[reg];
-		Require(preserved(before.low, after.low) && preserved(before.high, after.high),
-			"The synchronous callee changed its nonvolatile Win64 XMM state", SourceExecutionStatus::Unmodeled);
-	}
+	CheckSynchronousNonvolatile(entry, result.state);
 	const auto &returned = ScalarXmmWidth(shape.returns) ? result.state.xmm[0].low : result.state.registers[0];
 	const auto mask = WidthMask(shape.return_width);
 	Require((returned.defined_mask & mask) == mask, "The synchronous callee returned undefined bits", SourceExecutionStatus::UndefinedObservation);
 	return {shape.return_width, returned.value & mask, mask};
+}
+
+void CheckSynchronousUnwindFrame(const SourceExecutionInput &entry, const SourceMachineState &fault, uint32_t frame_bytes,
+	SourceEnvironment &environment, uint64_t continuation)
+{
+	const auto &stack = entry.state.registers[4];
+	Require(frame_bytes && MatchesFixedStack(stack, fault.registers[4], frame_bytes),
+		"A reviewed callback unwind does not match the original fixed Win64 frame", SourceExecutionStatus::Unmodeled);
+	CheckSynchronousNonvolatile(entry, fault);
+	SourceRuntimeBits saved;
+	// Return slot observations certify unwind. They are not extra source effects.
+	Require(environment.InspectCallStack(stack.value, 64, saved) && saved.bits == 64 && saved.defined_mask == UINT64_MAX && saved.value == continuation,
+		"A reviewed callback unwind cannot verify the saved original return continuation", SourceExecutionStatus::Unmodeled);
 }
 
 class SynchronousStackEnvironment : public SourceEnvironment {
@@ -335,6 +361,9 @@ public:
 		: parent_(parent), stack_(stack), body_(body) {}
 	SourceEffectReply Perform(const SourceEffectRequest &request) override
 	{
+		if (!request.reviewed_call && !request.has_address && request.effect->kind == SourceEffectKind::IntegerDivide &&
+			body_.unwind_divides.count(request.effect->id))
+			return parent_.Perform(request);
 		const auto offset = body_.stack_offsets.find(request.effect->id);
 		Require(!request.reviewed_call && request.has_address && offset != body_.stack_offsets.end() &&
 			request.address == BorrowAddress(stack_, offset->second),
@@ -352,9 +381,9 @@ class SynchronousWrapperEnvironment : public SynchronousStackEnvironment {
 public:
 	SynchronousWrapperEnvironment(SourceEnvironment &parent, const SourceExecutionInput &input,
 		const VerifiedInterfaceContract &proof, const Win64CallShape &shape, uint64_t stack, uint64_t inner_return,
-		SourceCallbackTrace &trace)
+		SourceCallbackTrace &trace, bool propagate_fault)
 		: SynchronousStackEnvironment(parent, proof.synchronous_callee, stack), input_(input), proof_(proof), shape_(shape),
-		inner_return_(inner_return), trace_(trace) {}
+		inner_return_(inner_return), trace_(trace), propagate_fault_(propagate_fault) {}
 	bool InspectCallStack(uint64_t address, uint16_t width, SourceRuntimeBits &value) const override
 	{
 		const uint64_t caller_stack = BorrowAddress(stack_, proof_.synchronous_callee.stack_offset);
@@ -391,6 +420,20 @@ public:
 		trace_.callee_continuation_rva = known.continuation_rva;
 		trace_.entry_stack = child_stack;
 		trace_.arguments = request.arguments;
+		if (trace_.body->status == SourceExecutionStatus::Fault && propagate_fault_) {
+			trace_.fault_image_base = child.image_base;
+			trace_.fault_image_sha256 = proof_.callback_image_sha256;
+			const auto &body = *trace_.body;
+			Require(!trace_.fault_image_sha256.empty() && body.fault == SourceFaultKind::DivideError && !body.effects.empty() &&
+				proof_.synchronous_body.unwind_divides.count(body.effects.back().id) &&
+				ClassifySourceDivideFault(body) == SourceDivisionFault::ZeroDivisor,
+				"Only a witnessed synchronous callback divide-by-zero can reach this caller's C handler", SourceExecutionStatus::Unmodeled);
+			CheckSynchronousUnwindFrame(child, body.state, proof_.synchronous_body.fixed_frame_bytes, parent_, inner_return_);
+			SourceEffectReply reply;
+			reply.outcome = SourceOutcome::Fault;
+			reply.fault = {win64_integer_divide_by_zero, body.origin.instruction_rva, 0};
+			return reply;
+		}
 		trace_.result = ScalarCallbackResult(child, *trace_.body, shape_, inner_return_);
 		SourceEffectReply reply;
 		reply.outcome = SourceOutcome::Normal;
@@ -403,6 +446,7 @@ private:
 	const Win64CallShape &shape_;
 	uint64_t inner_return_;
 	SourceCallbackTrace &trace_;
+	bool propagate_fault_;
 };
 
 SourceEffectReply ReplaySynchronousWrapper(const SourceEffectRequest &request, const InterfaceBindingPlan &original_bindings,
@@ -456,10 +500,23 @@ SourceEffectReply ReplaySynchronousWrapper(const SourceEffectRequest &request, c
 	wrapper.call_bindings = &bindings;
 	wrapper.verified_calls = &contracts;
 	wrapper.call_frames = &frames;
+	const bool propagate_fault = proof.synchronous_exception && request.effect->contract.fault == SourceFaultKind::External;
 	SynchronousWrapperEnvironment child_environment(environment, input, proof, callback->shape,
-		request.callee_stack, inner_return, trace);
+		request.callee_stack, inner_return, trace, propagate_fault);
 	trace.wrapper = std::make_shared<SourceExecutionResult>(ExecuteSourceRegion(*known.source, wrapper, child_environment));
 	SourceEffectReply reply;
+	if (propagate_fault && trace.wrapper->status == SourceExecutionStatus::Fault && trace.wrapper->fault == SourceFaultKind::External) {
+		trace.wrapper_image_base = callee_base;
+		trace.wrapper_image_sha256 = mapping.image_sha256;
+		Require(trace.body && trace.wrapper->origin.instruction_rva == known.call_rva &&
+			trace.wrapper->external_fault.callee_instruction_rva == trace.body->origin.instruction_rva,
+			"The wrapper unwind does not carry its original callback fault", SourceExecutionStatus::Unmodeled);
+		CheckSynchronousUnwindFrame(wrapper, trace.wrapper->state, known.fixed_frame_bytes, environment, continuation);
+		trace.fault_unwound = true;
+		reply.outcome = SourceOutcome::Fault;
+		reply.fault = trace.wrapper->external_fault;
+		return reply;
+	}
 	reply.outcome = SourceOutcome::Normal;
 	reply.results.push_back(ScalarCallbackResult(wrapper, *trace.wrapper, shape, continuation));
 	Require(trace.entry_rva == proof.callback_rva, "The original wrapper returned without calling the synchronous callback",
@@ -636,6 +693,12 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 			region_, input_, environment_, continuation, target->shape, callback_trace) : environment_.Perform(request);
 	} catch (const ExecutionError &) {
 		if (callback_trace.wrapper || callback_trace.body) {
+			if (callback_trace.body && callback_trace.body->status == SourceExecutionStatus::Fault) {
+				result_.state = caller;
+				result_.origin = callback_trace.body->origin;
+				result_.fault = callback_trace.body->fault;
+				result_.memory_fault = callback_trace.body->memory_fault;
+			}
 			SourceTraceEffect attempted;
 			attempted.origin = effect.origin;
 			attempted.id = effect.id;
@@ -676,6 +739,16 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 	if (reply.outcome == SourceOutcome::Fault) {
 		Require(reply.results.empty() && reply.fault.exception_code && reply.fault.callee_instruction_rva,
 			"The environment supplied an incomplete external fault observation", SourceExecutionStatus::InvalidEnvironment);
+		if (result_.effects.back().callback.fault_unwound) {
+			const auto fault = std::find_if(effect.outcomes.begin(), effect.outcomes.end(), [](const SourceEffectOutcome &outcome) {
+				return outcome.kind == SourceOutcome::Fault;
+			});
+			Require(proof->synchronous_exception && fault != effect.outcomes.end() &&
+				region_.edges.at(fault->edge.index).role == SourceEdgeRole::LocalCatch,
+				"A synchronous callback fault lacks its original caller C exception edge", unmodeled);
+			StoreToken(fault->token, effect_token_);
+			return fault->edge;
+		}
 		result_.state = caller;
 		result_.external_fault = reply.fault;
 		result_.status = SourceExecutionStatus::Fault;
@@ -702,7 +775,7 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 		returned.flags[i] = {1, 0, 0};
 	returned.rflags_rest = {64, 0, 0};
 	const auto &pending = effect.outcomes.at(0);
-	Require(effect.outcomes.size() == 1 && pending.kind == SourceOutcome::Unbound,
+	Require(effect.outcomes.size() == (effect.contract.fault == SourceFaultKind::External ? 2u : 1u) && pending.kind == SourceOutcome::Unbound,
 		"A reviewed call must resolve the original pending outcome");
 	StoreToken(pending.token, effect_token_);
 	size_t result_index = 0;
@@ -840,12 +913,6 @@ SourceEdgeId Execution::Perform(const SourceEffect &effect, const SourceBlock &b
 	return outcome->edge;
 }
 
-bool MatchesFixedStack(const SourceRuntimeBits &entry, const SourceRuntimeBits &current, uint32_t bytes)
-{
-	return entry.bits == 64 && current.bits == 64 && entry.defined_mask == WidthMask(64) && current.defined_mask == WidthMask(64) &&
-		entry.value >= bytes && current.value == entry.value - bytes;
-}
-
 void Execution::UnwindPrivateFrames(const SourceCatchTransfer &transfer, const SourceBlock &fault, SourceCaughtFault &caught)
 {
 	const auto &witness = transfer.witness;
@@ -913,23 +980,34 @@ void Execution::EnterLocalCatch(const SourceEffect &effect, const SourceEdge &ed
 {
 	const auto &transfer = region_.local_catches.at(edge.id);
 	const auto &witness = transfer.witness;
-	Require(effect.contract.fault == SourceFaultKind::Memory || effect.contract.fault == SourceFaultKind::DivideError,
+	const auto &trace = result_.effects.back();
+	const auto &callback = trace.callback;
+	const bool callback_fault = effect.kind == SourceEffectKind::UnboundCall && effect.contract.fault == SourceFaultKind::External &&
+		callback.fault_unwound && callback.body && callback.wrapper;
+	Require(effect.contract.fault == SourceFaultKind::Memory || effect.contract.fault == SourceFaultKind::DivideError || callback_fault,
 		"Local C exception replay requires a modeled synchronous fault");
 	const auto &block = region_.blocks.at(effect.point.block.index);
 	result_.state = ReadState(block.input);
-	result_.fault = effect.contract.fault;
-	result_.memory_fault = result_.effects.back().memory_fault;
+	if (callback_fault)
+		result_.origin = callback.body->origin;
+	result_.fault = callback_fault ? callback.body->fault : effect.contract.fault;
+	result_.memory_fault = callback_fault ? callback.body->memory_fault : trace.memory_fault;
 	const auto &target = region_.blocks.at(edge.to.block.index);
 	const uint32_t target_rva = witness.first_cleanup_rva ? witness.first_cleanup_rva : witness.handler_rva;
 	Require(target_rva == target.origin.instruction_rva && !target.origin.substep && !pending_local_catch_.handler_rva &&
 		Read(transfer.state.token).token == effect_token_,
 		"Local C exception transfer disagrees with the original handler, stack pointer or effect token");
 	SourceCaughtFault caught;
-	caught.origin = effect.origin;
+	caught.origin = result_.origin;
 	caught.handler_rva = witness.handler_rva;
 	caught.scope_rva = witness.scope_rva;
-	caught.fault = effect.contract.fault;
-	caught.memory_fault = result_.effects.back().memory_fault;
+	caught.fault = result_.fault;
+	caught.memory_fault = result_.memory_fault;
+	if (callback_fault) {
+		caught.callback_call_rva = effect.origin.instruction_rva;
+		caught.fault_image_sha256 = callback.fault_image_sha256;
+		caught.fault_image_base = callback.fault_image_base;
+	}
 	if (witness.callee_rva) {
 		UnwindPrivateFrames(transfer, block, caught);
 	} else {

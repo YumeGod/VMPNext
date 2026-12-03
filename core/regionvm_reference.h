@@ -114,6 +114,11 @@ struct SourceCallbackTrace {
 	SourceRuntimeBits result;
 	std::shared_ptr<const SourceExecutionResult> body;
 	std::shared_ptr<const SourceExecutionResult> wrapper;
+	std::string fault_image_sha256;
+	uint64_t fault_image_base = 0;
+	std::string wrapper_image_sha256;
+	uint64_t wrapper_image_base = 0;
+	bool fault_unwound = false;
 };
 
 struct SourceTraceEffect {
@@ -153,6 +158,9 @@ struct SourceCaughtFault {
 	uint32_t private_call_rva = 0;
 	uint32_t private_continuation_rva = 0;
 	std::vector<SourceUnwoundFrame> private_frames;
+	uint32_t callback_call_rva = 0;
+	std::string fault_image_sha256;
+	uint64_t fault_image_base = 0;
 };
 
 struct SourceExecutionResult {

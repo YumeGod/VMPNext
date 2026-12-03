@@ -510,7 +510,9 @@ void Verification::CheckLocalCatch(const SourceEffect &effect, const SourceEffec
 	const auto &record = ir.local_catches.at(outcome.edge);
 	const auto &target = ir.blocks.at(edge.to.block.index);
 	const uint32_t target_rva = witness.first_cleanup_rva ? witness.first_cleanup_rva : witness.handler_rva;
-	Require(effect.contract.fault == SourceFaultKind::DivideError || effect.contract.fault == SourceFaultKind::Memory,
+	const bool callback = effect.kind == SourceEffectKind::UnboundCall && effect.contract.fault == SourceFaultKind::External &&
+		effect.binding_is_iat && ownership.callback_catch_sites.count(effect.origin.instruction_rva);
+	Require(effect.contract.fault == SourceFaultKind::DivideError || effect.contract.fault == SourceFaultKind::Memory || callback,
 		"source-catch-outcome", "A local catch can dispatch only a modeled synchronous source fault");
 	Require(record.witness.function_rva == witness.function_rva && record.witness.handler_rva == witness.handler_rva &&
 		record.witness.scope_rva == witness.scope_rva && record.witness.frame_bytes == witness.frame_bytes &&
@@ -535,7 +537,7 @@ void Verification::CheckLocalCatch(const SourceEffect &effect, const SourceEffec
 			Require(value == outcome.token, "source-catch-token", "A local handler lacks the original fault outcome's effect token");
 		else if (port.kind == MachinePort::Register && (port.index == 4 || (witness.first_cleanup_rva && port.index == 2)))
 			Require(value == stack, "source-catch-stack", "Local dispatch must use the original establisher frame");
-		else if (witness.callee_rva && port.Nonvolatile())
+		else if ((witness.callee_rva || callback) && port.Nonvolatile())
 			Require(value == port.Value(block.input), "source-catch-nonvolatile", "Private unwind must preserve the original nonvolatile ports");
 		else if (port.kind == MachinePort::Register && port.index == 1 && witness.first_cleanup_rva) {
 			const auto &insert = ir.values.at(value.index);
