@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <set>
 #include <stdexcept>
 
@@ -39,10 +40,121 @@ SourceRuntimeBits Known(uint16_t width, uint64_t value)
 	return {width, value & Mask(width), Mask(width)};
 }
 
+struct AddressRange {
+	uint64_t begin;
+	uint64_t size;
+
+	bool Contains(uint64_t address, uint64_t length) const
+	{
+		return address >= begin && length <= size && address - begin <= size - length;
+	}
+
+	bool Overlaps(uint64_t address, uint64_t length) const
+	{
+		return size && length && (address < begin ? begin - address < length : address - begin < size);
+	}
+};
+
+class FixtureImageMemory {
+public:
+	FixtureImageMemory(const PEArchitecture &image, const SourceImageSnapshot &snapshot, const SourceAnalysis &source)
+		: bytes_(snapshot.bytes)
+	{
+		auto *segments = image.segment_list();
+		for (size_t index = 0; index < segments->count(); ++index) {
+			const auto *segment = segments->item(index);
+			const uint64_t virtual_size = segment->size() ? segment->size() : segment->physical_size();
+			regions_.push_back({{segment->address(), virtual_size}, segment->physical_offset(),
+				std::min<uint64_t>(virtual_size, segment->physical_size()), segment->flags()});
+		}
+		if (const auto *header = segments->header_segment())
+			regions_.push_back({{image.image_base(), header->physical_size()}, 0, 0, 0});
+
+		// Do not expose file representations of metadata or slots whose values
+		// have to be established by the loader. Nearby data stays readable.
+		auto *directories = image.command_list();
+		for (size_t index = 0; index < directories->count(); ++index) {
+			const auto *directory = directories->item(index);
+			if (directory->type() != IMAGE_DIRECTORY_ENTRY_SECURITY)
+				Exclude(directory->address(), directory->size());
+		}
+		for (const auto &slot : source.imports_by_slot)
+			Exclude(image.image_base() + slot.first, 8);
+		auto *delay_imports = image.delay_import_list();
+		for (size_t index = 0; index < delay_imports->count(); ++index) {
+			const auto *library = delay_imports->item(index);
+			const uint64_t table_bytes = (uint64_t(library->count()) + 1) * 8;
+			Exclude(library->module(), 8);
+			Exclude(library->iat(), table_bytes);
+			Exclude(library->bound_iat(), table_bytes);
+			Exclude(library->unload_iat(), table_bytes);
+		}
+		auto *fixups = image.fixup_list();
+		for (size_t index = 0; index < fixups->count(); ++index) {
+			const auto *fixup = fixups->item(index);
+			const bool word = fixup->type() == ftHigh || fixup->type() == ftLow;
+			Exclude(fixup->address(), word ? 2 : OperandSizeToValue(fixup->size()));
+		}
+		Exclude(image.tls_directory()->address_of_index(), 4);
+		Exclude(image.load_config_directory()->security_cookie(), 8);
+		Exclude(image.load_config_directory()->cfg_check_function(), 8);
+	}
+
+	bool Read(uint64_t address, uint16_t width, SourceRuntimeBits &result) const
+	{
+		const uint64_t length = width / 8;
+		constexpr uint32_t readable_data = IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_INITIALIZED_DATA;
+		constexpr uint32_t unsuitable = IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_DISCARDABLE;
+		for (const auto &region : regions_) {
+			if (!region.memory.Contains(address, length) || (region.flags & readable_data) != readable_data ||
+				(region.flags & unsuitable))
+				continue;
+			const uint64_t delta = address - region.memory.begin;
+			if (delta > region.file_size || length > region.file_size - delta)
+				return false;
+			const uint64_t offset = region.file_offset + delta;
+			if (offset > bytes_.size() || length > bytes_.size() - offset ||
+				std::any_of(excluded_.begin(), excluded_.end(), [=](const AddressRange &range) { return range.Overlaps(address, length); }))
+				return false;
+			uint64_t value = 0;
+			for (uint64_t index = 0; index < length; ++index)
+				value |= uint64_t(bytes_[size_t(offset + index)]) << (8 * index);
+			result = Known(width, value);
+			return true;
+		}
+		return false;
+	}
+
+	bool TouchesImage(uint64_t address, uint64_t length, bool read_only) const
+	{
+		return std::any_of(regions_.begin(), regions_.end(), [=](const Region &region) {
+			return (!read_only || !(region.flags & IMAGE_SCN_MEM_WRITE)) && region.memory.Overlaps(address, length);
+		});
+	}
+
+private:
+	struct Region {
+		AddressRange memory;
+		uint64_t file_offset;
+		uint64_t file_size;
+		uint32_t flags;
+	};
+
+	void Exclude(uint64_t address, uint64_t length)
+	{
+		if (address && length)
+			excluded_.push_back({address, length});
+	}
+
+	const std::vector<uint8_t> &bytes_;
+	std::vector<Region> regions_;
+	std::vector<AddressRange> excluded_;
+};
+
 class FixtureEnvironment : public SourceEnvironment {
 public:
-	FixtureEnvironment(const std::string &mode, const std::string &bytes, const std::string &initial_output)
-		: mode_(mode)
+	FixtureEnvironment(const FixtureImageMemory &image, const std::string &mode, const std::string &bytes, const std::string &initial_output)
+		: image_(image), mode_(mode)
 	{
 		for (uint64_t address = output_buffer; address < output_buffer + 64; ++address)
 			memory_[address] = Known(8, 0);
@@ -57,6 +169,14 @@ public:
 
 	SourceRuntimeBits Read(uint64_t address, uint16_t width) const
 	{
+		if (!width || width > 64 || width % 8)
+			throw std::runtime_error("Unsupported fixture memory read width");
+		if (!HasFixtureBytes(address, width / 8)) {
+			SourceRuntimeBits result;
+			if (image_.Read(address, width, result))
+				return result;
+			throw std::runtime_error("Fixture read has no initialized read-only PE bytes or explicit input");
+		}
 		SourceRuntimeBits result(width, 0, 0);
 		for (unsigned i = 0; i < static_cast<unsigned>(width) / 8; ++i) {
 			const auto &byte = memory_.at(address + i);
@@ -91,6 +211,16 @@ public:
 			reply.outcome = SourceOutcome::Fault;
 			fault_ = contract.requires_write_access ? "write" : "read";
 			return reply;
+		}
+		const bool write_access = contract.requires_write_access || contract.writes_memory;
+		if (write_access && !HasFixtureBytes(address, width / 8)) {
+			if (image_.TouchesImage(address, width / 8, true)) {
+				reply.outcome = SourceOutcome::Fault;
+				fault_ = "write";
+				return reply;
+			}
+			if (image_.TouchesImage(address, width / 8, false))
+				throw std::runtime_error("Fixture write requires explicit runtime state for mutable PE bytes");
 		}
 		if (contract.reads_memory)
 			reply.results.push_back(Read(address, width));
@@ -130,6 +260,15 @@ public:
 	const std::string &fault() const { return fault_; }
 
 private:
+	bool HasFixtureBytes(uint64_t address, uint16_t length) const
+	{
+		for (uint16_t index = 0; index < length; ++index) {
+			if (index > std::numeric_limits<uint64_t>::max() - address || !memory_.count(address + index))
+				return false;
+		}
+		return true;
+	}
+
 	void Install(uint64_t address, const std::string &bytes)
 	{
 		for (size_t index = 0; index < bytes.size() / 2; ++index)
@@ -141,6 +280,7 @@ private:
 			memory_[address + i] = {8, (bits.value >> (i * 8)) & 255, (bits.defined_mask >> (i * 8)) & 255};
 	}
 
+	const FixtureImageMemory &image_;
 	std::map<uint64_t, SourceRuntimeBits> memory_;
 	std::string mode_;
 	std::string fault_ = "none";
@@ -410,7 +550,8 @@ int main(int argc, char **argv)
 	const bool private_replay = private_replay_fixed || (argc > 1 && std::string(argv[1]) == "--private-object-fresh");
 	const bool predication_enabled = argc > 1 && std::string(argv[1]) == "--predication-enabled";
 	const bool predication_replay = predication_enabled || (argc > 1 && std::string(argv[1]) == "--predication-disabled");
-	const int input_index = describe_returns || describe_graph || describe_control_loop || private_replay || predication_replay ? 2 : 1;
+	const bool ordinary_replay = !(describe_returns || describe_graph || describe_control_loop || private_replay || predication_replay);
+	const int input_index = ordinary_replay ? 1 : 2;
 	PEFile image;
 	if (argc < input_index + 2 || image.Open(argv[input_index], foRead) != osSuccess || !image.arch_pe())
 		return 2;
@@ -461,13 +602,16 @@ int main(int argc, char **argv)
 		}
 		selection.members.push_back(std::move(member));
 	}
+	SourceImageSnapshot snapshot;
 	SourceAnalysis source;
 	RegionOwnershipPlan ownership;
 	std::vector<SourceRegionIR> regions;
 	ProjectError error;
 	const std::vector<EffectiveMemberSelection> effective(selection.members.size());
-	if (!AnalyzeSourceImage(architecture, selection, effective, source, error) ||
-		!BuildRegionOwnership(source, selection, ownership, error) || !LiftSourceRegions(source, ownership, regions, error)) {
+	const auto lift_mode = ordinary_replay ? SourceLiftMode::ScalarXmm : SourceLiftMode::Integer;
+	if (!CaptureSourceImage(architecture, snapshot, error) ||
+		!AnalyzeSourceImage(architecture, snapshot, selection, effective, source, error) ||
+		!BuildRegionOwnership(source, selection, ownership, error) || !LiftSourceRegions(source, ownership, regions, error, lift_mode)) {
 		std::cerr << error.reason << ' ' << error.selector << ' ' << error.detail << '\n';
 		return 3;
 	}
@@ -495,6 +639,7 @@ int main(int argc, char **argv)
 		return RunPrivateReplay(source, ownership, regions.front(), private_replay_fixed);
 	if (predication_replay)
 		return RunPredicationReplay(source, regions.front(), predication_enabled);
+	const FixtureImageMemory fixture_image(architecture, snapshot, source);
 	std::string case_id, symbol, mode, bytes, initial_output;
 	std::array<uint64_t, 4> arguments;
 	uint64_t flags = 0;
@@ -514,7 +659,7 @@ int main(int argc, char **argv)
 			const bool inject = mode.size() > 3 && mode.compare(mode.size() - 3, 3, "+af") == 0;
 			if (inject)
 				mode.erase(mode.size() - 3);
-			FixtureEnvironment environment(mode, bytes, initial_output);
+			FixtureEnvironment environment(fixture_image, mode, bytes, initial_output);
 			SourceExecutionInput input;
 			input.image_base = image_base;
 			input.entry_rva = symbols.at(symbol);
