@@ -1092,12 +1092,11 @@ bool TiXmlDocument::SaveFile( const char * filename ) const
 {
 	// The old c stuff lives on...
 	FILE* fp = TiXmlFOpen( filename, "w" );
-	assert(fp);
 	if ( fp )
 	{
 		bool result = SaveFile( fp );
-		fclose( fp );
-		return result;
+		const int closeResult = fclose( fp );
+		return result && closeResult == 0;
 	}
 	return false;
 }

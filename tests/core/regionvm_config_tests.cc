@@ -1,0 +1,202 @@
+#include "../../core/objects.h"
+#include "../../core/files.h"
+#include "../../core/core.h"
+#include "../../core/osutils.h"
+
+#include <fstream>
+#include <iterator>
+
+namespace {
+
+class ProjectLog : public ILog {
+public:
+	void Notify(MessageType type, IObject *, const std::string &message) override
+	{
+		if (type == mtError)
+			error = message;
+	}
+	void StartProgress(const std::string &, unsigned long long) override {}
+	void StepProgress(unsigned long long, bool) override {}
+	void EndProgress() override {}
+	void set_warnings_as_errors(bool) override {}
+	void set_arch_name(const std::string &) override {}
+	std::string error;
+};
+
+void WriteProjectFile(const std::string &path, const std::string &contents)
+{
+	std::ofstream stream(path.c_str(), std::ios::binary);
+	stream << contents;
+	ASSERT_TRUE(stream.good());
+}
+
+std::string ReadProjectFile(const std::string &path)
+{
+	std::ifstream stream(path.c_str(), std::ios::binary);
+	return std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+}
+
+std::string ProjectXml(const std::string &attributes, const std::string &children)
+{
+	return "<Document Version=\"2\"><VendorData Id=\"root-extra\"/>"
+		"<Protection InputFileName=\"../win64-app-msvc-amd64\" VendorSetting=\"keep\" " + attributes + ">" + children +
+		"</Protection><Script><![CDATA[-- embedded script]]></Script></Document>";
+}
+
+const char *member = "<Regions><Region Id=\"order\"><Member RVA=\"0x1000\"/></Region></Regions>";
+const char *project_directory = "test-binaries/regionvm-config";
+
+} // namespace
+
+TEST(RegionVMConfigTest, CoreRoundTripAndSaveAs)
+{
+	ASSERT_TRUE(os::PathCreate(project_directory));
+	const std::string source = std::string(project_directory) + "/source.vmp";
+	const std::string source_evidence = std::string(project_directory) + "/contract.json";
+	const std::string target_directory = std::string(project_directory) + "/moved";
+	ASSERT_TRUE(os::PathCreate(target_directory.c_str()));
+	const std::string target = target_directory + "/moved.vmp";
+	const std::string seed = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+	const std::string interfaces = "<RegionVMInterfaces Version=\"1\">"
+		"<CallDescriptor Id=\"helper\" ABI=\"win64\" Returns=\"i32\" VarArgs=\"false\">"
+		"<Import DLL=\"fixture.dll\" Name=\"Check\"/>"
+		"<Arg Type=\"u32\"/><Evidence File=\"contract.json\" SHA256=\"" + std::string(64, 'a') + "\"/>"
+		"</CallDescriptor></RegionVMInterfaces>";
+	WriteProjectFile(source_evidence, "evidence path marker");
+	WriteProjectFile(source, ProjectXml("VMBackend=\"regionvm\" RegionVMSeed=\"" + seed + "\"",
+		"<Regions><Region Id=\"order\"><Member MapAddress=\"ComputeOrder\" Index=\"2\"/>"
+		"<Member RVA=\"0x00001A00\"/><CallSite RVA=\"0x2000\" Descriptor=\"helper\"/>"
+		"</Region></Regions>" + interfaces));
+
+	ProjectLog log;
+	Core core(&log);
+	ASSERT_TRUE(core.Open(source)) << log.error;
+	core.LoadFromTemplate(*core.template_manager()->item(0));
+	TiXmlElement template_node("Template");
+	ProjectTemplate project_template(NULL, "Shared settings", false);
+	project_template.ReadFromCore(core);
+	project_template.SaveToNode(&template_node);
+	EXPECT_FALSE(template_node.Attribute("VMBackend"));
+	EXPECT_FALSE(template_node.Attribute("RegionVMSeed"));
+	EXPECT_FALSE(template_node.FirstChildElement("Regions"));
+	EXPECT_FALSE(template_node.FirstChildElement("RegionVMInterfaces"));
+	ASSERT_TRUE(core.Save());
+	const std::string canonical = ReadProjectFile(source);
+	EXPECT_NE(canonical.find("RegionVMProfile=\"max\""), std::string::npos);
+	EXPECT_NE(canonical.find("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), std::string::npos);
+	EXPECT_NE(canonical.find("RVA=\"0x1a00\""), std::string::npos);
+	EXPECT_NE(canonical.find("MapAddress=\"ComputeOrder\" Index=\"2\""), std::string::npos);
+
+	EXPECT_FALSE(core.SaveAs(target_directory + "/missing/moved.vmp"));
+	EXPECT_EQ(source, core.project_file_name());
+	EXPECT_EQ("../win64-app-msvc-amd64", core.input_file_name());
+	ASSERT_TRUE(core.Save());
+	EXPECT_NE(ReadProjectFile(source).find("File=\"contract.json\""), std::string::npos);
+	ASSERT_TRUE(core.SaveAs(target));
+	const std::string relocated = ReadProjectFile(target);
+	EXPECT_NE(relocated.find("VendorData Id=\"root-extra\""), std::string::npos);
+	EXPECT_NE(relocated.find("VendorSetting=\"keep\""), std::string::npos);
+	EXPECT_NE(relocated.find("-- embedded script"), std::string::npos);
+	TiXmlDocument document;
+	ASSERT_TRUE(document.LoadFile(target.c_str()));
+	const TiXmlElement *protection = document.RootElement()->FirstChildElement("Protection");
+	ASSERT_TRUE(protection);
+	const TiXmlElement *table = protection->FirstChildElement("RegionVMInterfaces");
+	ASSERT_TRUE(table);
+	const TiXmlElement *descriptor = table->FirstChildElement("CallDescriptor");
+	ASSERT_TRUE(descriptor);
+	const TiXmlElement *evidence = descriptor->FirstChildElement("Evidence");
+	ASSERT_TRUE(evidence);
+	ASSERT_TRUE(evidence->Attribute("File"));
+	EXPECT_EQ("evidence path marker", ReadProjectFile(os::CombinePaths(target_directory.c_str(), evidence->Attribute("File"))));
+	ASSERT_TRUE(core.Open(target)) << log.error;
+	EXPECT_FALSE(core.Compile());
+	EXPECT_NE(log.error.find("[backend-not-ready]"), std::string::npos);
+	WriteProjectFile(target, "<Document><Protection VMBackend=\"regionvm\">");
+	const std::string unreadable_copy = target_directory + "/unreadable-copy.vmp";
+	EXPECT_FALSE(core.SaveAs(unreadable_copy));
+	EXPECT_EQ(target, core.project_file_name());
+	EXPECT_FALSE(os::FileExists(unreadable_copy.c_str()));
+}
+
+TEST(RegionVMConfigTest, SavesConfigurationWithoutOpeningAnInput)
+{
+	ASSERT_TRUE(os::PathCreate(project_directory));
+	const std::string project = std::string(project_directory) + "/selection-only.vmp";
+	const std::string copy = std::string(project_directory) + "/selection-copy.vmp";
+	WriteProjectFile(project, "<Document><Protection VMBackend=\"regionvm\"/></Document>");
+	ProjectLog log;
+	Core core(&log);
+	ASSERT_TRUE(core.Open(project)) << log.error;
+	ASSERT_TRUE(core.SaveAs(copy));
+	EXPECT_TRUE(core.input_file_name().empty());
+	const std::string saved = ReadProjectFile(copy);
+	EXPECT_NE(saved.find("RegionVMProfile=\"max\""), std::string::npos);
+	EXPECT_NE(saved.find("RegionVMSeed=\"random\""), std::string::npos);
+	EXPECT_FALSE(core.Compile());
+	EXPECT_NE(log.error.find("empty-region-selection"), std::string::npos);
+}
+
+TEST(RegionVMConfigTest, FailedOpenAndReopenClearStrictSelection)
+{
+	ASSERT_TRUE(os::PathCreate(project_directory));
+	const std::string strict = std::string(project_directory) + "/random.vmp";
+	const std::string broken = std::string(project_directory) + "/broken.vmp";
+	const std::string legacy = std::string(project_directory) + "/legacy.vmp";
+	WriteProjectFile(strict, ProjectXml("VMBackend=\"regionvm\"", member));
+	WriteProjectFile(broken, ProjectXml("VMBackend=\"regionvm\" RegionVMSeed=\" random\"", member));
+	WriteProjectFile(legacy, "[ProjectInfo]\nVersion=2\nInputFileName=../win64-app-msvc-amd64\nOptions=0\nCount=0\n");
+	ProjectLog log;
+	Core core(&log);
+	ASSERT_TRUE(core.Open(strict)) << log.error;
+	ASSERT_TRUE(core.Save());
+	EXPECT_NE(ReadProjectFile(strict).find("RegionVMSeed=\"random\""), std::string::npos);
+	EXPECT_FALSE(core.Open(broken));
+	EXPECT_NE(log.error.find("invalid-regionvm-seed"), std::string::npos);
+	EXPECT_TRUE(core.project_file_name().empty());
+	EXPECT_EQ(static_cast<IFile *>(NULL), core.input_file());
+	ASSERT_TRUE(core.Open(legacy)) << log.error;
+	ASSERT_TRUE(core.Save());
+	EXPECT_EQ(ReadProjectFile(legacy).find("VMBackend"), std::string::npos);
+	core.Close();
+	EXPECT_TRUE(core.Compile());
+}
+
+TEST(RegionVMConfigTest, RejectMalformedProjectDeclarations)
+{
+	ASSERT_TRUE(os::PathCreate(project_directory));
+	const std::string path = std::string(project_directory) + "/malformed.vmp";
+	const struct {
+		const char *attributes;
+		const char *children;
+		const char *reason;
+	} cases[] = {
+		{ "VMBackend=\"RegionVM\"", member, "invalid-vm-backend" },
+		{ "VMBackend=\"\"", "", "invalid-vm-backend" },
+		{ "VMBackend=\"legacy\"", member, "regionvm-config-with-legacy" },
+		{ "RegionVMProfile=\"max\"", "", "regionvm-config-with-legacy" },
+		{ "VMBackend=\"regionvm\" RegionVMProfile=\"bootstrap\"", member, "invalid-regionvm-profile" },
+		{ "VMBackend=\"regionvm\" RegionVMSeed=\"0xff\"", member, "invalid-regionvm-seed" },
+		{ "VMBackend=\"legacy\" VMBackend=\"regionvm\"", member, "invalid-project-xml" },
+		{ "VMBackend=regionvm", member, "invalid-project-xml" },
+		{ "VMBackend=\"regionvm\"", "<Regions><Region Id=\"r\"/></Regions>", "empty-region" },
+		{ "VMBackend=\"regionvm\"", "<Regions><Region Id=\"r\"><Member RVA=\"0x100000000\"/></Region></Regions>", "invalid-selector" },
+		{ "VMBackend=\"regionvm\"", "<Regions><Region Id=\"r\"><Member RVA=\"0x0A\"/><Member RVA=\"0xa\"/></Region></Regions>", "duplicate-member" },
+		{ "VMBackend=\"regionvm\"", "<Regions><Region Id=\"r\"><Member MapAddress=\"F\" Index=\"0junk\"/></Region></Regions>", "invalid-selector" },
+		{ "VMBackend=\"regionvm\"", "<Regions><Region Id=\"r\"><Member Unknown=\"F\"/></Region></Regions>", "unknown-attribute" },
+	};
+	ProjectLog log;
+	Core core(&log);
+	for (const auto &test : cases) {
+		SCOPED_TRACE(test.attributes);
+		SCOPED_TRACE(test.children);
+		WriteProjectFile(path, ProjectXml(test.attributes, test.children));
+		EXPECT_FALSE(core.Open(path));
+		EXPECT_NE(log.error.find(std::string("[") + test.reason + "]"), std::string::npos) << log.error;
+		EXPECT_NE(log.error.find(path), std::string::npos) << log.error;
+		EXPECT_EQ(static_cast<IFile *>(NULL), core.input_file());
+	}
+	WriteProjectFile(path, "[ProjectInfo]\nInputFileName=unused.exe\nVMBackend=\n");
+	EXPECT_FALSE(core.Open(path));
+	EXPECT_NE(log.error.find("regionvm-requires-xml"), std::string::npos) << log.error;
+}

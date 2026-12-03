@@ -59,4 +59,7 @@
 	default_values_[lsWatermark] = replace_escape_chars("Watermark");
 	default_values_[lsWatermarkIsDisabled] = replace_escape_chars("Watermark \"%s\" is disabled for usage");
 	default_values_[lsWatermarkNotFound] = replace_escape_chars("Watermark \"%s\" not found in the watermark list");
+	default_values_[lsProjectConfigurationError] = replace_escape_chars("Invalid project configuration");
+	default_values_[lsRegionVMEmptySelection] = replace_escape_chars("RegionVM requires at least one region with a member");
+	default_values_[lsRegionVMBackendNotReady] = replace_escape_chars("The RegionVM backend is unavailable");
 };

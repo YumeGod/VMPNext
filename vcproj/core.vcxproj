@@ -51,6 +51,9 @@
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Checked|x64'">Create</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\core\processors.cc" />
+    <ClCompile Include="..\core\regionvm_config.cc" />
+    <ClCompile Include="..\core\regionvm_interfaces.cc" />
+    <ClCompile Include="..\core\regionvm_project_xml.cc" />
     <ClCompile Include="..\core\script.cc" />
     <ClCompile Include="..\core\streams.cc" />
     <ClCompile Include="..\runtime\crypto.cc" />
@@ -77,6 +80,9 @@
     <ClInclude Include="..\core\pefile.h" />
     <ClInclude Include="..\core\precompiled.h" />
     <ClInclude Include="..\core\processors.h" />
+    <ClInclude Include="..\core\regionvm_config.h" />
+    <ClInclude Include="..\core\regionvm_interfaces.h" />
+    <ClInclude Include="..\core\regionvm_project_xml.h" />
     <ClInclude Include="..\core\script.h" />
     <ClInclude Include="..\core\streams.h" />
     <ClInclude Include="..\core\objc.h" />

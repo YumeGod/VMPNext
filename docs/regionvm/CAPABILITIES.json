@@ -1,0 +1,295 @@
+{
+  "schema_version": 1,
+  "spec_sha256": "cba9d2776097fce068f4ab2244d5ada99e998a4fd40fb27858a1aa6c886d0530",
+  "product_target": "native Windows user-mode AMD64 PE32+",
+  "production_profile": "max",
+  "capabilities": [
+    {
+      "capability_id": "integer-values",
+      "stage": "M2–M5",
+      "state": "Pending",
+      "required_forms": [
+        "8/16/32/64-bit integer register and ordinary memory operands",
+        "MOV, extensions, LEA, ADD/ADC/SUB/SBB/CMP, INC/DEC/NEG, boolean operations, shifts/rotates, multiplication/division",
+        "AL/AH/AX/EAX writeback and readable flags"
+      ],
+      "accepted_forms": [],
+      "preconditions": [
+        "Identify concrete opcode form and width",
+        "Track defined, preserved and undefined bits per effect",
+        "Include potential division faults and masked shift counts"
+      ],
+      "required_positive_cases": [
+        "C01",
+        "C04-E"
+      ],
+      "required_negative_cases": [],
+      "implementation": [],
+      "positive_tests": [],
+      "negative_tests": [],
+      "product_evidence": []
+    },
+    {
+      "capability_id": "regional-control",
+      "stage": "M2–M5",
+      "state": "Pending",
+      "required_forms": [
+        "Jcc, SETcc, CMOVcc, direct JMP/CALL, near RET",
+        "Multi-entry and multi-exit regions, resolved finite indirect sets, loops, internal calls, recursion"
+      ],
+      "accepted_forms": [],
+      "preconditions": [
+        "Own whole instructions and identify all reachable entries",
+        "Preserve parallel merges, loop-carried dependencies, private-call returns and independent activations"
+      ],
+      "required_positive_cases": [
+        "C02",
+        "C07"
+      ],
+      "required_negative_cases": [
+        "Unknown edge or middle-of-instruction entry"
+      ],
+      "implementation": [],
+      "positive_tests": [],
+      "negative_tests": [],
+      "product_evidence": []
+    },
+    {
+      "capability_id": "source-stack-and-aliases",
+      "stage": "M2–M6",
+      "state": "Pending",
+      "required_forms": [
+        "Known frame layouts, caller-owned objects, shared backing, overlapping reads/writes, synchronous borrow and reentry"
+      ],
+      "accepted_forms": [],
+      "preconditions": [
+        "Prove frame and alias contracts and preserve overlapping accesses, lifetime and observable addresses",
+        "Borrowed ranges must not overlap actual outgoing argument slots unless a verified adapter preserves the alias"
+      ],
+      "required_positive_cases": [
+        "C03-E",
+        "C07"
+      ],
+      "required_negative_cases": [
+        "C03-R"
+      ],
+      "implementation": [],
+      "positive_tests": [],
+      "negative_tests": [],
+      "product_evidence": []
+    },
+    {
+      "capability_id": "memory-and-faults",
+      "stage": "M2–M6",
+      "state": "Pending",
+      "required_forms": [
+        "Ordered external reads/writes, unaligned accesses, page faults and already committed effects"
+      ],
+      "accepted_forms": [],
+      "preconditions": [
+        "Preserve fault site, direction, address, error and committed state",
+        "Do not execute unselected effects"
+      ],
+      "required_positive_cases": [
+        "C03-E",
+        "C04-E"
+      ],
+      "required_negative_cases": [
+        "C04-R"
+      ],
+      "implementation": [],
+      "positive_tests": [],
+      "negative_tests": [],
+      "product_evidence": []
+    },
+    {
+      "capability_id": "atomic-operations",
+      "stage": "M2–M6",
+      "state": "Pending",
+      "required_forms": [
+        "Admitted atomic RMW forms, LOCK/fence ordering, success and failure of compare-exchange"
+      ],
+      "accepted_forms": [],
+      "preconditions": [
+        "Establish instruction form, alignment and order; one equivalent observable atomic operation per source RMW"
+      ],
+      "required_positive_cases": [
+        "C05-E"
+      ],
+      "required_negative_cases": [
+        "C05-R"
+      ],
+      "implementation": [],
+      "positive_tests": [],
+      "negative_tests": [],
+      "product_evidence": []
+    },
+    {
+      "capability_id": "win64-abi",
+      "stage": "M2–M6",
+      "state": "Pending",
+      "required_forms": [
+        "Direct and described external calls, callbacks, recursion, concurrent activations",
+        "Win64 GPR/XMM preservation, shadow space, stack arguments, supported variadic and sret forms"
+      ],
+      "accepted_forms": [],
+      "preconditions": [
+        "Bind descriptor and sources to actual callsite bytes and target",
+        "Verify stack alignment, callback entry, ABI state and continuations"
+      ],
+      "required_positive_cases": [
+        "C02",
+        "C03-E",
+        "C05-E",
+        "C06-E"
+      ],
+      "required_negative_cases": [
+        "C03-R",
+        "C06-R"
+      ],
+      "implementation": [],
+      "positive_tests": [],
+      "negative_tests": [],
+      "product_evidence": []
+    },
+    {
+      "capability_id": "exception-recovery",
+      "stage": "M2–M6",
+      "state": "Pending",
+      "required_forms": [
+        "Admitted synchronous faults, native unwinding across generated frames and a verified compiler language handler"
+      ],
+      "accepted_forms": [],
+      "preconditions": [
+        "Preserve original handler selection, stack cleanup and earlier effects; match the exact EH format and runtime"
+      ],
+      "required_positive_cases": [
+        "C04-E",
+        "C06-E"
+      ],
+      "required_negative_cases": [
+        "C06-R"
+      ],
+      "implementation": [],
+      "positive_tests": [],
+      "negative_tests": [],
+      "product_evidence": []
+    },
+    {
+      "capability_id": "pe-and-product-policy",
+      "stage": "M5–M6",
+      "state": "Pending",
+      "required_forms": [
+        "Native user-mode AMD64 PE32+ EXE/DLL",
+        "Relocation, ASLR, unwind tables, public entries, effective SDK/loader/registration policy and packing"
+      ],
+      "accepted_forms": [],
+      "preconditions": [
+        "Match all source requests and reachable entries to verified final PE bytes",
+        "Keep the effective policy on both successful and rejected paths"
+      ],
+      "required_positive_cases": [
+        "C06-E",
+        "C07"
+      ],
+      "required_negative_cases": [
+        "C06-R"
+      ],
+      "implementation": [],
+      "positive_tests": [],
+      "negative_tests": [],
+      "product_evidence": []
+    },
+    {
+      "capability_id": "whole-region-rewriting",
+      "stage": "M4–M8",
+      "state": "Pending",
+      "required_forms": [
+        "Default eight whole-region candidates and at least two distinguishable legal rewrites executed as real PEs in the named positive case"
+      ],
+      "accepted_forms": [],
+      "preconditions": [
+        "Preserve all required exits, fault and effect edges; exhibit changes across blocks with real downstream consumers"
+      ],
+      "required_positive_cases": [
+        "C02",
+        "C07",
+        "section-11-rewrite-positive"
+      ],
+      "required_negative_cases": [],
+      "implementation": [],
+      "positive_tests": [],
+      "negative_tests": [],
+      "product_evidence": []
+    },
+    {
+      "capability_id": "multi-output-circuits",
+      "stage": "M4–M8",
+      "state": "Pending",
+      "required_forms": [
+        "Bitwise and grouped carry families selected for the same real cross-instruction window, each built and executed as a PE"
+      ],
+      "accepted_forms": [],
+      "preconditions": [
+        "Verify data, readable flag and continuation bindings; match final def/use to two-input witnesses"
+      ],
+      "required_positive_cases": [
+        "C01",
+        "C07",
+        "section-11-circuit-positive"
+      ],
+      "required_negative_cases": [],
+      "implementation": [],
+      "positive_tests": [],
+      "negative_tests": [],
+      "product_evidence": []
+    },
+    {
+      "capability_id": "pure-dual-arm-evaluation",
+      "stage": "M4–M8",
+      "state": "Pending",
+      "required_forms": [
+        "Both pure arms and merge executed in one window on both conditions, with a disabled equivalent variant"
+      ],
+      "accepted_forms": [],
+      "preconditions": [
+        "Closed common postdominator; both arms finite, total and effect-free"
+      ],
+      "required_positive_cases": [
+        "C04-E",
+        "section-11-both-arms-positive"
+      ],
+      "required_negative_cases": [
+        "Potential divide-by-zero, faulting load, store, external call, atomic or unbounded path"
+      ],
+      "implementation": [],
+      "positive_tests": [],
+      "negative_tests": [],
+      "product_evidence": []
+    },
+    {
+      "capability_id": "private-object-access",
+      "stage": "M4–M8",
+      "state": "Pending",
+      "required_forms": [
+        "encoded-direct and encoded-scan on the same qualified private object",
+        "Read/write full capacity including tail when logical length is smaller; 1/2/4/8-byte little-endian and overlapping accesses"
+      ],
+      "accepted_forms": [],
+      "preconditions": [
+        "Prove unique valid backing, lifetime, alignment, physical capacity, no address escape and source fault semantics"
+      ],
+      "required_positive_cases": [
+        "C03-E",
+        "section-11-full-capacity-positive"
+      ],
+      "required_negative_cases": [
+        "Out-of-domain index, escaping pointer and callback-retained pointer"
+      ],
+      "implementation": [],
+      "positive_tests": [],
+      "negative_tests": [],
+      "product_evidence": []
+    }
+  ]
+}

@@ -16,6 +16,9 @@ SOURCES := \
 	packer.cc \
 	pefile.cc \
 	processors.cc \
+	regionvm_config.cc \
+	regionvm_interfaces.cc \
+	regionvm_project_xml.cc \
 	script.cc \
 	streams.cc) \
 	../runtime/crypto.cc

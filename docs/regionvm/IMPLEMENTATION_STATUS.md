@@ -9,7 +9,9 @@
 | M0.1 基线环境 | Completed | 最初 Release x64 基线提交 `daa98b7`。依用户更新另以 Debug x64、指定的本地 INI 和同一基线源代码复跑。两配置分别记账。 |
 | M0.2 旧产品基线 | Completed | Debug x64 同一原生 PE、四种公开业务、23 个用例。注册配置 N/V/U/M 均逐例验证；未注册拒绝、未知超时、未执行分别留档。六份旧后端 PE 的实际构造和普通 CLI 产物散列一致。 |
 | M0.3 独立协议 | Blocked | M0.2 基线提交 `b947275`。公开样本、实验臂、校准和统计规则已登记；尚无独立分析者清单、隐藏样本承诺、独立判分端和用于选主 B 的独立实测。[协议草案](VALIDATION_PROTOCOL.json) |
-| M1.1–M1.3 配置与入口 | Pending | 依赖 M0.1、M0.2。XML 往返、按来源选择、拒绝事务和 Lua 生命周期待测。 |
+| M1.1 项目配置往返 | Completed | Debug x64 已核验 Core 往返、模板、重复打开、接口表、错误输入及正常 CLI 三种入口。运行目录和适用范围见下文。 |
+| M1.2 请求锁定与分派 | In Progress | 选择来源、SDK 锁定和暂存事务正在集成。普通产品请求的独立复验待完成。 |
+| M1.3 CLI 与 Lua | Pending | 依赖 M1.2。多 Core 脚本身份、冻结边界和事务钩子待验证。 |
 | M2.1–M2.3 源语义 | Pending | 依赖 M1。所有权、提升、外调与回调绑定待验证。 |
 | M3.1–M3.2 语义验证 | Pending | 依赖 M2。原生差分、参考执行器和实例化证明待验证。 |
 | M4.1–M4.3 区域生成 | Pending | 依赖 M3。联合表示和四项机制均待实现及验证。 |
@@ -23,7 +25,7 @@
 
 | 需求 | 状态 | 所需验收与所属阶段 |
 | --- | --- | --- |
-| RVM-01 | Pending | M1/M6，后端配置往返、产品分派和旧模式回归。 |
+| RVM-01 | In Progress | M1.1 项目配置已通过往返和拒绝测试。完整产品分派及 M6 策略待验证。 |
 | RVM-02 | Pending | M2/M4，C02、C07 的入口、出口和调用闭包。 |
 | RVM-03 | Pending | M2/M3，C01 原生差分、定义位与活位证明。 |
 | RVM-04 | Pending | M2–M6，效果序列、异常、原子和别名的正反例。 |
@@ -33,8 +35,8 @@
 | RVM-08 | Pending | M4/M5/M7/M8，双臂及合流的执行轨迹、单次效果提交，两个索引下含容量尾部的完整物理访问序列与逐字节结果。 |
 | RVM-09 | Pending | M2–M6，递归、回调、线程、ABI 与展开的实测。 |
 | RVM-10 | Pending | M5/M6，许可、SDK、最终 PE 公开入口与策略覆盖。 |
-| RVM-11 | Pending | M1/M7/M8，固定 seed、并发重放及陌生业务迁移。 |
-| RVM-12 | Pending | M1/M6，请求对账、拒绝、旧输出保全、原子发布。 |
+| RVM-11 | In Progress | M1.1 已验证 fixed/random 配置存取。M7 并发重放及 M8 陌生业务迁移待测。 |
+| RVM-12 | In Progress | M1.1 已验证严格请求被拒时保全旧输出。成员对账、完整事务和发布故障矩阵待验证。 |
 | RVM-13 | In Progress | M0/M8，已取得旧产品对照。冻结、独立采集和判分仍缺。 |
 | RVM-14 | In Progress | M0–M8，本页登记各阶段、运行证据和缺口。 |
 
@@ -92,6 +94,14 @@ Windows 11 x64 25H2，构建 26200.9974。MSBuild 18.12.3.55912，v145，MSVC 14
 M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.json`。其中绑定原始取证时的状态和散列。可运行的 Debug 原生、Virtualization、Ultra 为独立实验提供工程输入。已登记工程集内相同覆盖下的主 B 决策规则：比较同预算下的独立重建率，实测同分时选择 Virtualization，另列 Ultra。当前两项重建率均未知，主 B 尚未选定。规则、四项消融、样本分层、预算和门槛见协议草案。
 
 尚未取得独立方控制的至少 24 个隐藏工作负载、6 个业务域、至少 5 位独立分析者或小组、分配承诺和判卷资料。草案中这些字段保留为空，协议状态为 `not_frozen`。工程开发集的 23 个公开输入只用于工程验证。M8.2 与 M8.3 缺少实测，未报告恢复率、置信区间或保护强度。
+
+## M1.1 项目与严格请求
+
+实现位于 `core/core.cc`、`core/regionvm_config.*`、`core/regionvm_project_xml.*` 和 `core/regionvm_interfaces.*`。在 Core 验证 XML 默认值及固定 seed、区域成员与接口表往返、模板隔离、未知项目数据保留、SaveAs 路径重基、失败后的状态和后续 Open。发现 TinyXML 在 Debug 对无法打开的存盘路径触发断言，已改为向调用方返回写入失败，并验证失败后仍可保存原工程。[Core 用例](../../tests/core/regionvm_config_tests.cc) · [接口表用例](../../tests/core/regionvm_interfaces_tests.cc) · [CLI 用例](../../tests/console/test_console.py)
+
+主仓库最终执行上列 Debug Test 和 Console 命令，退出码均为 0，耗时分别为 97.330 秒和 0.827 秒。核心套件报告 74 项，运行时 23 项，CLI 10 项。既有 x86 语料及宿主限制同 M0.1。保留测试目录再次执行两组 RegionVM 专用 GTest，9/9，保存了 GTest XML、规范化项目和反例。首次主仓库集成时复制的源文件时间戳早于已有 `core.obj`，MSBuild 复用了旧对象，4 个配置测试失败。刷新输入后确认实际重新编译 `core.cc`。另在部署版发现包含未声明实体的严格工程误报 `backend-not-ready`，现已在解析配置时报告 `invalid-project-xml`。最终报告与日志在 `tmp/regionvm/m11-debug-final/`，两个修正前的运行在 `tmp/regionvm/m11-debug-main/` 和 `tmp/regionvm/m11-debug-main-fresh/`，实体反例在 `tmp/regionvm/m11-markup-probe/`。
+
+实际部署的 Debug CLI 为 22,049,792 字节，SHA-256 为 `e14af5c621d2cd6cd96fbab82f3f823b09ff5c995a6b79216218cb552cacba28`。沿用 M0 的误报输入，以项目位置参数、显式 `-pf` 及自动关联工程分别对新目标和已有可执行文件调用，共 6/6 次退出 1 并报告 `backend-not-ready`。新路径仍不存在，原目标的字节与最后写入时间均一致，随后实跑输出 `shipping 131` 并退出 0。逐次记录在 `tmp/regionvm/m11-debug-final-public/review.json`。该组数据用于项目配置与拒绝验收；RegionVM 区域实产物数仍为 0。各项产品能力待验范围见[能力矩阵](CAPABILITIES.json)。
 
 ## 产品与强度结论
 

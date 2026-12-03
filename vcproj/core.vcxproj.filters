@@ -30,6 +30,15 @@
     <ClCompile Include="..\core\processors.cc">
       <Filter>src</Filter>
     </ClCompile>
+    <ClCompile Include="..\core\regionvm_config.cc">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\core\regionvm_interfaces.cc">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\core\regionvm_project_xml.cc">
+      <Filter>src</Filter>
+    </ClCompile>
     <ClCompile Include="..\core\streams.cc">
       <Filter>src</Filter>
     </ClCompile>
@@ -93,6 +102,15 @@
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="..\core\processors.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="..\core\regionvm_config.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="..\core\regionvm_interfaces.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="..\core\regionvm_project_xml.h">
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="..\core\objects.h">

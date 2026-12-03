@@ -1,6 +1,8 @@
 #ifndef CORE_H
 #define CORE_H
 
+#include <memory>
+
 #include "../runtime/common.h"
 
 enum ProjectOption {
@@ -56,6 +58,10 @@ struct LicenseDate {
 };
 
 class Core;
+class TiXmlDocument;
+namespace regionvm {
+struct ProjectConfig;
+}
 class BigNumber;
 class ProjectTemplate;
 class ProjectTemplateManager;
@@ -508,9 +514,10 @@ public:
 private:
 	HANDLE BeginCompileTransaction();
 	void EndCompileTransaction(HANDLE locked_file, bool commit);
-	bool LoadFromXML(const char *project_file_name);
+	void LoadFromXML(const char *project_file_name, TiXmlDocument &document);
 	bool LoadFromIni(const char *project_file_name);
 	void LoadDefaultFunctions();
+	bool SaveProject(const std::string &source_project, const regionvm::ProjectConfig &config);
 	std::string default_output_file_name() const;
 
 	std::string project_file_name_;
@@ -534,6 +541,7 @@ private:
 	std::string license_data_file_name_;
 	LicensingManager *licensing_manager_;
 	FileManager *file_manager_;
+	std::unique_ptr<regionvm::ProjectConfig> regionvm_config_;
 
 	// no copy ctr or assignment op
 	Core(const Core &);

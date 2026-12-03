@@ -12,6 +12,7 @@
 #include "elffile.h"
 #include "lang.h"
 #include "core.h"
+#include "regionvm_config.h"
 
 #ifdef __APPLE__
 #include <Security/SecKey.h>
@@ -429,7 +430,7 @@ std::string WatermarkManager::CreateValue() const
 
 Core::Core(ILog *log /*=NULL*/)
 	: IObject(), log_(log), input_file_(NULL), output_file_(NULL), watermark_(NULL), output_architecture_(NULL),
-	options_(0), vm_options_(0)
+	options_(0), vm_options_(0), regionvm_config_(new regionvm::ProjectConfig)
 {
 	licensing_manager_ = new LicensingManager(this);
 	file_manager_ = new FileManager(this);
@@ -465,32 +466,8 @@ Core::~Core()
 	delete licensing_manager_;
 }
 
-static std::string GetProjectFileName(std::string &exe_file_name)
+static std::string FindAssociatedProject(const std::string &exe_file_name)
 {
-	TiXmlDocument doc;
-	std::string project_file_name = exe_file_name;
-
-	if (doc.LoadFile(project_file_name.c_str())) {
-		TiXmlElement *root_node = doc.FirstChildElement("Document");
-		if (root_node) {
-			exe_file_name.clear();
-			TiXmlElement *protection_node = root_node->FirstChildElement("Protection");
-			if (protection_node)
-				protection_node->QueryStringAttribute("InputFileName", &exe_file_name);
-			if (!exe_file_name.empty())
-				exe_file_name = os::CombinePaths(os::ExtractFilePath(project_file_name.c_str()).c_str(), exe_file_name.c_str());
-			return project_file_name;
-		}
-	}
-
-	IniFile ini_file(exe_file_name.c_str());
-	if (ini_file.ReadSection("ProjectInfo").size()) {
-		exe_file_name = ini_file.ReadString("ProjectInfo", "InputFileName");
-		if (!exe_file_name.empty())
-			exe_file_name = os::CombinePaths(os::ExtractFilePath(project_file_name.c_str()).c_str(), exe_file_name.c_str());
-		return project_file_name;
-	}
-
 	std::string file_name_new = exe_file_name + ".vmp";
 	std::string file_name_old = os::ChangeFileExt(exe_file_name.c_str(), ".vmp");
 
@@ -498,6 +475,18 @@ static std::string GetProjectFileName(std::string &exe_file_name)
 		return file_name_new;
 
 	return file_name_old;
+}
+
+static std::string ProjectErrorMessage(const std::string &file_name, const regionvm::ProjectError &error)
+{
+	std::string message = "[" + error.reason + "] " + language[lsProjectConfigurationError] + " " + file_name;
+	if (error.location.row > 0)
+		message += string_format("(%d,%d)", error.location.row, error.location.column);
+	if (!error.location.path.empty())
+		message += " " + error.location.path;
+	if (!error.selector.empty())
+		message += " [" + error.selector + "]";
+	return message + ": " + error.detail;
 }
 
 std::string Core::default_output_file_name() const
@@ -517,13 +506,38 @@ std::string Core::default_license_data_file_name() const
 
 bool Core::Open(const std::string &file_name, const std::string &user_project_file_name, const std::string &user_licensing_params_file_name)
 {
-	std::string exe_file_name;
+	using namespace regionvm;
+	std::string exe_file_name = file_name;
 	size_t i;
 
 	Close();
-
-	exe_file_name = file_name;
-	project_file_name_ = (user_project_file_name.empty()) ? GetProjectFileName(exe_file_name) : user_project_file_name;
+	std::unique_ptr<Core, void (*)(Core *)> close_failed(this, [](Core *core) { core->Close(); });
+	ProjectConfig config;
+	TiXmlDocument document;
+	ProjectError project_error;
+	ProjectFormat project_format;
+	std::string project_input;
+	if (user_project_file_name.empty()) {
+		project_file_name_ = file_name;
+		const bool is_vmp = _strcmpi(os::ExtractFileExt(file_name.c_str()).c_str(), ".vmp") == 0;
+		project_format = ReadProject(project_file_name_, is_vmp ? ProjectLookup::Explicit : ProjectLookup::Input,
+			document, config, project_input, project_error);
+		if (project_format == ProjectFormat::Other) {
+			project_file_name_ = FindAssociatedProject(exe_file_name);
+			project_format = ReadProject(project_file_name_, ProjectLookup::Associated,
+				document, config, project_input, project_error);
+		} else if (project_format == ProjectFormat::Xml || project_format == ProjectFormat::Ini) {
+			exe_file_name = project_input.empty() ? project_input : os::CombinePaths(project_path().c_str(), project_input.c_str());
+		}
+	} else {
+		project_file_name_ = user_project_file_name;
+		project_format = ReadProject(project_file_name_, ProjectLookup::Explicit,
+			document, config, project_input, project_error);
+	}
+	if (project_format == ProjectFormat::Error) {
+		Notify(mtError, NULL, ProjectErrorMessage(project_file_name_, project_error));
+		return false;
+	}
 
 #ifdef __APPLE__
 	std::string new_file_name = os::GetMainExeFileName(exe_file_name.c_str());
@@ -599,7 +613,14 @@ bool Core::Open(const std::string &file_name, const std::string &user_project_fi
 		messages_[i] = default_template->message(i);
 	}
 
-	if (!LoadFromXML(project_file_name_.c_str()) && !LoadFromIni(project_file_name_.c_str())) {
+	if (project_format == ProjectFormat::Xml) {
+		LoadFromXML(project_file_name_.c_str(), document);
+	} else if (project_format == ProjectFormat::Ini) {
+		if (!LoadFromIni(project_file_name_.c_str())) {
+			Notify(mtError, NULL, "[project-read-failed] " + project_file_name_);
+			return false;
+		}
+	} else {
 		if (input_file_) {
 			if (log_)
 				log_->StartProgress(string_format("%s %s...", language[lsLoading].c_str(), os::ExtractFileName(project_file_name_.c_str()).c_str()), 0);
@@ -622,12 +643,13 @@ bool Core::Open(const std::string &file_name, const std::string &user_project_fi
 
 	licensing_manager_->Open(os::CombinePaths(project_path().c_str(), license_data_file_name_.c_str()));
 
+	*regionvm_config_ = std::move(config);
+	close_failed.release();
 	return true;
 }
 
-bool Core::LoadFromXML(const char *project_file_name)
+void Core::LoadFromXML(const char *project_file_name, TiXmlDocument &document)
 {
-	TiXmlDocument doc;
 	TiXmlElement *root_node, *script_node, *protection_node, *procedures_node, *procedure_node, *objects_node, *object_node,
 		*messages_node, *message_node, *folders_node, *folder_node, *ext_command_node;
 	size_t i, j;
@@ -641,12 +663,7 @@ bool Core::LoadFromXML(const char *project_file_name)
     unsigned int u, version;
 	unsigned int func_index;
 
-	if (!doc.LoadFile(project_file_name))
-		return false;
-
-	root_node = doc.FirstChildElement("Document");
-	if (!root_node)
-		return false;
+	root_node = document.FirstChildElement("Document");
 
 	version = 1;
 	root_node->QueryUnsignedAttribute("Version", &version);
@@ -948,7 +965,6 @@ bool Core::LoadFromXML(const char *project_file_name)
 			script_->set_text(std::string(str));
 	}
 
-	return true;
 }
 
 bool Core::LoadFromIni(const char *project_file_name)
@@ -964,7 +980,8 @@ bool Core::LoadFromIni(const char *project_file_name)
 	IFunction *function;
 	IArchitecture *arch;
 
-	IniFile doc(project_file_name);
+	const std::string absolute_path = os::CombinePaths(os::GetCurrentPath().c_str(), project_file_name);
+	IniFile doc(absolute_path.c_str());
 	if (doc.ReadSection("ProjectInfo").empty())
 		return false;
 
@@ -1103,23 +1120,43 @@ void Core::LoadFromTemplate(const ProjectTemplate &pt)
 
 bool Core::SaveAs(const std::string &file_name)
 {
-	std::string old_project_file_name = project_file_name_;
-	std::string old_input_file_name = input_file_name_;
-	std::string old_output_file_name = output_file_name_;
-	std::string old_license_data_file_name = license_data_file_name_;
-	std::string new_project_path = os::ExtractFilePath(file_name.c_str());
-
-	input_file_name_ = os::SubtractPath(new_project_path.c_str(), os::CombinePaths(project_path().c_str(), input_file_name().c_str()).c_str());
-	output_file_name_ = os::SubtractPath(new_project_path.c_str(), os::CombinePaths(project_path().c_str(), output_file_name().c_str()).c_str());
-	license_data_file_name_ = os::SubtractPath(new_project_path.c_str(), os::CombinePaths(project_path().c_str(), license_data_file_name().c_str()).c_str());
-	project_file_name_ = file_name;
-	if (!Save()) {
-		input_file_name_ = old_input_file_name;
-		output_file_name_ = old_output_file_name;
-		project_file_name_ = old_project_file_name;
-		license_data_file_name_ = old_license_data_file_name;
-		return false;
+	const bool is_regionvm = regionvm_config_->backend == regionvm::Backend::RegionVM;
+	std::string old_directory = project_path();
+	std::string new_directory = os::ExtractFilePath(file_name.c_str());
+	regionvm::ProjectConfig config = *regionvm_config_;
+	if (is_regionvm) {
+		const std::string current_directory = os::GetCurrentPath();
+		old_directory = os::CombinePaths(current_directory.c_str(), old_directory.c_str());
+		new_directory = os::CombinePaths(current_directory.c_str(), new_directory.c_str());
+		regionvm::RebaseEvidencePaths(config.interfaces, old_directory, new_directory);
 	}
+
+	const auto rebase = [&](const std::string &path) {
+		if (is_regionvm && path.empty())
+			return path;
+		return os::SubtractPath(new_directory.c_str(), os::CombinePaths(old_directory.c_str(), path.c_str()).c_str());
+	};
+	std::string old_input_file_name = rebase(input_file_name_);
+	std::string old_output_file_name = rebase(output_file_name_);
+	std::string old_license_data_file_name = rebase(license_data_file_name_);
+	std::string old_project_file_name = file_name;
+	const auto swap_paths = [&]() {
+		input_file_name_.swap(old_input_file_name);
+		output_file_name_.swap(old_output_file_name);
+		license_data_file_name_.swap(old_license_data_file_name);
+		project_file_name_.swap(old_project_file_name);
+	};
+	swap_paths();
+	try {
+		if (!SaveProject(is_regionvm ? old_project_file_name : project_file_name_, config)) {
+			swap_paths();
+			return false;
+		}
+	} catch (...) {
+		swap_paths();
+		throw;
+	}
+	*regionvm_config_ = std::move(config);
 
 	if (output_file_name_ != old_output_file_name 
 		|| license_data_file_name_ != old_license_data_file_name
@@ -1130,13 +1167,47 @@ bool Core::SaveAs(const std::string &file_name)
 
 bool Core::Save()
 {
+	return SaveProject(project_file_name_, *regionvm_config_);
+}
+
+bool Core::SaveProject(const std::string &source_project, const regionvm::ProjectConfig &config)
+{
+	const bool is_regionvm = config.backend == regionvm::Backend::RegionVM;
+	TiXmlDocument doc;
+	if (is_regionvm) {
+		regionvm::ProjectConfig disk_config;
+		regionvm::ProjectError error;
+		std::string input;
+		if (regionvm::ReadProject(source_project, regionvm::ProjectLookup::Explicit, doc,
+			disk_config, input, error) != regionvm::ProjectFormat::Xml) {
+			if (error.reason.empty()) {
+				error.reason = "invalid-project-xml";
+				error.detail = "Expected the source XML project";
+			}
+			Notify(mtError, NULL, ProjectErrorMessage(source_project, error));
+			return false;
+		}
+	}
+	if (!input_file_ && is_regionvm) {
+		TiXmlElement *root_node = doc.FirstChildElement("Document");
+		root_node->SetAttribute("Version", 2);
+		TiXmlElement *protection_node = root_node->FirstChildElement("Protection");
+		if (!protection_node) {
+			protection_node = new TiXmlElement("Protection");
+			root_node->LinkEndChild(protection_node);
+		}
+		regionvm::SaveProjectConfig(*protection_node, config);
+		if (!doc.SaveFile(project_file_name_.c_str()))
+			return false;
+	}
 	if (input_file_) {
 		size_t i, j, k;
-		TiXmlDocument doc;
 		unsigned int old_version;
 
-		if (!doc.LoadFile(project_file_name_.c_str()))
+		if (!is_regionvm && !doc.LoadFile(source_project.c_str())) {
+			doc.Clear();
 			doc.LinkEndChild(new TiXmlDeclaration("1.0", "UTF-8", ""));
+		}
 
 		TiXmlElement *root_node = doc.FirstChildElement("Document");
 		if (!root_node) {
@@ -1156,6 +1227,7 @@ bool Core::Save()
 		protection_node->SetAttribute("InputFileName", input_file_name_);
 		protection_node->SetAttribute("Options", options_);
 		protection_node->SetAttribute("VMCodeSectionName", vm_section_name_);
+		regionvm::SaveProjectConfig(*protection_node, config);
 
 		if (!hwid_.empty())
 			protection_node->SetAttribute("HWID", hwid_);
@@ -1633,6 +1705,10 @@ bool Core::Save()
 
 void Core::Close()
 {
+	*regionvm_config_ = regionvm::ProjectConfig();
+	project_file_name_.clear();
+	output_file_ = NULL;
+	output_architecture_ = NULL;
 	input_file_name_.clear();
 	output_file_name_.clear();
 	watermark_name_.clear();
@@ -1655,6 +1731,14 @@ std::string Core::absolute_output_file_name() const
 
 bool Core::Compile()
 {
+	if (regionvm_config_->backend == regionvm::Backend::RegionVM) {
+		if (regionvm_config_->regions.empty())
+			Notify(mtError, NULL, "[empty-region-selection] " + language[lsRegionVMEmptySelection]);
+		else
+			Notify(mtError, NULL, "[backend-not-ready] " + language[lsRegionVMBackendNotReady]);
+		return false;
+	}
+
 	uint32_t rand_seed = os::GetTickCount();
 #ifdef CHECKED
 	std::cout << "------------------- Core::Compile " << __LINE__ << " -------------------" << std::endl;

@@ -59,6 +59,9 @@ Warning=Attention
 Watermark=Filigrane
 WatermarkIsDisabled=Le filigrane "%s" est désactivé pour utilisation
 WatermarkNotFound=Filigrane "%s" introuvables dans la liste des filigranes
+ProjectConfigurationError=Configuration de projet invalide
+RegionVMEmptySelection=RegionVM exige au moins une région contenant un membre
+RegionVMBackendNotReady=Le moteur RegionVM est indisponible
 
 [Translated]
 Information=True

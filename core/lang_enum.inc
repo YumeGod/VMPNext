@@ -59,4 +59,7 @@ enum LangString {
 	lsWatermark,
 	lsWatermarkIsDisabled,
 	lsWatermarkNotFound,
+	lsProjectConfigurationError,
+	lsRegionVMEmptySelection,
+	lsRegionVMBackendNotReady,
 lsCNT };

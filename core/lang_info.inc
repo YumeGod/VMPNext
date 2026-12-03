@@ -62,4 +62,7 @@ static const struct {
 	{lsWatermark, "Watermark"},
 	{lsWatermarkIsDisabled, "WatermarkIsDisabled"},
 	{lsWatermarkNotFound, "WatermarkNotFound"},
+	{lsProjectConfigurationError, "ProjectConfigurationError"},
+	{lsRegionVMEmptySelection, "RegionVMEmptySelection"},
+	{lsRegionVMBackendNotReady, "RegionVMBackendNotReady"},
 };
