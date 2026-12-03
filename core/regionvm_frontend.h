@@ -83,6 +83,7 @@ struct SourceFunctionRange {
 };
 
 enum class SourceExceptionScopeKind { Filter, CatchAll, Finally };
+enum class SourceExceptionMode { MetadataOnly, LocalReplay };
 
 struct SourceExceptionScope {
 	uint32_t begin_rva = 0;
@@ -91,10 +92,11 @@ struct SourceExceptionScope {
 	uint32_t filter_rva = 0;
 	uint32_t handler_rva = 0;
 	SourceExceptionScopeKind kind = SourceExceptionScopeKind::Filter;
+	bool constant_accept = false;
 };
 
-// Original unwind metadata only. Reading a scope does not establish its effect
-// or admit its native exception transfers as normal source control flow.
+// Original unwind metadata with optional evidence for a fixed-frame local catch.
+// The ownership planner must still admit any exception transfer explicitly.
 struct SourceExceptionHandler {
 	uint32_t function_begin_rva = 0;
 	uint32_t function_end_rva = 0;
@@ -108,6 +110,7 @@ struct SourceExceptionHandler {
 	std::string name;
 	bool scopes_known = false;
 	std::vector<SourceExceptionScope> scopes;
+	uint32_t fixed_frame_bytes = 0;
 };
 
 struct SourceTargetSet {
@@ -165,7 +168,8 @@ struct SourceAnalysis {
 
 bool CaptureSourceImage(IArchitecture &source, SourceImageSnapshot &snapshot, ProjectError &error);
 bool AnalyzeSourceImage(IArchitecture &source, const SourceImageSnapshot &snapshot, const SelectionPlan &selection,
-	const std::vector<EffectiveMemberSelection> &effective, SourceAnalysis &analysis, ProjectError &error);
+	const std::vector<EffectiveMemberSelection> &effective, SourceAnalysis &analysis, ProjectError &error,
+	SourceExceptionMode exceptions = SourceExceptionMode::MetadataOnly);
 bool AnalyzeSourceImage(IArchitecture &source, const SelectionPlan &selection,
 	const std::vector<EffectiveMemberSelection> &effective, SourceAnalysis &analysis, ProjectError &error);
 

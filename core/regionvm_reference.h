@@ -112,6 +112,14 @@ struct SourceTraceEffect {
 	SourceMemoryFault memory_fault;
 };
 
+struct SourceCaughtFault {
+	SourceOrigin origin;
+	uint32_t handler_rva = 0;
+	uint32_t scope_rva = 0;
+	SourceFaultKind fault = SourceFaultKind::None;
+	SourceMemoryFault memory_fault;
+};
+
 struct SourceExecutionResult {
 	SourceExecutionStatus status = SourceExecutionStatus::InvalidIR;
 	std::string detail;
@@ -123,6 +131,7 @@ struct SourceExecutionResult {
 	std::vector<SourceEdgeId> edges;
 	std::vector<SourceTraceEffect> effects;
 	SourceMemoryFault memory_fault;
+	std::vector<SourceCaughtFault> caught_faults;
 };
 
 SourceExecutionResult ExecuteSourceRegion(const SourceRegionIR &region, const SourceExecutionInput &input,

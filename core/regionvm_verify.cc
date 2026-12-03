@@ -86,6 +86,7 @@ struct Verification {
 	std::map<SourceBlockId, std::set<SourceEdgeId>> predecessors;
 	std::map<SourceEdgeId, const SourceState *> entry_states;
 	std::map<uint32_t, std::set<uint32_t>> call_returns;
+	std::set<uint32_t> catch_targets;
 	bool unbound = false;
 
 	Verification(const SourceRegionIR &ir, const RegionOwnershipPlan &ownership) : ir(ir), ownership(ownership) {}
@@ -97,6 +98,8 @@ struct Verification {
 	const SourceState &IncomingState(const SourceEdge &edge) const;
 	void CheckValue(const SourceValue &value, SourceValueId id) const;
 	void CheckEffect(const SourceEffect &effect, const SourceBlock &block, SourceValueId &token);
+	void CheckLocalCatch(const SourceEffect &effect, const SourceEffectOutcome &outcome,
+		const SourceBlock &block, const LocalSourceCatch &witness) const;
 	void CheckIntegerDivide(const SourceEffect &effect) const;
 	bool IsMemoryShiftLoad(const SourceEffect &effect, const SourceBlock &block) const;
 	void CheckState(const SourceState &state) const;
@@ -266,7 +269,10 @@ void Verification::CheckEdge(const SourceEdge &edge)
 			CheckDominates(edge.guard, edge.from, SourceValueKind::Bits, 1);
 	}
 	if (edge.to.block.valid()) {
-		(void)ir.blocks.at(edge.to.block.index);
+		const auto &target = ir.blocks.at(edge.to.block.index);
+		if (!edge.to.position)
+			Require((catch_targets.count(target.origin.instruction_rva) != 0) == (edge.role == SourceEdgeRole::LocalCatch),
+				"source-catch-entry", "A local handler entry requires its witnessed fault transfer");
 		if (edge.role == SourceEdgeRole::EffectNormal) {
 			Require(edge.effect.valid() && edge.to.block == edge.from.block && edge.to.position == edge.from.position + 1,
 				"source-effect-continuation", "Normal effect continuation is not its next source point");
@@ -277,6 +283,7 @@ void Verification::CheckEdge(const SourceEdge &edge)
 			predecessors[edge.to.block].insert(edge.id);
 		}
 	} else {
+		Require(edge.role != SourceEdgeRole::LocalCatch, "source-catch-entry", "A local catch must enter a handler block");
 		const auto &exit = ir.exits.at(edge.to.exit.index);
 		Require((edge.role == SourceEdgeRole::Fault) == (exit.kind == SourceExitKind::Fault), "source-fault-target",
 			"A fault edge and source exit disagree about the observed outcome");
@@ -284,6 +291,12 @@ void Verification::CheckEdge(const SourceEdge &edge)
 	}
 	if (edge.role == SourceEdgeRole::PrivateReturn)
 		CheckReturnEdge(edge);
+	if (edge.role == SourceEdgeRole::LocalCatch) {
+		const auto &effect = ir.effects.at(edge.effect.index);
+		Require(ir.local_catches.count(edge.id) && std::any_of(effect.outcomes.begin(), effect.outcomes.end(),
+			[&](const SourceEffectOutcome &outcome) { return outcome.kind == SourceOutcome::Fault && outcome.edge == edge.id; }),
+			"source-catch-outcome", "A local catch must come from the fault outcome of its original effect");
+	}
 	if (edge.role == SourceEdgeRole::Unbound)
 		unbound = true;
 	++result.checked_edges;
@@ -403,8 +416,14 @@ void Verification::CheckEffect(const SourceEffect &effect, const SourceBlock &bl
 			definition.point.block == block.id && outcome.token != token,
 			"source-effect-outcome", "An effect has an invalid outcome edge or result token");
 		if (outcome.kind == SourceOutcome::Fault) {
-			Require(edge.role == SourceEdgeRole::Fault && outcome.results.empty() && edge.from.position == effect.point.position,
+			const auto local = ownership.local_catches.find(block.origin.instruction_rva);
+			const auto fault_role = local == ownership.local_catches.end() ? SourceEdgeRole::Fault : SourceEdgeRole::LocalCatch;
+			Require(edge.role == fault_role && outcome.results.empty() && edge.from.position == effect.point.position,
 				"source-fault-position", "A source fault is attached outside its exact effect position");
+			if (edge.role == SourceEdgeRole::LocalCatch) {
+				CheckLocalCatch(effect, outcome, block, local->second);
+				continue;
+			}
 			const auto &exit = ir.exits.at(edge.to.exit.index);
 			Require(exit.origin.instruction_rva == effect.origin.instruction_rva && exit.origin.substep == effect.origin.substep,
 				"source-fault-position", "A fault exit lost the originating instruction or substep");
@@ -436,6 +455,35 @@ void Verification::CheckEffect(const SourceEffect &effect, const SourceBlock &bl
 		"source-effect-outcome", "The effect is missing its normal or fault outcome");
 	token = next;
 	++result.checked_effects;
+}
+
+void Verification::CheckLocalCatch(const SourceEffect &effect, const SourceEffectOutcome &outcome,
+	const SourceBlock &block, const LocalSourceCatch &witness) const
+{
+	const auto &edge = ir.edges.at(outcome.edge.index);
+	const auto &record = ir.local_catches.at(outcome.edge);
+	const auto &target = ir.blocks.at(edge.to.block.index);
+	Require(effect.contract.fault == SourceFaultKind::DivideError || effect.contract.fault == SourceFaultKind::Memory,
+		"source-catch-outcome", "A local catch can dispatch only a modeled synchronous source fault");
+	Require(record.witness.function_rva == witness.function_rva && record.witness.handler_rva == witness.handler_rva &&
+		record.witness.scope_rva == witness.scope_rva && record.witness.frame_bytes == witness.frame_bytes &&
+		target.origin.instruction_rva == witness.handler_rva && !target.origin.substep && !block.origin.substep,
+		"source-catch-witness", "The original source scope, fixed frame or landing block disagrees with its ownership witness");
+	CheckState(record.state);
+	std::set<SourceValueId> undefined;
+	ForMachinePort(record.state, ir.tracks_xmm, [&](MachinePort port) {
+		const auto value = port.Value(record.state);
+		if (port.kind == MachinePort::Token)
+			Require(value == outcome.token, "source-catch-token", "A local handler lacks the original fault outcome's effect token");
+		else if (port.kind == MachinePort::Register && port.index == 4)
+			Require(value == port.Value(block.input), "source-catch-stack", "A local handler must use the faulting instruction's original stack pointer");
+		else {
+			Require(ir.values.at(value.index).operation == SourceOp::Undefined && undefined.insert(value).second &&
+				std::count(block.values.begin(), block.values.end(), value) == 1,
+				"source-catch-state", "A local handler defines a machine input outside the proved fixed stack frame");
+			CheckDominates(value, effect.point, SourceValueKind::Bits);
+		}
+	});
 }
 
 void Verification::CheckEntries()
@@ -475,6 +523,8 @@ const SourceState &Verification::IncomingState(const SourceEdge &edge) const
 		Require(entry != entry_states.end(), "source-entry-edge", "A source entry edge has no admitted entry state");
 		return *entry->second;
 	}
+	if (edge.role == SourceEdgeRole::LocalCatch)
+		return ir.local_catches.at(edge.id).state;
 	return ir.blocks.at(edge.from.block.index).output;
 }
 
@@ -506,7 +556,7 @@ void Verification::CheckPhiBindings(const SourceBlock &block, const std::set<Sou
 			const auto &value = ir.values.at(operand.value.index);
 			Require(incoming.insert(operand.edge).second && definition.bits == value.bits && definition.kind == value.kind,
 				"source-phi-width", "A phi input has an incompatible width or a duplicate predecessor");
-			if (from.role != SourceEdgeRole::Entry)
+			if (from.role != SourceEdgeRole::Entry && (from.role != SourceEdgeRole::LocalCatch || port.kind != MachinePort::Token))
 				CheckDominates(operand.value, from.from, definition.kind, definition.bits);
 			const auto expected = port.Value(IncomingState(from));
 			if (operand.value != expected)
@@ -573,6 +623,13 @@ void Verification::CheckReachability() const
 void Verification::Check()
 {
 	Require(ownership.accepted && !ir.entries.empty() && !ir.blocks.empty(), "source-verification-input", "Ownership, source blocks and an entry are required");
+	for (const auto &site : ownership.local_catches) {
+		if (ownership.instructions.at(site.first).region_id == ir.region_id)
+			catch_targets.insert(site.second.handler_rva);
+	}
+	for (const auto &record : ir.local_catches)
+		Require(ir.edges.at(record.first.index).role == SourceEdgeRole::LocalCatch,
+			"source-catch-outcome", "A local catch state requires a local handler transfer");
 	std::map<uint32_t, uint32_t> continuations;
 	for (const auto &edge : ownership.edges) {
 		if (edge.source.kind == SourceEdgeKind::CallContinuation && edge.source_region == ir.region_id && edge.source.has_target)

@@ -521,6 +521,7 @@ private:
 	SourceValueId Effect(SourceEffectKind kind, const SourceEffectContract &contract, SourceValueId address,
 		std::vector<SourceValueId> args = {}, SourceValueId normal_condition = {});
 	SourceState NewState(SourceOp op);
+	SourceState LocalCatchState();
 	void AppendInputs(SourceBlock &block, SourceEdgeId edge, const SourceState &state);
 	void BeginBlocks();
 	void BuildEntries();
@@ -629,6 +630,23 @@ SourceState LiftBuilder::NewState(SourceOp op)
 	}
 	result.token = define(0);
 	return result;
+}
+
+SourceState LiftBuilder::LocalCatchState()
+{
+	SourceState state;
+	for (size_t i = 0; i < state.registers.size(); ++i)
+		state.registers[i] = i == 4 ? block_->input.registers[4] : Value(SourceOp::Undefined, 64);
+	for (auto &flag : state.flags)
+		flag = Value(SourceOp::Undefined, 1);
+	state.rflags_rest = Value(SourceOp::Undefined, 64);
+	if (region_.tracks_xmm) {
+		for (auto &reg : state.xmm) {
+			reg.low = Value(SourceOp::Undefined, 64);
+			reg.high = Value(SourceOp::Undefined, 64);
+		}
+	}
+	return state;
 }
 
 SourceValueId LiftBuilder::Resize(SourceValueId value, uint16_t width, bool sign)
@@ -752,6 +770,13 @@ SourceEdgeId LiftBuilder::AddExit(SourceExitKind kind, SourcePoint point, Source
 SourceValueId LiftBuilder::Effect(SourceEffectKind kind, const SourceEffectContract &contract, SourceValueId address,
 	std::vector<SourceValueId> args, SourceValueId normal_condition)
 {
+	const auto local = ownership_.local_catches.find(block_->origin.instruction_rva);
+	const bool has_local_catch = contract.may_fault && local != ownership_.local_catches.end();
+	SourceState catch_state;
+	if (has_local_catch) {
+		RequireLift(!IsRepeatedMove(*instruction_), "Local C exception replay cannot dispatch a fault during a repeated string instruction");
+		catch_state = LocalCatchState();
+	}
 	const auto fault_condition = normal_condition.valid() ? Value(SourceOp::Not, 1, {normal_condition}) : SourceValueId();
 	SourceEffect effect;
 	effect.id = NextId<SourceEffectId>(region_.effects);
@@ -785,9 +810,18 @@ SourceValueId LiftBuilder::Effect(SourceEffectKind kind, const SourceEffectContr
 		fault.kind = SourceOutcome::Fault;
 		fault.condition = fault_condition;
 		fault.token = Value(SourceOp::EffectToken, 0, {}, 0, SourceValueKind::EffectToken, false);
-		SourceState restored = block_->input;
-		restored.token = fault.token;
-		fault.edge = AddExit(SourceExitKind::Fault, effect.point, restored, {}, SourceEdgeRole::Fault, fault.condition, effect.id);
+		if (has_local_catch) {
+			SourceTarget target;
+			target.block = blocks_.at(local->second.handler_rva);
+			catch_state.token = fault.token;
+			fault.edge = AddEdge(effect.point, target, SourceEdgeRole::LocalCatch, fault.condition, effect.id);
+			AppendInputs(region_.blocks.at(target.block.index), fault.edge, catch_state);
+			region_.local_catches.emplace(fault.edge, SourceCatchTransfer{local->second, catch_state});
+		} else {
+			SourceState restored = block_->input;
+			restored.token = fault.token;
+			fault.edge = AddExit(SourceExitKind::Fault, effect.point, restored, {}, SourceEdgeRole::Fault, fault.condition, effect.id);
+		}
 		effect.outcomes.push_back(std::move(fault));
 	}
 	block_->effects.push_back(effect.id);

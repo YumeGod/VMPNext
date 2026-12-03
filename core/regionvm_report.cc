@@ -436,13 +436,19 @@ std::string SourceOwnershipJson(const BuildResult &result, const std::string &id
 				",\"language_handler_rva\":" + optional_rva(handler.language_handler_rva) +
 				",\"handler_data_rva\":" + optional_rva(handler.handler_data_rva) + ",\"import_slot_rva\":" + optional_rva(handler.import_slot_rva) +
 				",\"library\":" + SourceText(handler.library) + ",\"name\":" + SourceText(handler.name) +
-				",\"scopes_known\":" + (handler.scopes_known ? "true" : "false") + ",\"scopes\":";
+				",\"scopes_known\":" + (handler.scopes_known ? "true" : "false");
+			if (handler.fixed_frame_bytes)
+				text += ",\"fixed_frame_bytes\":" + std::to_string(handler.fixed_frame_bytes);
+			text += ",\"scopes\":";
 			AppendArray(text, handler.scopes, [&](std::string &row, const SourceExceptionScope &scope) {
 				const char *kind = scope.kind == SourceExceptionScopeKind::Finally ? "finally" :
 					(scope.kind == SourceExceptionScopeKind::CatchAll ? "catch-all" : "filter");
 				row += "{\"kind\":" + JsonString(kind) + ",\"begin_rva\":" + std::to_string(scope.begin_rva) +
 					",\"end_rva\":" + std::to_string(scope.end_rva) + ",\"record_rva\":" + std::to_string(scope.record_rva) +
-					",\"filter_rva\":" + optional_rva(scope.filter_rva) + ",\"handler_rva\":" + std::to_string(scope.handler_rva) + "}";
+					",\"filter_rva\":" + optional_rva(scope.filter_rva) + ",\"handler_rva\":" + std::to_string(scope.handler_rva);
+				if (scope.constant_accept)
+					row += ",\"constant_accept\":true";
+				row += '}';
 			});
 			text += '}';
 		});
@@ -621,6 +627,20 @@ std::string SourceLiftJson(const BuildResult &result, const std::string &id)
 				",\"to_position\":" + std::to_string(edge.to.position) + ",\"guard\":" + SourceIdJson(edge.guard) +
 				",\"effect\":" + SourceIdJson(edge.effect) + "}";
 		});
+		if (!region.local_catches.empty()) {
+			text += ",\"local_catches\":";
+			AppendArray(text, region.local_catches, [&region](std::string &entry, const auto &item) {
+				const auto &edge = region.edges.at(item.first.index);
+				const auto &effect = region.effects.at(edge.effect.index);
+				const auto &witness = item.second.witness;
+				entry += "{\"edge\":" + SourceIdJson(item.first) + ",\"fault_rva\":" + std::to_string(effect.origin.instruction_rva) +
+					",\"fault_substep\":" + std::to_string(effect.origin.substep) + ",\"handler_rva\":" + std::to_string(witness.handler_rva) +
+					",\"handler_block\":" + SourceIdJson(edge.to.block) + ",\"scope_rva\":" + std::to_string(witness.scope_rva) +
+					",\"frame_bytes\":" + std::to_string(witness.frame_bytes) + ",\"state\":";
+				AppendSourceState(entry, item.second.state);
+				entry += '}';
+			});
+		}
 		text += ",\"effects\":";
 		AppendArray(text, region.effects, AppendSourceEffect);
 		text += ",\"entries\":";

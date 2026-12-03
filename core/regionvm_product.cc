@@ -548,13 +548,14 @@ bool AnalyzeRegionVMArchitecture(IArchitecture &architecture, const CompileOptio
 	build.stage = "source-analysis";
 	if (!build.source_architecture)
 		return project_xml::Fail(build.error, SourceLocation(), "missing-source-snapshot", "The build has no original input snapshot");
+	const auto exceptions = build.source_only ? SourceExceptionMode::LocalReplay : SourceExceptionMode::MetadataOnly;
 	build.source_analysis = std::make_shared<SourceAnalysis>();
 	if (!AnalyzeSourceImage(*build.source_architecture, build.source_image, build.selection,
-		build.frozen_members, *build.source_analysis, build.error))
+		build.frozen_members, *build.source_analysis, build.error, exceptions))
 		return false;
 	build.source_analysis_complete = true;
 	build.ownership_plan = std::make_shared<RegionOwnershipPlan>();
-	if (!BuildRegionOwnership(*build.source_analysis, build.selection, *build.ownership_plan, build.error))
+	if (!BuildRegionOwnership(*build.source_analysis, build.selection, *build.ownership_plan, build.error, exceptions))
 		return false;
 	build.stage = "source-lift";
 	build.source_regions = std::make_shared<std::vector<SourceRegionIR>>();

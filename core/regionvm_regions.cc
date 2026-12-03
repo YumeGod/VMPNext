@@ -75,14 +75,14 @@ bool IsVerifiedEntry(const SourceAnalysis &source, uint32_t rva)
 class OwnershipBuilder {
 public:
 	OwnershipBuilder(const SourceAnalysis &source, const SelectionPlan &selection,
-		RegionOwnershipPlan &plan, ProjectError &error);
+		RegionOwnershipPlan &plan, ProjectError &error, SourceExceptionMode exceptions);
 	bool Build();
 
 private:
 	bool Fail(const std::string &reason, const std::string &detail, uint32_t rva,
 		const SelectedMember *member = nullptr, const uint32_t *conflict = nullptr);
 	bool CheckMemberEntry(const SelectedMember &member);
-	bool CheckExceptionPath(const SelectedMember &member, const SourceInstruction &instruction);
+	bool CheckExceptionPath(const SelectedMember &member, const SourceInstruction &instruction, const SourceExceptionHandler *local);
 	bool CheckTargetSet(uint32_t dispatch_rva, const EdgeList &edges, const SelectedMember &member);
 	bool ClaimFrom(const SelectedMember &member, uint32_t entry_rva);
 	bool AddExplicitEntries();
@@ -97,6 +97,7 @@ private:
 	const SelectionPlan &selection_;
 	RegionOwnershipPlan &plan_;
 	ProjectError &error_;
+	SourceExceptionMode exceptions_;
 	EdgeIndex outgoing_;
 	MemberIndex members_;
 	EntryIndex public_entries_;
@@ -105,8 +106,8 @@ private:
 };
 
 OwnershipBuilder::OwnershipBuilder(const SourceAnalysis &source, const SelectionPlan &selection,
-	RegionOwnershipPlan &plan, ProjectError &error)
-	: source_(source), selection_(selection), plan_(plan), error_(error)
+	RegionOwnershipPlan &plan, ProjectError &error, SourceExceptionMode exceptions)
+	: source_(source), selection_(selection), plan_(plan), error_(error), exceptions_(exceptions)
 {
 	for (const SourceControlEdge &edge : source_.edges)
 		outgoing_[edge.from_rva].push_back(&edge);
@@ -156,7 +157,8 @@ bool OwnershipBuilder::CheckMemberEntry(const SelectedMember &member)
 	return true;
 }
 
-bool OwnershipBuilder::CheckExceptionPath(const SelectedMember &member, const SourceInstruction &instruction)
+bool OwnershipBuilder::CheckExceptionPath(const SelectedMember &member, const SourceInstruction &instruction,
+	const SourceExceptionHandler *local)
 {
 	const uint32_t rva = instruction.rva;
 	const uint64_t end = uint64_t(rva) + instruction.bytes.size();
@@ -165,12 +167,25 @@ bool OwnershipBuilder::CheckExceptionPath(const SelectedMember &member, const So
 			return Fail("unmodeled-source-exception-metadata", "The selected path reaches a Win64 function with unmodeled exception metadata",
 				rva, &member, &handler.unwind_rva);
 		for (const auto &scope : handler.scopes) {
+			if (&handler == local && rva == scope.handler_rva)
+				continue;
 			if (rva == scope.filter_rva || rva == scope.handler_rva)
 				return Fail("unmodeled-source-exception-transfer", "The selected path reaches an original MSVC C filter or handler entry",
 					rva, &member, &scope.record_rva);
-			if (rva < scope.end_rva && end > scope.begin_rva)
-				return Fail("unmodeled-source-exception-transfer", "The selected instruction is covered by an original MSVC C exception scope",
-					rva, &member, &scope.record_rva);
+			if (rva >= scope.end_rva || end <= scope.begin_rva)
+				continue;
+			if (&handler == local && rva >= scope.begin_rva && end <= scope.end_rva)
+				continue;
+			const char *detail = "The selected instruction is covered by an original MSVC C exception scope";
+			if (exceptions_ == SourceExceptionMode::LocalReplay) {
+				if (handler.scopes.size() != 1 || scope.kind == SourceExceptionScopeKind::Finally)
+					detail = "Local C exception replay requires one catch and no pending cleanup";
+				else if (!scope.constant_accept)
+					detail = "The original C filter does not have a proved constant execute-handler result";
+				else
+					detail = "The C catch requires one verified fixed frame and a whole instruction in its protected interval";
+			}
+			return Fail("unmodeled-source-exception-transfer", detail, rva, &member, &scope.record_rva);
 		}
 	}
 	return true;
@@ -215,6 +230,18 @@ const OwnedSourceInstruction *OwnershipBuilder::FindOwner(uint32_t rva) const
 bool OwnershipBuilder::ClaimFrom(const SelectedMember &member, uint32_t entry_rva)
 {
 	const SourceFunctionRange *member_range = FunctionRangeAt(source_, member.rva);
+	const SourceExceptionHandler *local = nullptr;
+	if (exceptions_ == SourceExceptionMode::LocalReplay && member_range && entry_rva == member.rva) {
+		for (const auto &handler : source_.exception_handlers) {
+			if (handler.function_begin_rva == member.rva && handler.fixed_frame_bytes) {
+				local = &handler;
+				break;
+			}
+		}
+	}
+	const auto *local_scope = local ? &local->scopes.front() : nullptr;
+	const SourceControlEdge *cross_frame = nullptr;
+	bool reached_scope = false;
 	std::deque<uint32_t> pending{entry_rva};
 	std::set<uint32_t> visited;
 	while (!pending.empty()) {
@@ -228,8 +255,17 @@ bool OwnershipBuilder::ClaimFrom(const SelectedMember &member, uint32_t entry_rv
 				"A selected control path does not reach an original instruction boundary", rva, &member,
 				containing ? &containing->rva : nullptr);
 		}
-		if (!CheckExceptionPath(member, source_.instructions.at(rva)))
+		if (!CheckExceptionPath(member, source_.instructions.at(rva), local))
 			return false;
+		if (local_scope && rva >= local_scope->begin_rva && rva < local_scope->end_rva) {
+			reached_scope = true;
+			const LocalSourceCatch witness{member.rva, local_scope->handler_rva, local_scope->record_rva, local->fixed_frame_bytes};
+			plan_.local_catches.emplace(rva, witness);
+			pending.push_back(local_scope->handler_rva);
+		}
+		if (reached_scope && cross_frame)
+			return Fail("unmodeled-source-exception-frame", "Local C exception replay cannot cross a call or leave the original function frame",
+				cross_frame->from_rva, &member, &local_scope->record_rva);
 
 		OwnedSourceInstruction &claim = plan_.instructions[rva];
 		if (!claim.region_id.empty() && claim.region_id != member.region_id) {
@@ -256,6 +292,17 @@ bool OwnershipBuilder::ClaimFrom(const SelectedMember &member, uint32_t entry_rv
 		for (const SourceControlEdge *edge : edges) {
 			if (edge->kind == SourceEdgeKind::Return)
 				continue;
+			if (local_scope && (IsCall(edge->kind) || IsImport(edge->kind) || !edge->has_target ||
+				edge->target_rva < local->function_begin_rva || edge->target_rva >= local->function_end_rva)) {
+				if (!cross_frame)
+					cross_frame = edge;
+				if (reached_scope)
+					return Fail("unmodeled-source-exception-frame", "Local C exception replay cannot cross a call or leave the original function frame",
+						cross_frame->from_rva, &member, &local_scope->record_rva);
+			}
+			if (local_scope && edge->has_target && edge->target_rva == local_scope->handler_rva)
+				return Fail("unmodeled-source-exception-entry", "The original catch target also has an ordinary incoming transfer",
+					rva, &member, &local_scope->handler_rva);
 			if (!edge->has_target)
 				return Fail("unresolved-region-edge", "A selected source instruction has an unresolved control edge", rva, &member);
 			if (IsImport(edge->kind))
@@ -484,6 +531,26 @@ bool OwnershipBuilder::Build()
 	}
 	if (!AddExplicitEntries() || !AddMetadataEntries() || !ClassifyEdges())
 		return false;
+	std::set<uint32_t> checked_catch_entries;
+	for (const auto &catch_site : plan_.local_catches) {
+		const auto &witness = catch_site.second;
+		if (!checked_catch_entries.insert(witness.function_rva).second)
+			continue;
+		const auto *range = FunctionRangeAt(source_, witness.function_rva);
+		const auto in_function = [&](uint32_t rva) { return rva >= range->begin_rva && rva < range->end_rva; };
+		const auto &region = plan_.instructions.at(witness.function_rva).region_id;
+		for (const auto &entry : public_entries_) {
+			if (in_function(entry.first) && entry.first != witness.function_rva)
+				return Fail("unmodeled-source-exception-entry", "Local C exception replay requires a single entry at the original function start",
+					entry.first, nullptr, &witness.function_rva);
+		}
+		for (const auto &edge : plan_.edges) {
+			if (edge.source_region == region && HasCodeTarget(edge.source) &&
+				!in_function(edge.source.from_rva) && in_function(edge.source.target_rva))
+				return Fail("unmodeled-source-exception-frame", "Local C exception replay cannot enter through a different selected frame",
+					edge.source.from_rva, nullptr, &witness.function_rva);
+		}
+	}
 	for (auto &entry : public_entries_)
 		plan_.public_entries.push_back(std::move(entry.second));
 	FindCycles();
@@ -494,10 +561,10 @@ bool OwnershipBuilder::Build()
 } // namespace
 
 bool BuildRegionOwnership(const SourceAnalysis &source, const SelectionPlan &selection,
-	RegionOwnershipPlan &plan, ProjectError &error)
+	RegionOwnershipPlan &plan, ProjectError &error, SourceExceptionMode exceptions)
 {
 	plan = RegionOwnershipPlan();
-	return OwnershipBuilder(source, selection, plan, error).Build();
+	return OwnershipBuilder(source, selection, plan, error, exceptions).Build();
 }
 
 const char *RegionEdgeKindName(RegionEdgeKind kind)

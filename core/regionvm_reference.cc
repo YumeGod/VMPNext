@@ -89,6 +89,7 @@ private:
 	bool Predicate(SourceValueId id, const char *detail) const;
 	SourceEdgeId Step(const SourceBlock &block, SourceEdgeId incoming);
 	SourceEdgeId Perform(const SourceEffect &effect, const SourceBlock &block);
+	void EnterLocalCatch(const SourceEffect &effect, const SourceEdge &edge);
 	SourceEdgeId PerformReviewedCall(const SourceEffect &effect);
 	SourceMachineState ReadState(const SourceState &state) const;
 	void ObserveTransition(const SourceEdge &edge);
@@ -573,6 +574,28 @@ SourceEdgeId Execution::Perform(const SourceEffect &effect, const SourceBlock &b
 	return outcome->edge;
 }
 
+void Execution::EnterLocalCatch(const SourceEffect &effect, const SourceEdge &edge)
+{
+	const auto &transfer = region_.local_catches.at(edge.id);
+	const auto &witness = transfer.witness;
+	Require(effect.contract.fault == SourceFaultKind::Memory || effect.contract.fault == SourceFaultKind::DivideError,
+		"Local C exception replay requires a modeled synchronous fault");
+	Require(frames_.size() == 1 && frames_.back().rva == witness.function_rva,
+		"Local C exception replay cannot unwind an active call frame", SourceExecutionStatus::Unmodeled);
+	const auto &block = region_.blocks.at(effect.point.block.index);
+	const auto &target = region_.blocks.at(edge.to.block.index);
+	Require(witness.handler_rva == target.origin.instruction_rva && !target.origin.substep &&
+		transfer.state.registers[4] == block.input.registers[4] && Read(transfer.state.token).token == effect_token_,
+		"Local C exception transfer disagrees with the original handler, stack pointer or effect token");
+	const auto &entry_stack = frames_.front().stack;
+	const auto &current_stack = Read(transfer.state.registers[4]).bits;
+	Require(witness.frame_bytes && entry_stack.defined_mask == WidthMask(64) && current_stack.defined_mask == WidthMask(64) &&
+		entry_stack.value >= witness.frame_bytes && current_stack.value == entry_stack.value - witness.frame_bytes,
+		"The faulting source stack pointer does not match the proved fixed Win64 frame", SourceExecutionStatus::Unmodeled);
+	result_.caught_faults.push_back({effect.origin, witness.handler_rva, witness.scope_rva, effect.contract.fault,
+		result_.effects.back().memory_fault});
+}
+
 SourceEdgeId Execution::Step(const SourceBlock &block, SourceEdgeId incoming)
 {
 	result_.origin = block.origin;
@@ -609,6 +632,10 @@ SourceEdgeId Execution::Step(const SourceBlock &block, SourceEdgeId incoming)
 			const auto &edge = region_.edges.at(selected.index);
 			if (edge.role == SourceEdgeRole::Unbound && effect->kind == SourceEffectKind::UnboundCall)
 				return selected;
+			if (edge.role == SourceEdgeRole::LocalCatch) {
+				EnterLocalCatch(*effect, edge);
+				return selected;
+			}
 			if (edge.role == SourceEdgeRole::Fault) {
 				result_.fault = effect->contract.fault;
 				result_.memory_fault = result_.effects.back().memory_fault;
@@ -624,7 +651,7 @@ SourceEdgeId Execution::Step(const SourceBlock &block, SourceEdgeId incoming)
 	for (const auto id : block.outgoing) {
 		const auto &edge = region_.edges.at(id.index);
 		Require(edge.from.block == block.id, "Outgoing source edge belongs to a different block");
-		if (edge.role == SourceEdgeRole::EffectNormal || edge.role == SourceEdgeRole::Fault)
+		if (edge.role == SourceEdgeRole::EffectNormal || edge.role == SourceEdgeRole::Fault || edge.role == SourceEdgeRole::LocalCatch)
 			continue;
 		if (edge.guard.valid() && !Predicate(edge.guard, "A control transfer observes an undefined predicate"))
 			continue;

@@ -201,10 +201,10 @@
       "required_negative_cases": [
         "C06-R"
       ],
-      "implementation": ["core/regionvm_frontend.cc", "core/regionvm_regions.cc", "core/regionvm_report.cc"],
+      "implementation": ["core/regionvm_frontend.cc", "core/regionvm_regions.cc", "core/regionvm_source_ir.cc", "core/regionvm_reference.cc", "core/regionvm_verify.cc", "core/regionvm_report.cc"],
       "positive_tests": [],
       "negative_tests": [],
-      "source_analysis_evidence": ["tmp/regionvm/original-c-eh-scope-debug-01/results/result.json"],
+      "source_analysis_evidence": ["tmp/regionvm/original-c-eh-scope-debug-01/results/result.json", "tmp/regionvm/local-c-eh-source-dev-01/source-result.json"],
       "product_evidence": []
     },
     {

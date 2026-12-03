@@ -352,6 +352,17 @@ void PrintCase(const std::string &case_id, const SourceExecutionResult &result, 
 			<< static_cast<unsigned>(effect.kind) << ':' << effect.contract.width << ':' << effect.address << ':'
 			<< static_cast<unsigned>(effect.outcome) << ':' << effect.input_token << ':' << effect.output_token;
 	}
+	for (const auto &caught : result.caught_faults) {
+		std::cout << " | catch:" << caught.origin.instruction_rva << ':' << caught.origin.substep << ':' << caught.handler_rva
+			<< ':' << caught.scope_rva << ':' << static_cast<unsigned>(caught.fault);
+		if (fault_details && caught.fault == SourceFaultKind::Memory) {
+			std::cout << ':' << static_cast<unsigned>(caught.memory_fault.access) << ':';
+			if (caught.memory_fault.has_address)
+				std::cout << caught.memory_fault.address;
+			else
+				std::cout << '-';
+		}
+	}
 	std::cout << '\n';
 }
 
@@ -632,9 +643,10 @@ int main(int argc, char **argv)
 	ProjectError error;
 	const std::vector<EffectiveMemberSelection> effective(selection.members.size());
 	const auto lift_mode = ordinary_replay ? SourceLiftMode::ScalarXmm : SourceLiftMode::Integer;
+	const auto exceptions = ordinary_replay ? SourceExceptionMode::LocalReplay : SourceExceptionMode::MetadataOnly;
 	if (!CaptureSourceImage(architecture, snapshot, error) ||
-		!AnalyzeSourceImage(architecture, snapshot, selection, effective, source, error) ||
-		!BuildRegionOwnership(source, selection, ownership, error) || !LiftSourceRegions(source, ownership, regions, error, lift_mode)) {
+		!AnalyzeSourceImage(architecture, snapshot, selection, effective, source, error, exceptions) ||
+		!BuildRegionOwnership(source, selection, ownership, error, exceptions) || !LiftSourceRegions(source, ownership, regions, error, lift_mode)) {
 		std::cerr << error.reason << ' ' << error.selector << ' ' << error.detail << '\n';
 		return 3;
 	}

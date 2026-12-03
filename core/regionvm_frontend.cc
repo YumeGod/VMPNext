@@ -800,6 +800,15 @@ public:
 		}
 	}
 
+	void EnqueueLocalCatchTargets(const SelectionPlan &selection)
+	{
+		for (const auto &handler : analysis_.exception_handlers) {
+			if (handler.fixed_frame_bytes && std::any_of(selection.members.begin(), selection.members.end(),
+				[&](const SelectedMember &member) { return member.rva == handler.function_begin_rva; }))
+				pending_.insert(handler.scopes.front().handler_rva);
+		}
+	}
+
 	void ReadQueued()
 	{
 		PEArchitecture &architecture = *file_->arch_pe();
@@ -1005,7 +1014,72 @@ bool ReadCExceptionScopes(const ImageView &image, SourceExceptionHandler &handle
 	return true;
 }
 
-void ReadExceptionScopes(const ImageView &image, SourceAnalysis &analysis)
+bool NoRelocations(const std::set<uint32_t> &slots, uint32_t begin, uint64_t end)
+{
+	const auto slot = slots.lower_bound(begin >= 7 ? begin - 7 : 0);
+	return slot == slots.end() || *slot >= end;
+}
+
+bool IsConstantAcceptFilter(const ImageView &image, const SourceFunctionRange &range,
+	const std::set<uint32_t> &slots)
+{
+	// MSVC's framed filter saves RBP in the dispatcher's stack frame, uses the
+	// supplied establisher frame as RBP, restores RBP and returns one in EAX.
+	static constexpr uint8_t framed[] = {0x40, 0x55, 0x48, 0x8b, 0xea, 0xb8, 1, 0, 0, 0, 0x5d, 0xc3};
+	const auto size = range.end_rva - range.begin_rva;
+	const auto code = image.Backing(range.begin_rva);
+	if (range.unwind_flags || size < sizeof(framed) || size > sizeof(framed) + 15 || code.available < size ||
+		!NoRelocations(slots, range.begin_rva, range.end_rva))
+		return false;
+	const auto unwind = image.Backing(range.unwind_rva);
+	const unsigned rbp = 5;
+	if (unwind.available < 8 || image.Byte(unwind.offset) != 1 || image.Byte(unwind.offset + 1) != 2 ||
+		image.Byte(unwind.offset + 2) != 1 || image.Byte(unwind.offset + 3) || image.Byte(unwind.offset + 4) != 2 ||
+		image.Byte(unwind.offset + 5) != ((rbp << 4) | UWOP_PUSH_NONVOL))
+		return false;
+	for (uint32_t i = 0; i < size; ++i) {
+		if (image.Byte(code.offset + i) != (i < sizeof(framed) ? framed[i] : 0xcc))
+			return false;
+	}
+	return true;
+}
+
+void ReadLocalCatchEvidence(const ImageView &image, const SourceAnalysis &analysis,
+	const std::set<uint32_t> &slots, SourceExceptionHandler &handler)
+{
+	if (!handler.scopes_known || handler.scopes.size() != 1 || handler.unwind_flags != UNW_FLAG_EHANDLER)
+		return;
+	auto &scope = handler.scopes.front();
+	if (scope.kind == SourceExceptionScopeKind::Finally || scope.handler_rva < scope.end_rva)
+		return;
+	const auto filter = std::lower_bound(analysis.function_ranges.begin(), analysis.function_ranges.end(), scope.filter_rva,
+		[](const SourceFunctionRange &range, uint32_t rva) { return range.begin_rva < rva; });
+	scope.constant_accept = scope.kind == SourceExceptionScopeKind::CatchAll ||
+		(filter != analysis.function_ranges.end() && filter->begin_rva == scope.filter_rva &&
+			IsConstantAcceptFilter(image, *filter, slots));
+	if (!scope.constant_accept)
+		return;
+
+	const auto info = image.Offset(handler.unwind_rva, 8);
+	const auto prologue_size = image.Byte(info + 1);
+	const auto alloc = image.Byte(info + 5);
+	if (image.Byte(info + 2) != 1 || image.Byte(info + 3) || image.Byte(info + 4) != prologue_size ||
+		(alloc & 15) != UWOP_ALLOC_SMALL)
+		return;
+	const uint32_t frame_bytes = ((alloc >> 4) + 1) * 8;
+	const std::vector<uint8_t> sub_rsp = frame_bytes < 128 ?
+		std::vector<uint8_t>{0x48, 0x83, 0xec, static_cast<uint8_t>(frame_bytes)} :
+		std::vector<uint8_t>{0x48, 0x81, 0xec, 0x80, 0, 0, 0};
+	const uint64_t prologue_end = uint64_t(handler.function_begin_rva) + prologue_size;
+	if (prologue_size < sub_rsp.size() || prologue_end > scope.begin_rva ||
+		!NoRelocations(slots, handler.function_begin_rva, prologue_end))
+		return;
+	const auto instruction = analysis.instructions.find(static_cast<uint32_t>(prologue_end - sub_rsp.size()));
+	if (instruction != analysis.instructions.end() && instruction->second.bytes == sub_rsp)
+		handler.fixed_frame_bytes = frame_bytes;
+}
+
+void ReadExceptionScopes(const ImageView &image, const std::set<uint32_t> &slots, SourceAnalysis &analysis)
 {
 	std::map<uint32_t, const SourceImport *> jumps;
 	for (const auto &edge : analysis.edges) {
@@ -1041,6 +1115,8 @@ void ReadExceptionScopes(const ImageView &image, SourceAnalysis &analysis)
 			RecordDiagnostic(analysis, handler.function_begin_rva, "unmodeled-source-exception-metadata",
 				"The original language handler or scope table is outside the confirmed MSVC C format",
 				handler.language_handler_rva, handler.language_handler_rva != 0);
+		else
+			ReadLocalCatchEvidence(image, analysis, slots, handler);
 	}
 	for (const auto &range : analysis.function_ranges) {
 		if (range.unwind_flags != UNW_FLAG_CHAININFO)
@@ -1280,7 +1356,7 @@ bool CaptureSourceImage(IArchitecture &source, SourceImageSnapshot &snapshot, Pr
 }
 
 bool AnalyzeSourceImage(IArchitecture &source, const SourceImageSnapshot &snapshot, const SelectionPlan &selection,
-	const std::vector<EffectiveMemberSelection> &effective, SourceAnalysis &analysis, ProjectError &error)
+	const std::vector<EffectiveMemberSelection> &effective, SourceAnalysis &analysis, ProjectError &error, SourceExceptionMode exceptions)
 {
 	const auto *file = GetNativeImage(source);
 	if (!file || selection.members.size() != effective.size())
@@ -1311,7 +1387,11 @@ bool AnalyzeSourceImage(IArchitecture &source, const SourceImageSnapshot &snapsh
 		ControlReader decoder(image, snapshot.bytes, *file, facts);
 		decoder.EnqueueRoots();
 		decoder.ReadQueued();
-		ReadExceptionScopes(image, facts);
+		ReadExceptionScopes(image, slots, facts);
+		if (exceptions == SourceExceptionMode::LocalReplay) {
+			decoder.EnqueueLocalCatchTargets(selection);
+			decoder.ReadQueued();
+		}
 		decoder.ReadCompleteTargetSets(slots);
 	} catch (const SourceFormatError &failure) {
 		analysis = std::move(facts);

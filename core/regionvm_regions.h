@@ -35,6 +35,13 @@ struct RegionCycle {
 	std::vector<uint32_t> instruction_rvas;
 };
 
+struct LocalSourceCatch {
+	uint32_t function_rva = 0;
+	uint32_t handler_rva = 0;
+	uint32_t scope_rva = 0;
+	uint32_t frame_bytes = 0;
+};
+
 struct RegionOwnershipPlan {
 	bool accepted = false;
 	std::map<uint32_t, OwnedSourceInstruction> instructions;
@@ -42,10 +49,12 @@ struct RegionOwnershipPlan {
 	std::vector<RegionEntry> public_entries;
 	std::vector<RegionCycle> cycles;
 	std::vector<SourceDiagnostic> diagnostics;
+	// Source-only transfer witness indexed by the protected original instruction.
+	std::map<uint32_t, LocalSourceCatch> local_catches;
 };
 
 bool BuildRegionOwnership(const SourceAnalysis &source, const SelectionPlan &selection,
-	RegionOwnershipPlan &plan, ProjectError &error);
+	RegionOwnershipPlan &plan, ProjectError &error, SourceExceptionMode exceptions = SourceExceptionMode::MetadataOnly);
 const char *RegionEdgeKindName(RegionEdgeKind kind);
 
 } // namespace regionvm
