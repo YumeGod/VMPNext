@@ -291,6 +291,8 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 ## 源语义与外部调用
 
+主仓注册 Debug CLI 现能在源程序中定位两类不支持的操作。实测局部栈地址减去外部地址在原始 RVA `0x1061` 报 `stack-address-observed`，把返回槽当数据读取在 `0x1069` 报 `stack-return-address-observed`。旧的栈实参别名用例仍在调用处 `0x10aa` 报 `stack-outgoing-alias`。四个正常对照全部通过新增检查，包括返回前仍留有临时栈地址的 void 函数。七份旧输出字节与修改时间均保全。命令、原指令和报告在 `tmp/regionvm/registered-c03r-main-focused-01/evidence.json`。动态栈与其他未建模的地址观察仍待处理。
+
 主仓库候选 Debug 控制台 SHA-256 为 `db9857e6a5b6784c917339078a5e037b8e7784c38f465d3c38c0fca729c5842b`，大小 23,838,720 字节。用原始 DLL 检查所选 249 条指令、157 个具有外部可见后果的操作，208 项结构对账通过。运费和库存业务分别核对 35 和 65 条指令，逐项比对 900 和 1,725 个前驱状态绑定以及 20 和 47 个可能故障的位置。库存原始回边、私有调用及其返回地址均对上。两份业务仍以 `backend-not-ready` 退出。原始调用及报告保存在 `tmp/regionvm/source-semantics-main/` 和 `tmp/regionvm/source-semantics-main-business/`。
 
 另从公开汇编与 C++ 重建原生 Debug DLL，使用相同初值复跑 71 个输入，595 项源表示对照一致。比较覆盖局部寄存器、标志定义掩码、重叠访存、正常及故障原子操作和故障现场。首次复核发现五个故障例的输出槽初值与原生不同，反例保存在 `tmp/regionvm/source-semantics-reference-main/first-fault-comparison/`。修正的重放输入使用原生记录的逐字节初值。另分别改动一个哨兵字节和一个标志定义位，两次检验均返回 1 并定位具体差异。正常和故意出错的三次结果均保存在 `tmp/regionvm/source-semantics-main-v4/replay/`。本次差分使用研制用的 Debug 源表示执行程序，仓库内可重建的参考执行器、求解器义务和最终产物执行仍在推进。

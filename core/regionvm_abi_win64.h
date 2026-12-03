@@ -5,6 +5,8 @@
 
 namespace regionvm {
 
+struct SourceRegionIR;
+
 enum class Win64ValueOrigin {
 	RegisterValue, IncomingRegister, SourceStackAddress, PublicCodeAddress, CallerAddress, NullAddress, IncomingStackValue
 };
@@ -34,6 +36,8 @@ struct Win64CallFrame {
 
 bool ProveWin64CallFrames(const ProjectConfig &project, const SelectionPlan &selection, const SourceAnalysis &source,
 	const RegionOwnershipPlan &ownership, const InterfaceBindingPlan &bindings, std::vector<Win64CallFrame> &frames, ProjectError &error);
+bool RejectWin64StackObservations(const SourceAnalysis &source, const RegionOwnershipPlan &ownership,
+	const std::vector<SourceRegionIR> &regions, ProjectError &error);
 
 } // namespace regionvm
 

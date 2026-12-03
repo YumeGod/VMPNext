@@ -561,6 +561,9 @@ bool CompileRegionVMArchitecture(IArchitecture &architecture, CompileOptions &op
 	if (!LiftSourceRegions(*build.source_analysis, *build.ownership_plan, *build.source_regions, build.error))
 		return false;
 	build.source_lift_complete = true;
+	build.stage = "source-verification";
+	if (!RejectWin64StackObservations(*build.source_analysis, *build.ownership_plan, *build.source_regions, build.error))
+		return false;
 	build.stage = "call-binding";
 	build.interface_bindings = std::make_shared<InterfaceBindingPlan>();
 	if (!BindRegionInterfaces(build.project, build.selection, *build.source_analysis, *build.ownership_plan, *build.interface_bindings, build.error))

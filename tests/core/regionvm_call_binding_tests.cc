@@ -2,6 +2,7 @@
 #include "../../core/regionvm_call_binding.h"
 #include "../../core/regionvm_abi_win64.h"
 #include "../../core/regionvm_selection.h"
+#include "../../core/regionvm_source_ir.h"
 #include "../../runtime/common.h"
 #include "../../runtime/crypto.h"
 #include "../../core/objects.h"
@@ -206,6 +207,141 @@ SourceOperand StackAddress(uint64_t offset)
 	return operand;
 }
 
+struct StackObservationFixture {
+	StackObservationFixture()
+	{
+		ownership.accepted = true;
+		ownership.public_entries.push_back({"stack-check", next});
+		SourceRoot root;
+		root.rva = next;
+		root.kind = SourceRootKind::MapSymbol;
+		root.function_entry = true;
+		source.roots.push_back(root);
+	}
+
+	void Add(const std::vector<uint8_t> &bytes, IntelCommandType opcode, const SourceOperand &destination = {},
+		const SourceOperand &operand = {})
+	{
+		Instruction(source, next, bytes);
+		SourceInstruction &original = source.instructions.at(next);
+		original.opcode = opcode;
+		original.operands[0] = destination;
+		original.operands[1] = operand;
+		ownership.instructions.emplace(next, OwnedSourceInstruction{"stack-check", {0x1000}});
+		if (opcode == cmRet)
+			ownership.edges.push_back({{next, 0, false, SourceEdgeKind::Return}, RegionEdgeKind::Return, "stack-check"});
+		else
+			ownership.edges.push_back({{next, next + uint32_t(bytes.size()), true, SourceEdgeKind::Fallthrough},
+				RegionEdgeKind::PrivateControl, "stack-check", "stack-check"});
+		next += static_cast<uint32_t>(bytes.size());
+	}
+
+	SourceAnalysis source;
+	RegionOwnershipPlan ownership;
+	uint32_t next = 0x1000;
+};
+
+TEST(RegionVMStackObservationTest, ReportsTheOriginalCrossAddressSubtraction)
+{
+	const auto rsp = Register(regESP, 64);
+	const auto rax = Register(regEAX, 64);
+	StackObservationFixture fixture;
+	fixture.Add({0x48, 0x83, 0xec, 0x28}, cmSub, rsp, Immediate(0x28));
+	fixture.Add({0x48, 0x8d, 0x44, 0x24, 0x10}, cmLea, rax, StackAddress(0x10));
+	fixture.Add({0x48, 0x2b, 0xc1}, cmSub, rax, Register(regECX, 64));
+	fixture.Add({0x48, 0x83, 0xc4, 0x28}, cmAdd, rsp, Immediate(0x28));
+	fixture.Add({0xc3}, cmRet);
+	std::vector<SourceRegionIR> regions;
+	ProjectError error;
+	ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
+	EXPECT_FALSE(RejectWin64StackObservations(fixture.source, fixture.ownership, regions, error));
+	EXPECT_EQ("stack-address-observed", error.reason);
+	EXPECT_EQ("Region=stack-check, RVA=0x1009", error.selector);
+}
+
+TEST(RegionVMStackObservationTest, DistinguishesAFrameAliasReadingTheReturnSlotFromOrdinaryReturn)
+{
+	const auto rbp = Register(regEBP, 64);
+	const auto rax = Register(regEAX, 64);
+	for (bool reads_return_word : {false, true}) {
+		SCOPED_TRACE(reads_return_word);
+		StackObservationFixture fixture;
+		fixture.Add({0x55}, cmPush, rbp);
+		fixture.Add({0x48, 0x8b, 0xec}, cmMov, rbp, Register(regESP, 64));
+		if (reads_return_word) {
+			auto frame = StackAddress(8);
+			frame.base_reg = regEBP;
+			frame.width = 64;
+			fixture.Add({0x48, 0x8b, 0x45, 8}, cmMov, rax, frame);
+		} else {
+			fixture.Add({0x8b, 0xc1}, cmMov, Register(regEAX, 32), Register(regECX, 32));
+		}
+		fixture.Add({0x5d}, cmPop, rbp);
+		fixture.Add({0xc3}, cmRet);
+		std::vector<SourceRegionIR> regions;
+		ProjectError error;
+		ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
+		EXPECT_EQ(!reads_return_word, RejectWin64StackObservations(fixture.source, fixture.ownership, regions, error));
+		EXPECT_EQ(reads_return_word ? "stack-return-address-observed" : "", error.reason);
+		EXPECT_EQ(reads_return_word ? "Region=stack-check, RVA=0x1004" : "", error.selector);
+	}
+}
+
+TEST(RegionVMStackObservationTest, AllowsSpillingLocalReferencesAndSameObjectDifference)
+{
+	const auto rsp = Register(regESP, 64);
+	const auto rax = Register(regEAX, 64);
+	const auto rcx = Register(regECX, 64);
+	const auto rdx = Register(regEDX, 64);
+	auto spill = StackAddress(8);
+	spill.width = 64;
+	StackObservationFixture fixture;
+	fixture.Add({0x48, 0x83, 0xec, 0x28}, cmSub, rsp, Immediate(0x28));
+	fixture.Add({0x48, 0x8d, 0x4c, 0x24, 0x10}, cmLea, rcx, StackAddress(0x10));
+	fixture.Add({0x48, 0x89, 0x4c, 0x24, 0x08}, cmMov, spill, rcx);
+	fixture.Add({0x48, 0x8b, 0x54, 0x24, 0x08}, cmMov, rdx, spill);
+	fixture.Add({0x48, 0x8d, 0x44, 0x24, 0x12}, cmLea, rax, StackAddress(0x12));
+	fixture.Add({0x48, 0x2b, 0xc2}, cmSub, rax, rdx);
+	fixture.Add({0x48, 0x83, 0xc4, 0x28}, cmAdd, rsp, Immediate(0x28));
+	fixture.Add({0xc3}, cmRet);
+	std::vector<SourceRegionIR> regions;
+	ProjectError error;
+	ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
+	EXPECT_TRUE(RejectWin64StackObservations(fixture.source, fixture.ownership, regions, error)) << error.reason;
+}
+
+TEST(RegionVMStackObservationTest, KeepsTheCallerOwnedIncomingArgumentAddress)
+{
+	StackObservationFixture fixture;
+	fixture.Add({0x48, 0x8d, 0x44, 0x24, 0x28}, cmLea, Register(regEAX, 64), StackAddress(0x28));
+	SourceOperand output;
+	output.native_kind = otMemory | otRegistr;
+	output.reg = regECX;
+	output.width = output.address_width = 64;
+	fixture.Add({0x48, 0x89, 0x01}, cmMov, output, Register(regEAX, 64));
+	fixture.Add({0xc3}, cmRet);
+	std::vector<SourceRegionIR> regions;
+	ProjectError error;
+	ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
+	EXPECT_TRUE(RejectWin64StackObservations(fixture.source, fixture.ownership, regions, error)) << error.reason;
+}
+
+TEST(RegionVMStackObservationTest, LeavesUnprovedReturnValuesAndUnusedComparisonFlagsAlone)
+{
+	const auto rsp = Register(regESP, 64);
+	const auto rax = Register(regEAX, 64);
+	StackObservationFixture fixture;
+	fixture.Add({0x48, 0x83, 0xec, 0x28}, cmSub, rsp, Immediate(0x28));
+	fixture.Add({0x48, 0x8d, 0x44, 0x24, 0x10}, cmLea, rax, StackAddress(0x10));
+	fixture.Add({0x48, 0x3b, 0xc1}, cmCmp, rax, Register(regECX, 64));
+	fixture.Add({0x48, 0x83, 0xc4, 0x28}, cmAdd, rsp, Immediate(0x28));
+	fixture.Add({0xc3}, cmRet);
+	std::vector<SourceRegionIR> regions;
+	ProjectError error;
+	ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
+	EXPECT_TRUE(RejectWin64StackObservations(fixture.source, fixture.ownership, regions, error)) << error.reason;
+}
+
 struct FrameFixture : ImportCallFixture {
 	FrameFixture()
 	{
@@ -280,6 +416,15 @@ TEST(RegionVMCallBindingTest, ProvesOriginalFrameAndFindsOverlappingLocalAddress
 	EXPECT_EQ(-22, frame.arguments[1].source_stack_offset);
 	EXPECT_EQ(2u, frame.arguments[1].source_stack_extent);
 	EXPECT_EQ(32u, frame.arguments[2].machine_write_width);
+}
+
+TEST(RegionVMCallBindingTest, RejectsPublishingAProvedLocalAddressAsAnIntegerCallArgument)
+{
+	FrameFixture fixture;
+	fixture.project.interfaces.calls.front().signature.arguments[0] = Argument(InterfaceType::U64);
+	EXPECT_FALSE(fixture.Prove());
+	EXPECT_EQ("stack-address-observed", fixture.error.reason);
+	EXPECT_EQ("Region=order, RVA=0x1114, parameter=0", fixture.error.selector);
 }
 
 TEST(RegionVMCallBindingTest, RejectsNarrowingMissingBorrowOutgoingAliasAndUnknownStack)

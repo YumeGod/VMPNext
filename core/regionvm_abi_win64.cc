@@ -1,6 +1,7 @@
 #include "precompiled.h"
 #include "regionvm_abi_win64.h"
 #include "regionvm_selection.h"
+#include "regionvm_source_ir.h"
 
 #include "../runtime/common.h"
 #include "../runtime/crypto.h"
@@ -43,6 +44,12 @@ bool IsCallerAddress(const Value &value)
 	return value.origin == Win64ValueOrigin::CallerAddress ||
 		(value.origin == Win64ValueOrigin::IncomingRegister &&
 			std::find(argument_registers.begin(), argument_registers.end(), value.incoming_register) != argument_registers.end());
+}
+
+bool IsOwnStackAddress(const Value &value)
+{
+	// The incoming home and argument slots belong to the real caller.
+	return value.origin == Win64ValueOrigin::SourceStackAddress && value.stack_offset < 8;
 }
 
 bool SameValue(const Value &left, const Value &right)
@@ -107,6 +114,8 @@ bool Overlaps(int64_t left, int64_t left_size, int64_t right, int64_t right_size
 	return left < right + right_size && right < left + left_size;
 }
 
+enum class ObservedStackUse { None, AddressValue, ReturnSlot };
+
 class FrameState {
 public:
 	explicit FrameState(uint16_t caller_objects = 0);
@@ -114,6 +123,8 @@ public:
 	Value Argument(const Win64Argument &where) const;
 	bool Merge(const FrameState &incoming, bool &changed);
 	void ApplyCall(uint32_t outgoing_bytes, bool frame_escaped);
+	ObservedStackUse StackObservation(const SourceInstruction &instruction, bool memory_access) const;
+	bool ForgetUnprovedChanges(const SourceBlock &block, bool writes_memory);
 	bool RestoredNonvolatile() const;
 	int64_t stack() const { return stack_; }
 
@@ -558,6 +569,58 @@ bool FrameState::RestoredNonvolatile() const
 	return stack_ == 0;
 }
 
+ObservedStackUse FrameState::StackObservation(const SourceInstruction &instruction, bool memory_access) const
+{
+	const SourceOperand &destination = instruction.operands[0];
+	const SourceOperand &source = instruction.operands[1];
+	if (instruction.opcode == cmRet)
+		return ObservedStackUse::None;
+	if (memory_access) {
+		for (const SourceOperand &operand : instruction.operands) {
+			int64_t offset = 0;
+			if (operand.width >= 8 && StackAddress(operand, offset) && Overlaps(offset, operand.width / 8, 0, 8))
+				return ObservedStackUse::ReturnSlot;
+		}
+		if ((instruction.opcode == cmPop || instruction.opcode == cmPopf) && stack_ == 0)
+			return ObservedStackUse::ReturnSlot;
+	}
+	if (instruction.opcode == cmSub && !(destination.native_kind == otRegistr && destination.reg == regESP)) {
+		const Value left = Read(destination);
+		const Value right = Read(source);
+		if (IsOwnStackAddress(left) || IsOwnStackAddress(right)) {
+			const bool constant_adjustment = destination.width == 64 && IsOwnStackAddress(left) &&
+				source.native_kind == otValue && !source.has_relocation;
+			// Offsets within the same active local range share the slab base.
+			const bool same_local_range = IsOwnStackAddress(left) && IsOwnStackAddress(right) &&
+				(left.stack_offset == right.stack_offset ||
+					(left.stack_offset >= stack_ && left.stack_offset < 0 && right.stack_offset >= stack_ && right.stack_offset < 0));
+			if (!constant_adjustment && !same_local_range)
+				return ObservedStackUse::AddressValue;
+		}
+	}
+	if (instruction.opcode == cmMov && IsOwnStackAddress(Read(source))) {
+		int64_t offset = 0;
+		const bool exposed_store = (destination.native_kind & otMemory) &&
+			(!StackAddress(destination, offset) || offset < stack_ || offset + destination.width / 8 > 0);
+		if (exposed_store)
+			return ObservedStackUse::AddressValue;
+	}
+	return ObservedStackUse::None;
+}
+
+bool FrameState::ForgetUnprovedChanges(const SourceBlock &block, bool writes_memory)
+{
+	if (block.input.registers[regESP] != block.output.registers[regESP])
+		return false;
+	for (size_t index = 0; index < registers_.size(); ++index) {
+		if (block.input.registers[index] != block.output.registers[index])
+			registers_[index] = {};
+	}
+	if (writes_memory)
+		stack_slots_.clear();
+	return true;
+}
+
 using Predecessors = std::map<uint32_t, std::set<uint32_t>>;
 using EdgeList = std::vector<const RegionControlEdge *>;
 
@@ -834,6 +897,8 @@ bool CheckFrameArgument(const CallDescriptor &call, const BoundCallTarget &targe
 		witness.callback_entry_rva = actual.code_rva;
 	}
 	if (slot.type != InterfaceType::Pointer || actual.origin != Win64ValueOrigin::SourceStackAddress) {
+		if (IsOwnStackAddress(actual) && slot.type != InterfaceType::FunctionPointer)
+			return Fail(error, call.location, "stack-address-observed", "The original call passes a source stack address as a value", selector);
 		if (argument && argument->relocatable_sync_borrow)
 			return Fail(error, argument->location, "unverified-effect-claim", "StackBorrow lacks a proved original local address", selector);
 		if (slot.type == InterfaceType::Pointer && (actual.local_dependency ||
@@ -856,6 +921,74 @@ bool CheckFrameArgument(const CallDescriptor &call, const BoundCallTarget &targe
 }
 
 } // namespace
+
+bool RejectWin64StackObservations(const SourceAnalysis &source, const RegionOwnershipPlan &ownership,
+	const std::vector<SourceRegionIR> &regions, ProjectError &error)
+{
+	struct InstructionFacts {
+		const SourceBlock *block = nullptr;
+		bool accesses_memory = false;
+		bool writes_memory = false;
+	};
+	std::map<uint32_t, InstructionFacts> facts;
+	for (const SourceRegionIR &region : regions) {
+		for (const SourceBlock &block : region.blocks) {
+			InstructionFacts &row = facts[block.origin.instruction_rva];
+			row.block = &block;
+			for (const SourceEffectId id : block.effects) {
+				const auto &contract = region.effects.at(id.index).contract;
+				row.accesses_memory |= contract.reads_memory || contract.writes_memory;
+				row.writes_memory |= contract.writes_memory;
+			}
+		}
+	}
+	const FrameGraph graph(source, ownership, InterfaceBindingPlan());
+	for (const uint32_t entry : graph.function_entries) {
+		const auto owner = ownership.instructions.find(entry);
+		if (owner == ownership.instructions.end() || !facts.count(entry))
+			continue;
+		const std::string &region = owner->second.region_id;
+		FrameFlow flow;
+		auto observation = ObservedStackUse::None;
+		FollowFrames(entry, FrameState(), flow, [&](uint32_t pc, FrameState &state, std::vector<uint32_t> &next) {
+			const auto &instruction = source.instructions.at(pc);
+			const auto &row = facts.at(pc);
+			observation = state.StackObservation(instruction, row.accesses_memory);
+			if (observation != ObservedStackUse::None)
+				return false;
+			if (instruction.opcode == cmRet)
+				return true;
+			for (const RegionControlEdge *edge : graph.Successors(pc)) {
+				if (edge->kind == RegionEdgeKind::PrivateControl && edge->source.has_target &&
+					graph.Owns(edge->source.target_rva, region) && facts.count(edge->source.target_rva))
+					next.push_back(edge->source.target_rva);
+			}
+			if (next.empty())
+				return true;
+			if (instruction.opcode == cmCall) {
+				// The continuation uses the caller coordinate. Private callees
+				// are independently anchored at their true function entries.
+				state.ApplyCall(0, true);
+			} else {
+				FrameState proved = state;
+				if (proved.Observe(instruction, graph.code_addresses))
+					state = std::move(proved);
+				else if (!state.ForgetUnprovedChanges(*row.block, row.writes_memory))
+					next.clear();
+			}
+			return true;
+		});
+		if (observation != ObservedStackUse::None) {
+			const std::string selector = "Region=" + region + ", RVA=" + project_xml::FormatRva(flow.failed_pc);
+			if (observation == ObservedStackUse::ReturnSlot)
+				return Fail(error, SourceLocation(), "stack-return-address-observed",
+					"An original instruction accesses the Win64 entry return slot as data", selector);
+			return Fail(error, SourceLocation(), "stack-address-observed",
+				"An original instruction exposes a source stack address outside its relocatable local range", selector);
+		}
+	}
+	return true;
+}
 
 bool ProveWin64CallFrames(const ProjectConfig &project, const SelectionPlan &selection, const SourceAnalysis &source,
 	const RegionOwnershipPlan &ownership, const InterfaceBindingPlan &bindings, std::vector<Win64CallFrame> &frames, ProjectError &error)
