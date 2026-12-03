@@ -27,6 +27,7 @@
     {"id": "c02-early-physical-exit", "args": [0, 4, 3, 7, 4]},
     {"id": "c02-second-public-entry", "args": [1, 5, 6, 3, 1]}
   ],
+  "call_frames": {"sites": [0, 1], "depths": [0, 1, 2, 4, 6], "seeds": [0, 17, 2147483647, 4294967295]},
   "circuit": [
     {"id": "multi-output-carry-overflow", "args": [4294967295, 1, 2147483647]},
     {"id": "multi-output-no-carry", "args": [4294967294, 1, 2147483647]},

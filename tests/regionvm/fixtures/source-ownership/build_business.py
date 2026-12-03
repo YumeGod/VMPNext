@@ -6,6 +6,7 @@ from run_fixture import command, identity
 
 
 FIXTURE_SOURCE = Path(__file__).resolve().parent.parent / "business"
+BUSINESS_FORMAT_VERSION = 2
 
 
 def build(output, tools, toolchain):
@@ -40,7 +41,29 @@ def build(output, tools, toolchain):
         command([tools["dumpbin"], "/disasm", artifact], output, output / disassembly, history)
         files[label] = {kind: identity(output / name) for kind, name in
                         (("input", artifact), ("map", map_name), ("pdb", pdb), ("metadata", metadata), ("disassembly", disassembly))}
+    call_frames = build_call_frames(output, tools, options, history)
     manifest = output / "business-build.json"
-    manifest.write_text(json.dumps({"profile": "Debug x64", "artifacts": files, "commands": history,
-                                   "toolchain": toolchain}, indent=2) + "\n", encoding="utf-8")
+    manifest.write_text(json.dumps({"format_version": BUSINESS_FORMAT_VERSION, "profile": "Debug x64",
+                                   "artifacts": files, "commands": history,
+                                   "call_frames": call_frames, "toolchain": toolchain}, indent=2) + "\n", encoding="utf-8")
     print(manifest)
+
+
+def build_call_frames(output, tools, options, history):
+    command([tools["ml64"], "/nologo", "/c", "/Zi", "/Focall_frames.obj", FIXTURE_SOURCE / "call_frames.asm"],
+            output, output / "call-frames-asm.log", history)
+    command([tools["cl"], "/nologo", "/c", "/std:c++17", "/Od", "/MTd", "/Z7", "/W4", "/WX",
+             "/Focall_frames_driver.obj", FIXTURE_SOURCE / "call_frames_driver.cpp"],
+            output, output / "call-frames-driver-cl.log", history)
+    files = {}
+    for kind, extra in (("exe", ["/SUBSYSTEM:CONSOLE", "call_frames_driver.obj", "kernel32.lib"]),
+                        ("dll", ["/DLL", "/NOENTRY", "/NODEFAULTLIB", "/EXPORT:FixtureCallFrames"])):
+        artifact = f"call-frames.{kind}"
+        symbols = f"call-frames-{kind}.map"
+        disassembly = f"call-frames-{kind}-disassembly.txt"
+        command([*options, f"/OUT:{artifact}", f"/MAP:{symbols}", f"/PDB:call-frames-{kind}.pdb",
+                 "call_frames.obj", *extra], output, output / f"call-frames-{kind}-link.log", history)
+        command([tools["dumpbin"], "/disasm", artifact], output, output / disassembly, history)
+        files[kind] = {name: identity(output / file) for name, file in (("input", artifact), ("map", symbols),
+                                                                       ("disassembly", disassembly))}
+    return files

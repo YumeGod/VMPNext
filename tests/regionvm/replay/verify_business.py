@@ -7,6 +7,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from verify_call_frames import compare as verify_call_frames
+
 
 ROUTINES = {"circuit": "FixtureCircuit", "diamond": "FixtureDiamond", "private": "FixturePrivateObject"}
 MEMBERS = ["FixtureControl", "FixtureControlAlternate", "FixtureControlHelper", "FixtureControlRecursive",
@@ -31,6 +33,27 @@ def frozen_file(directory, identity):
 
 def number(value):
     return int(value, 0) if isinstance(value, str) else value
+
+
+def call_frame_capability(native, build):
+    version = native.get("format_version")
+    if version not in (1, 2) or version != build.get("format_version", 1):
+        raise ValueError("The native business and build format versions do not agree")
+    if native.get("profile") != "Debug x64" or native["profile"] != build.get("profile") or native.get("inputs") != {
+            name: record["input"] for name, record in build["artifacts"].items()}:
+        raise ValueError("The native business artifacts do not match the original Debug x64 build")
+    if version == 1:
+        if "call_frames" in native or "call_frames" in build or any(
+                row["file"] in ("call_frames.asm", "call_frames_driver.cpp", "call_frames_model.py")
+                for row in native["frozen_source_inputs"]):
+            raise ValueError("Legacy business evidence contains private call frame artifacts")
+        return False
+    probe, artifacts = native.get("call_frames"), build.get("call_frames")
+    if not isinstance(probe, dict) or not {"artifacts", "contract", "oracles", "cases"} <= probe.keys() or not isinstance(artifacts, dict):
+        raise ValueError("Business evidence version 2 requires native and build private call frame records")
+    if set(artifacts) != {"exe", "dll"} or probe["artifacts"] != artifacts:
+        raise ValueError("The native private call frame artifacts differ from the recorded build")
+    return True
 
 
 def request(case):
@@ -60,11 +83,14 @@ def verify_trace(case, symbols, effects):
         recursive_slots = [address for rva, _, effect, width, address, *_ in effects
                            if rva == recursion_rva and effect == 1 and width == 64]
         expected_entries = [edge for edge in expected if edge in callers.values()]
-        depths_match = len(recursive_slots) == 2 * len(expected_entries) and all(
-            a != b for a, b in zip(recursive_slots[::2], recursive_slots[1::2], strict=True)
-        )
+        # Four saved outer registers and three calls lead to the first recursive slot.
+        first_outer_slot = 0x8000 - 4 * 8 - 0x28 - 8
+        stride = 0x28 + 8
+        expected_recursive_slots = [first_outer_slot - level * stride for _ in expected_entries for level in (2, 3)]
+        depths_match = recursive_slots == expected_recursive_slots
         return {"source_private_sites": entries, "expected_private_sites": expected_entries,
-                "source_recursive_return_slots": recursive_slots, "matches": entries == expected_entries and depths_match}
+                "source_recursive_return_slots": recursive_slots, "expected_recursive_return_slots": expected_recursive_slots,
+                "matches": entries == expected_entries and depths_match}
     if mode == "private":
         markers = {symbols[f"FixturePrivateStore{bits}"] for bits in (8, 16, 32, 64)}
         stores = [(rva, width, address) for rva, _, effect, width, address, *_ in effects if rva in markers and effect == 1]
@@ -212,6 +238,7 @@ def main():
     native = json.loads(args.manifest.read_bytes())
     build_path = frozen_file(args.manifest.parent, native["build"])
     build = json.loads(build_path.read_bytes())
+    call_frames_available = call_frame_capability(native, build)
     allowed = {*ROUTINES, "control"}
     selected = [case for case in native["cases"] if case["command"]["argv"][1] in allowed or case["id"] == MINI_FAULT]
     boundaries = [case for case in native["cases"] if case not in selected]
@@ -221,11 +248,21 @@ def main():
     for kind, result in results.items():
         result["cases"].extend(run_reviewed(kind, args, native, boundaries))
     rows = [row for image in results.values() for row in image["cases"]]
-    matches = all(row["match"] for row in rows)
+    frames = verify_call_frames(args.replay, args.output, native, build, args.manifest.parent.resolve()) if call_frames_available else {}
+    frame_rows = [row for image in frames.values() for row in image["cases"]]
+    frame_status = ("pass" if all(row["match"] for row in frame_rows) else "fail") if call_frames_available else "not_run"
+    frames["status"] = frame_status
+    if not call_frames_available:
+        frames["reason"] = "legacy-business-manifest-without-private-call-frames"
+    matches = all(row["match"] for row in rows) and frame_status != "fail"
     report = {"profile": "Debug x64", "native_manifest_sha256": digest(args.manifest),
-              "reference_sha256": digest(args.replay), "images": results, "matches": matches}
+              "reference_sha256": digest(args.replay), "images": results, "private_call_frames": frames, "matches": matches}
     (args.output / "business-reference.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"RegionVM dual-format native business observations {sum(row['match'] for row in rows)}/{len(rows)}")
+    if call_frames_available:
+        print(f"RegionVM native/source private call frames {sum(row['match'] for row in frame_rows)}/{len(frame_rows)}")
+    else:
+        print("RegionVM native/source private call frames not_run (legacy business manifest)")
     return int(not matches)
 
 

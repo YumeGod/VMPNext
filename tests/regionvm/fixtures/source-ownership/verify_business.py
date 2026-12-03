@@ -10,7 +10,9 @@ from threading import Barrier
 from time import perf_counter_ns
 
 from business_model import (RECORD_SENTINEL, SENTINEL, batch_model, circuit_model, control_model, diamond_model, mini_model, private_model)
-from build_business import FIXTURE_SOURCE
+from build_business import BUSINESS_FORMAT_VERSION, FIXTURE_SOURCE
+from call_frames_model import (CALL_NAMES, RESUME_NAMES, RET_NAMES, expected as expected_call_frame,
+                               observed as observed_call_frame, samples as call_frame_samples)
 from make_business_projects import make_projects
 
 from run_fixture import PeBytes, identity, require
@@ -268,6 +270,51 @@ def measure_concurrency(dll, chosen):
     return {"workers": threads, "overlap_ms": overlap / 1e6}
 
 
+def call_frame_oracle(folder, artifact):
+    pe = PeBytes(folder / artifact["input"]["file"])
+    symbols = {row[1]: int(row[2], 16) - pe.image_base
+               for line in (folder / artifact["map"]["file"]).read_text(encoding="oem").splitlines() if (row := MAP.match(line))}
+    disassembly = read_disassembly(folder / artifact["disassembly"]["file"], pe.image_base)
+    calls = []
+    for tag, (name, resume) in enumerate(zip(CALL_NAMES, RESUME_NAMES, strict=True), 1):
+        rva = symbols[name]
+        raw = pe.read(rva, 5)
+        require(raw == disassembly[rva][0] and raw[0] == 0xe8 and
+                rva + 5 + int.from_bytes(raw[1:], "little", signed=True) == symbols["FixtureCallFramesWorker"] and
+                rva + 5 == symbols[resume], f"private call or resume does not match the PE at {name}")
+        marker = b"\x41\xbb" + tag.to_bytes(4, "little")
+        require(pe.read(symbols[resume], len(marker)) == disassembly[symbols[resume]][0] == marker,
+                f"private call resume tag does not match the PE at {resume}")
+        calls.append({"instruction": pe.witness(rva, 5), "target_rva": symbols["FixtureCallFramesWorker"],
+                      "continuation_rva": symbols[resume], "resume_instruction": pe.witness(symbols[resume], len(marker)), "tag": tag})
+    for name in RET_NAMES:
+        require(pe.read(symbols[name], 1) == disassembly[symbols[name]][0] == b"\xc3", f"Missing real RET at {name}")
+    return {"symbols": symbols, "preferred_image_base": pe.image_base, "calls": calls}
+
+
+def measure_call_frames(folder, artifacts, contract):
+    dll = ct.WinDLL(str(folder / artifacts["dll"]["input"]["file"]))
+    invoke = type_argv(dll.FixtureCallFrames, ct.c_uint32, ct.c_uint32, ct.c_uint32, ct.POINTER(ct.c_uint64), ct.c_uint32)
+    exe = folder / artifacts["exe"]["input"]["file"]
+    oracles = {kind: call_frame_oracle(folder, artifacts[kind]) for kind in ("exe", "dll")}
+    rows = []
+    for case_id, seed, depth, selector in call_frame_samples(contract):
+        native_exe, command = invocation(exe, "call-frames", [seed, depth, selector], folder)
+        slots = (ct.c_uint64 * 8)()
+        value = invoke(seed, depth, slots, selector)
+        actual = {"exe": native_exe, "dll": {"returned": value, "image_base": dll._handle, "slots": list(slots)}}
+        expected = {}
+        for kind, raw in actual.items():
+            symbols = oracles[kind]["symbols"]
+            expected[kind] = expected_call_frame(seed, depth, selector, symbols)
+            view = observed_call_frame(raw, selector, symbols, native=True)
+            require(view == expected[kind], f"{case_id} {kind} private call frame differs: {view}")
+        rows.append({"id": case_id, "seed": seed, "depth": depth, "selector": selector, "expected": expected,
+                     "native": actual, "exe_command": command})
+    require(rows and len({row["id"] for row in rows}) == len(rows), "missing or repeated private call frame cases")
+    return {"artifacts": artifacts, "contract": contract, "oracles": oracles, "cases": rows}
+
+
 def verify(folder):
     build = json.loads((folder / "business-build.json").read_text(encoding="utf-8"))
     contract_file = FIXTURE_SOURCE / "cases.json"
@@ -276,14 +323,17 @@ def verify(folder):
     before = {key: identity(folder / row["input"]["file"]) for key, row in artifacts.items()}
     oracles = {name: map_oracle(folder, artifacts[name]) for name in ("exe", "dll")}
     samples, threads = measure(folder, artifacts, contract, oracles)
+    call_frames = measure_call_frames(folder, build["call_frames"], contract["call_frames"])
     required = {item for items in contract["mechanisms"].values() for item in items}
     actual = {row["id"] for row in samples}
     require(len(actual) == len(samples) and required.issubset(actual), "named public fixture cases missing or repeated")
     require(before == {key: identity(folder / row["input"]["file"]) for key, row in artifacts.items()}, "native binary was changed")
     projects = make_projects(folder, artifacts, oracles, identity)
-    native_sources = ("business.h", "business.cpp", "business.def", "ledger.cpp", "mini.asm", "controls.asm", "driver.cpp", "cases.json")
-    drivers = ("build_business.py", "business_model.py", "verify_business.py", "make_business_projects.py", "business_call_evidence.py")
-    manifest = {"format_version": 1, "profile": build["profile"], "fixture_version": contract["version"],
+    native_sources = ("business.h", "business.cpp", "business.def", "ledger.cpp", "mini.asm", "controls.asm", "call_frames.asm",
+                      "call_frames_driver.cpp", "driver.cpp", "cases.json")
+    drivers = ("build_business.py", "business_model.py", "call_frames_model.py", "verify_business.py", "make_business_projects.py",
+               "business_call_evidence.py")
+    manifest = {"format_version": BUSINESS_FORMAT_VERSION, "profile": build["profile"], "fixture_version": contract["version"],
                 "native_exe_and_dll": "passed", "source_ir_reference_execution": "not_run", "generation_container": "not_run",
                 "protected_product": "not_run", "original_native_dynamic_pc_trace": "not_run",
                 "inputs": before, "build": identity(folder / "business-build.json"),
@@ -291,11 +341,14 @@ def verify(folder):
                 "frozen_source_inputs": [identity(FIXTURE_SOURCE / name) for name in native_sources] +
                                         [identity(Path(__file__).with_name(name)) for name in drivers],
                 "oracles": oracles,
+                "call_frames": call_frames,
                 "case_count": len(samples), "cases": samples, "concurrency": threads,
                 "required_product_mechanisms": {name: {"native_cases": choices, "protected_execution": "not_run"}
                                                 for name, choices in contract["mechanisms"].items()}}
     target = folder / "native-business-manifest.json"
     target.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"{len(samples)}/{len(samples)} cases passed through both native formats")
+    count = len(call_frames["cases"]) * 2
+    print(f"RegionVM native private call frames {count}/{count}")
     print(target)
     return target
