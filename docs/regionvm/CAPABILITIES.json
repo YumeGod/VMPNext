@@ -112,7 +112,7 @@
       "implementation": ["core/regionvm_source_ir.cc", "core/regionvm_reference.cc"],
       "positive_tests": ["tests/regionvm/replay/verify_native.py", "tests/regionvm/replay/verify_repeat_move.py"],
       "negative_tests": ["tests/core/regionvm_reference_tests.cc", "tests/regionvm/replay/verify_native.py"],
-      "source_analysis_evidence": ["tmp/regionvm/source-reference-integrated-main/evidence.json"],
+      "source_analysis_evidence": ["tmp/regionvm/source-reference-integrated-main/evidence.json", "tmp/regionvm/source-memory-fault-detail-dev-01/result.json"],
       "product_evidence": []
     },
     {

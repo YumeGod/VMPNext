@@ -56,6 +56,14 @@ struct SourceExternalFault {
 	uint64_t address = 0;
 };
 
+enum class SourceMemoryAccess { Unknown, Read, Write };
+
+struct SourceMemoryFault {
+	SourceMemoryAccess access = SourceMemoryAccess::Unknown;
+	bool has_address = false;
+	uint64_t address = 0;
+};
+
 struct SourceEffectRequest {
 	const SourceEffect *effect = nullptr;
 	const VerifiedInterfaceContract *reviewed_call = nullptr;
@@ -74,6 +82,8 @@ struct SourceEffectReply {
 	SourceOutcome outcome = SourceOutcome::Unbound;
 	std::vector<SourceRuntimeBits> results;
 	SourceExternalFault fault;
+	// Only supply details observed by the environment on a memory fault.
+	SourceMemoryFault memory_fault;
 };
 
 class SourceEnvironment {
@@ -99,6 +109,7 @@ struct SourceTraceEffect {
 	SourceExternalFault external_fault;
 	std::vector<SourceRuntimeBits> arguments;
 	std::vector<SourceRuntimeBits> results;
+	SourceMemoryFault memory_fault;
 };
 
 struct SourceExecutionResult {
@@ -111,6 +122,7 @@ struct SourceExecutionResult {
 	SourceExternalFault external_fault;
 	std::vector<SourceEdgeId> edges;
 	std::vector<SourceTraceEffect> effects;
+	SourceMemoryFault memory_fault;
 };
 
 SourceExecutionResult ExecuteSourceRegion(const SourceRegionIR &region, const SourceExecutionInput &input,

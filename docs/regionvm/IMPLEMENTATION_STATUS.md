@@ -283,6 +283,8 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 ## 源程序归属的工程验证
 
+源参考现在分别记录访存起点和环境报告的故障字节。主仓 Debug 回放原始 `M3RepMove` DLL 时，模拟权限在读区的 `0x6002` 和写区的 `0x5002` 首次拒绝访问，两次回放均报告了该字节。复制长度为零时没有故障。三个定向核心用例覆盖了操作数内部字节、访问方向和无效环境应答。输入、回放输出和构建耗时见 `tmp/regionvm/source-memory-fault-detail-dev-01/`。本记录对应源参考模型。
+
 源结构校验器现在按寄存器、标志、XMM 半部和效果令牌核对每条入边传入的值。此前两个同宽寄存器互换仍可能通过结构检查。现在入口、普通分支、重复指令回边和外调续点上的同宽错接均会指出目标 RVA、入边和错接端口。打乱 phi 记录的存放顺序仍可通过。主仓 Debug 的真实变参 DLL 完成了 8 个基本块、17 条边、5 个效果的结构检查，原有未证明的外调效果仍记录为 `unresolved-boundary`。见 `tmp/regionvm/win64-scalar-source-dev-01/phi-ports-ordinary-call/structure.json` 和 `phi-ports.xml`。
 
 普通只读回放现在能按映像基址从原始 PE 的只读初始化数据读取标量常量。同一 `.rdata` 节的非对齐 64 位常量与 Windows 原生结果相同，导入表槽的磁盘字节仍需装载时的实际值。在真实 `/Od` DLL 上，两处浮点加载及两处写入均与原指令的地址、宽度对上，最终返回 13，写出的两个缓冲字逐位吻合。主仓结果在 `tmp/regionvm/win64-scalar-source-dev-01/ordinary-rdata-replay/` 及 `constant-and-iat.json`。

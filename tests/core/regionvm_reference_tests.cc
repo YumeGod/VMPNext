@@ -632,6 +632,95 @@ TEST(RegionVMReferenceTest, ReportsUndefinedObservedAddressBeforeCallingTheEnvir
 	EXPECT_EQ((std::vector<SourceEffectKind>{SourceEffectKind::IntegerDivide}), environment.events);
 }
 
+SourceInstruction MemoryMove(bool store)
+{
+	SourceInstruction instruction;
+	instruction.rva = entry_rva;
+	instruction.opcode = cmMov;
+	instruction.bytes = {0x48, static_cast<uint8_t>(store ? 0x89 : 0x8b), 0x01};
+	auto &memory = instruction.operands[store ? 0 : 1];
+	memory.native_kind = otMemory | otBaseRegistr;
+	memory.base_reg = regECX;
+	memory.width = memory.address_width = 64;
+	auto &reg = instruction.operands[store ? 1 : 0];
+	reg.native_kind = otRegistr;
+	reg.reg = regEAX;
+	reg.width = 64;
+	return instruction;
+}
+
+struct ReportedMemoryFault : SourceEnvironment {
+	explicit ReportedMemoryFault(SourceMemoryFault details, SourceOutcome outcome = SourceOutcome::Fault)
+	{
+		reply.outcome = outcome;
+		reply.memory_fault = details;
+	}
+	SourceEffectReply Perform(const SourceEffectRequest &) override { return reply; }
+	SourceEffectReply reply;
+};
+
+TEST(RegionVMReferenceTest, PreservesObservedMemoryFaultByteSeparatelyFromOperandBase)
+{
+	constexpr uint64_t base = 0x7000;
+	const LeafFixture fixture(MemoryMove(false));
+	std::vector<SourceRegionIR> regions;
+	ProjectError error;
+	ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
+	for (const auto &fault : {SourceMemoryFault{SourceMemoryAccess::Read, true, base + 3},
+		SourceMemoryFault{SourceMemoryAccess::Unknown, true, 0}, SourceMemoryFault{SourceMemoryAccess::Read, false, 0}, SourceMemoryFault{}}) {
+		const uint64_t operand = fault.has_address && fault.address == 0 ? 0 : base;
+		ReportedMemoryFault environment(fault);
+		const auto result = ExecuteSourceRegion(regions.front(), Input(operand), environment);
+		ASSERT_EQ(SourceExecutionStatus::Fault, result.status) << result.detail;
+		ASSERT_EQ(1u, result.effects.size());
+		EXPECT_EQ(SourceFaultKind::Memory, result.fault);
+		EXPECT_EQ(entry_rva, result.origin.instruction_rva);
+		EXPECT_EQ(17u, result.state.registers[regEAX].value);
+		EXPECT_EQ(operand, result.effects.front().address);
+		for (const auto &observed : {result.memory_fault, result.effects.front().memory_fault}) {
+			EXPECT_EQ(fault.access, observed.access);
+			EXPECT_EQ(fault.has_address, observed.has_address);
+			if (fault.has_address)
+				EXPECT_EQ(fault.address, observed.address);
+		}
+	}
+}
+
+TEST(RegionVMReferenceTest, ValidatesMemoryFaultDirectionRangeAndOutcome)
+{
+	constexpr uint64_t base = 0x7000;
+	std::vector<SourceRegionIR> regions;
+	ProjectError error;
+	const auto run = [&](const LeafFixture &fixture, ReportedMemoryFault &environment, uint64_t address) {
+		EXPECT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
+		return ExecuteSourceRegion(regions.at(0), Input(address), environment);
+	};
+	const LeafFixture load(MemoryMove(false));
+	const LeafFixture store(MemoryMove(true));
+	ReportedMemoryFault read({SourceMemoryAccess::Read, true, base + 3});
+	ReportedMemoryFault write({SourceMemoryAccess::Write, true, base + 3});
+	EXPECT_EQ(SourceExecutionStatus::InvalidEnvironment, run(load, write, base).status);
+	EXPECT_EQ(SourceExecutionStatus::InvalidEnvironment, run(store, read, base).status);
+	EXPECT_EQ(SourceExecutionStatus::Fault, run(store, write, base).status);
+	ReportedMemoryFault outside({SourceMemoryAccess::Read, true, base + 8});
+	EXPECT_EQ(SourceExecutionStatus::InvalidEnvironment, run(load, outside, base).status);
+	ReportedMemoryFault success({SourceMemoryAccess::Read, true, base}, SourceOutcome::Normal);
+	EXPECT_EQ(SourceExecutionStatus::InvalidEnvironment, run(load, success, base).status);
+	EXPECT_EQ(SourceExecutionStatus::InvalidEnvironment, run(LeafFixture(), read, 0).status);
+
+	auto rotate = MemoryMove(true);
+	rotate.opcode = cmRol;
+	rotate.bytes = {0x48, 0xc1, 0x01, 0x01};
+	rotate.operands[1].native_kind = otValue;
+	rotate.operands[1].width = 8;
+	rotate.operands[1].value = 1;
+	const auto preflight = run(LeafFixture(rotate), write, base);
+	ASSERT_EQ(SourceExecutionStatus::Fault, preflight.status) << preflight.detail;
+	ASSERT_EQ(1u, preflight.effects.size());
+	EXPECT_EQ(SourceEffectKind::Load, preflight.effects.front().kind);
+	EXPECT_EQ(SourceMemoryAccess::Write, preflight.memory_fault.access);
+}
+
 TEST(RegionVMReferenceTest, StructuralCheckRejectsFaultLocationAndEffectOrderMutations)
 {
 	LeafFixture fixture;

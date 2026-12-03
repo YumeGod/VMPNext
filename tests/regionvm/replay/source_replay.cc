@@ -193,7 +193,6 @@ public:
 		const auto &contract = effect.contract;
 		if (!request.permits_normal) {
 			reply.outcome = SourceOutcome::Fault;
-			fault_ = contract.fault == SourceFaultKind::DivideError ? "divide" : "unsupported";
 			return reply;
 		}
 		reply.outcome = SourceOutcome::Normal;
@@ -201,27 +200,14 @@ public:
 			return reply;
 		const uint64_t address = request.address;
 		const uint16_t width = contract.width;
-		const bool guarded = address >= input_buffer && address < input_buffer + 32;
-		const bool rep_read_fault = guarded && ((mode_ == "rep-read" && address >= input_buffer + 2) ||
-			(mode_ == "rep-backward" && address < input_buffer + 3));
-		const bool rep_write_fault = mode_ == "rep-write" && contract.requires_write_access &&
-			address >= output_buffer + 2 && address < output_buffer + 8;
-		if ((guarded && (mode_ == "na" || mode_ == "mini-na" || (mode_ == "ro" && contract.requires_write_access))) ||
-			rep_read_fault || rep_write_fault) {
+		const bool write_access = contract.requires_write_access || contract.writes_memory;
+		reply.memory_fault = FindAccessFault(address, width / 8, write_access);
+		if (reply.memory_fault.has_address) {
 			reply.outcome = SourceOutcome::Fault;
-			fault_ = contract.requires_write_access ? "write" : "read";
 			return reply;
 		}
-		const bool write_access = contract.requires_write_access || contract.writes_memory;
-		if (write_access && !HasFixtureBytes(address, width / 8)) {
-			if (image_.TouchesImage(address, width / 8, true)) {
-				reply.outcome = SourceOutcome::Fault;
-				fault_ = "write";
-				return reply;
-			}
-			if (image_.TouchesImage(address, width / 8, false))
-				throw std::runtime_error("Fixture write requires explicit runtime state for mutable PE bytes");
-		}
+		if (write_access && !HasFixtureBytes(address, width / 8) && image_.TouchesImage(address, width / 8, false))
+			throw std::runtime_error("Fixture write requires explicit runtime state for mutable PE bytes");
 		if (contract.reads_memory)
 			reply.results.push_back(Read(address, width));
 		if (!contract.writes_memory)
@@ -257,9 +243,23 @@ public:
 		return reply;
 	}
 
-	const std::string &fault() const { return fault_; }
-
 private:
+	SourceMemoryFault FindAccessFault(uint64_t address, uint16_t length, bool write_access) const
+	{
+		const auto access = write_access ? SourceMemoryAccess::Write : SourceMemoryAccess::Read;
+		const bool deny_input = mode_ == "na" || mode_ == "mini-na" || (mode_ == "ro" && write_access);
+		for (uint16_t index = 0; index < length && index <= std::numeric_limits<uint64_t>::max() - address; ++index) {
+			const uint64_t byte = address + index;
+			if (byte >= input_buffer && byte < input_buffer + 32 &&
+				(deny_input || (mode_ == "rep-read" && byte >= input_buffer + 2) || (mode_ == "rep-backward" && byte < input_buffer + 3)))
+				return {access, true, byte};
+			if (write_access && ((mode_ == "rep-write" && byte >= output_buffer + 2 && byte < output_buffer + 8) ||
+				(!memory_.count(byte) && image_.TouchesImage(byte, 1, true))))
+				return {access, true, byte};
+		}
+		return {};
+	}
+
 	bool HasFixtureBytes(uint64_t address, uint16_t length) const
 	{
 		for (uint16_t index = 0; index < length; ++index) {
@@ -283,7 +283,6 @@ private:
 	const FixtureImageMemory &image_;
 	std::map<uint64_t, SourceRuntimeBits> memory_;
 	std::string mode_;
-	std::string fault_ = "none";
 };
 
 SourceMachineState InitialState(const std::array<uint64_t, 4> &args, uint64_t flags)
@@ -302,14 +301,23 @@ SourceMachineState InitialState(const std::array<uint64_t, 4> &args, uint64_t fl
 }
 
 void PrintCase(const std::string &case_id, const SourceExecutionResult &result, const FixtureEnvironment &environment, size_t bytes,
-	bool repeat_registers, bool divide_context)
+	bool repeat_registers, bool divide_context, bool fault_details)
 {
 	uint64_t flags = 0, defined = 0;
 	for (size_t index = 0; index < result.state.flags.size(); ++index) {
 		flags |= result.state.flags[index].value << flag_positions[index];
 		defined |= result.state.flags[index].defined_mask << flag_positions[index];
 	}
-	std::string terminal = environment.fault();
+	const char *terminal = "none";
+	switch (result.fault) {
+	case SourceFaultKind::Memory:
+		terminal = result.memory_fault.access == SourceMemoryAccess::Read ? "read" :
+			(result.memory_fault.access == SourceMemoryAccess::Write ? "write" : "memory");
+		break;
+	case SourceFaultKind::DivideError: terminal = "divide"; break;
+	case SourceFaultKind::External: terminal = "unsupported"; break;
+	case SourceFaultKind::None: break;
+	}
 	if (divide_context) {
 		switch (ClassifySourceDivideFault(result)) {
 		case SourceDivisionFault::ZeroDivisor: terminal = "zero-divisor"; break;
@@ -328,6 +336,13 @@ void PrintCase(const std::string &case_id, const SourceExecutionResult &result, 
 	if (divide_context) {
 		const auto &rdx = result.state.registers[2];
 		std::cout << ' ' << rdx.value << ' ' << rdx.defined_mask;
+	}
+	if (fault_details) {
+		std::cout << ' ';
+		if (result.memory_fault.has_address)
+			std::cout << result.memory_fault.address;
+		else
+			std::cout << '-';
 	}
 	std::cout << ' ';
 	for (size_t index = 0; index < bytes; ++index)
@@ -361,6 +376,14 @@ bool ValidBytes(const std::string &bytes, size_t limit)
 		std::all_of(bytes.begin(), bytes.end(), [](char byte) {
 			return (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f');
 		});
+}
+
+bool RemoveModeSuffix(std::string &mode, const std::string &suffix)
+{
+	if (mode.size() <= suffix.size() || mode.compare(mode.size() - suffix.size(), suffix.size(), suffix) != 0)
+		return false;
+	mode.resize(mode.size() - suffix.size());
+	return true;
 }
 
 void PrintPrivateReturns(const SourceRegionIR &source)
@@ -643,7 +666,6 @@ int main(int argc, char **argv)
 	std::string case_id, symbol, mode, bytes, initial_output;
 	std::array<uint64_t, 4> arguments;
 	uint64_t flags = 0;
-	const std::string divide_context_suffix = "+divide-kind";
 	while (std::cin >> case_id) {
 		std::cin >> symbol >> std::hex;
 		for (auto &argument : arguments)
@@ -652,13 +674,9 @@ int main(int argc, char **argv)
 			!ValidBytes(bytes, 64) || !ValidBytes(initial_output, 128))
 			return 4;
 		try {
-			const bool divide_context = mode.size() > divide_context_suffix.size() &&
-				mode.compare(mode.size() - divide_context_suffix.size(), divide_context_suffix.size(), divide_context_suffix) == 0;
-			if (divide_context)
-				mode.resize(mode.size() - divide_context_suffix.size());
-			const bool inject = mode.size() > 3 && mode.compare(mode.size() - 3, 3, "+af") == 0;
-			if (inject)
-				mode.erase(mode.size() - 3);
+			const bool fault_details = RemoveModeSuffix(mode, "+fault-details");
+			const bool divide_context = RemoveModeSuffix(mode, "+divide-kind");
+			const bool inject = RemoveModeSuffix(mode, "+af");
 			FixtureEnvironment environment(fixture_image, mode, bytes, initial_output);
 			SourceExecutionInput input;
 			input.image_base = image_base;
@@ -670,7 +688,7 @@ int main(int argc, char **argv)
 				std::cerr << case_id << ' ' << std::hex << result.origin.instruction_rva << ' ' << result.detail << '\n';
 				return 5;
 			}
-			PrintCase(case_id, result, environment, bytes.size() / 2, mode.compare(0, 4, "rep-") == 0, divide_context);
+			PrintCase(case_id, result, environment, bytes.size() / 2, mode.compare(0, 4, "rep-") == 0, divide_context, fault_details);
 		} catch (const std::exception &failure) {
 			std::cerr << case_id << ' ' << failure.what() << '\n';
 			return 5;

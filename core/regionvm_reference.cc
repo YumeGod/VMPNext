@@ -225,6 +225,25 @@ uint64_t BorrowAddress(uint64_t base, int64_t offset)
 	return base - magnitude;
 }
 
+void CheckMemoryFault(const SourceEffectRequest &request, const SourceEffectReply &reply)
+{
+	const auto &fault = reply.memory_fault;
+	if (fault.access == SourceMemoryAccess::Unknown && !fault.has_address)
+		return;
+	const auto &contract = request.effect->contract;
+	const auto invalid = SourceExecutionStatus::InvalidEnvironment;
+	Require(reply.outcome == SourceOutcome::Fault && request.permits_fault && request.has_address &&
+		contract.fault == SourceFaultKind::Memory && (contract.reads_memory || contract.writes_memory),
+		"Memory fault details require a faulting source memory access", invalid);
+	Require(fault.access == SourceMemoryAccess::Unknown ||
+		(fault.access == SourceMemoryAccess::Read && contract.reads_memory) ||
+		(fault.access == SourceMemoryAccess::Write && (contract.writes_memory || contract.requires_write_access)),
+		"The reported memory fault direction does not match the source access", invalid);
+	if (fault.has_address)
+		Require(contract.width % 8 == 0 && fault.address >= request.address && fault.address - request.address < contract.width / 8,
+			"The reported fault byte is outside the source memory access", invalid);
+}
+
 SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 {
 	const auto unmodeled = SourceExecutionStatus::Unmodeled;
@@ -382,6 +401,7 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 
 	const uint64_t return_buffer = sret_bytes ? request.borrowed_windows.front().address : 0;
 	const auto reply = environment_.Perform(request);
+	CheckMemoryFault(request, reply);
 	Require(reply.outcome != SourceOutcome::Unbound, "The environment has no response for the reviewed call", unmodeled);
 	SourceTraceEffect trace;
 	trace.origin = effect.origin;
@@ -511,6 +531,7 @@ SourceEdgeId Execution::Perform(const SourceEffect &effect, const SourceBlock &b
 		request.arguments.push_back(argument);
 	}
 	auto reply = environment_.Perform(request);
+	CheckMemoryFault(request, reply);
 	if (reply.outcome == SourceOutcome::Unbound)
 		throw ExecutionError(SourceExecutionStatus::Unmodeled, "The environment has no response for a source effect");
 	const auto *outcome = reply.outcome == SourceOutcome::Normal ? normal : fault;
@@ -544,6 +565,7 @@ SourceEdgeId Execution::Perform(const SourceEffect &effect, const SourceBlock &b
 	trace.address = request.address;
 	trace.arguments = std::move(request.arguments);
 	trace.results = std::move(outputs);
+	trace.memory_fault = reply.memory_fault;
 	result_.effects.push_back(std::move(trace));
 	const auto &selected = region_.edges.at(outcome->edge.index);
 	Require(selected.effect == effect.id && selected.from.block == block.id,
@@ -589,6 +611,7 @@ SourceEdgeId Execution::Step(const SourceBlock &block, SourceEdgeId incoming)
 				return selected;
 			if (edge.role == SourceEdgeRole::Fault) {
 				result_.fault = effect->contract.fault;
+				result_.memory_fault = result_.effects.back().memory_fault;
 				return selected;
 			}
 			Require(edge.role == SourceEdgeRole::EffectNormal && edge.to.block == block.id &&
