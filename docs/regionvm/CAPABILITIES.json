@@ -178,7 +178,8 @@
         "tmp/regionvm/win64-aggregate-source-dev-01/source-binding/result.json",
         "tmp/regionvm/win64-aggregate-source-dev-01/native-reference.log",
         "tmp/regionvm/win64-aggregate-debug-source-01/strict-result.json",
-        "tmp/regionvm/win64-aggregate-debug-source-01/native-reference.log"
+        "tmp/regionvm/win64-aggregate-debug-source-01/native-reference.log",
+        "tmp/regionvm/win64-aggregate-debug-source-01/xmm/result.json"
       ],
       "product_evidence": []
     },

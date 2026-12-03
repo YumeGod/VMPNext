@@ -343,10 +343,16 @@ struct SRetStackByte {
 	uint16_t index = 0;
 };
 
+struct SRetXmmOrigin {
+	SRetValueOrigin low;
+	SRetValueOrigin high;
+};
+
 struct SRetState {
 	std::array<SRetValueOrigin, 16> registers;
 	std::array<SRetValueOrigin, static_cast<size_t>(SourceFlag::Count)> flags;
 	SRetValueOrigin rflags_rest;
+	std::array<SRetXmmOrigin, 16> xmm;
 	std::map<int64_t, SRetStackByte> stack;
 };
 
@@ -357,6 +363,10 @@ void MergeSRetState(SRetState &joined, const SRetState &incoming)
 	for (size_t index = 0; index < joined.flags.size(); ++index)
 		MergeSRetValue(joined.flags[index], incoming.flags[index]);
 	MergeSRetValue(joined.rflags_rest, incoming.rflags_rest);
+	for (size_t index = 0; index < joined.xmm.size(); ++index) {
+		MergeSRetValue(joined.xmm[index].low, incoming.xmm[index].low);
+		MergeSRetValue(joined.xmm[index].high, incoming.xmm[index].high);
+	}
 	for (auto byte = joined.stack.begin(); byte != joined.stack.end();) {
 		const auto other = incoming.stack.find(byte->first);
 		if (other == incoming.stack.end()) {
@@ -550,6 +560,12 @@ bool SRetCalleeTrace::Return(const SourceBlock &block, const SRetState &state)
 		if (!state.registers[reg].Is(entry_.registers[reg]))
 			UnprovedEffect(rva);
 	}
+	if (region_.tracks_xmm) {
+		for (size_t reg = 6; reg < state.xmm.size(); ++reg) {
+			if (!state.xmm[reg].low.Is(entry_.xmm[reg].low) || !state.xmm[reg].high.Is(entry_.xmm[reg].high))
+				UnprovedEffect(rva);
+		}
+	}
 	result_.return_rvas.push_back(rva);
 	return true;
 }
@@ -569,6 +585,12 @@ bool SRetCalleeTrace::Step(const SourceBlock &block, SRetState &state)
 	for (size_t index = 0; index < state.flags.size(); ++index)
 		values_[block.input.flags[index].index] = state.flags[index];
 	values_[block.input.rflags_rest.index] = state.rflags_rest;
+	if (region_.tracks_xmm) {
+		for (size_t reg = 0; reg < state.xmm.size(); ++reg) {
+			values_[block.input.xmm[reg].low.index] = state.xmm[reg].low;
+			values_[block.input.xmm[reg].high.index] = state.xmm[reg].high;
+		}
+	}
 	size_t next_effect = 0;
 	for (const SourceValueId value : block.values) {
 		const auto &node = region_.values[value.index];
@@ -588,6 +610,12 @@ bool SRetCalleeTrace::Step(const SourceBlock &block, SRetState &state)
 	for (size_t index = 0; index < state.flags.size(); ++index)
 		state.flags[index] = values_[block.output.flags[index].index];
 	state.rflags_rest = values_[block.output.rflags_rest.index];
+	if (region_.tracks_xmm) {
+		for (size_t reg = 0; reg < state.xmm.size(); ++reg) {
+			state.xmm[reg].low = values_[block.output.xmm[reg].low.index];
+			state.xmm[reg].high = values_[block.output.xmm[reg].high.index];
+		}
+	}
 	if (instruction.opcode == cmRet)
 		return Return(block, state);
 	const auto &next_stack = state.registers[regESP];
@@ -626,6 +654,12 @@ SRetCalleeEvidence SRetCalleeTrace::Run(const RegionOwnershipPlan &ownership)
 		auto &value = first.input.registers[reg];
 		value.entry = entry_.registers[reg];
 		value.depends_on_address = value.entry == buffer_ || value.entry == stack_;
+	}
+	if (region_.tracks_xmm) {
+		for (size_t reg = 0; reg < first.input.xmm.size(); ++reg) {
+			first.input.xmm[reg].low.entry = entry_.xmm[reg].low;
+			first.input.xmm[reg].high.entry = entry_.xmm[reg].high;
+		}
 	}
 	first.input.flags[static_cast<size_t>(SourceFlag::Direction)].constant = true;
 	first.reached = true;
@@ -684,7 +718,7 @@ SRetCalleeEvidence InspectSRetCallee(PEArchitecture &image, const std::string &d
 		}
 	}
 	std::vector<SourceRegionIR> regions;
-	if (!LiftSourceRegions(source, ownership, regions, error) || regions.size() != 1)
+	if (!LiftSourceRegions(source, ownership, regions, error, SourceLiftMode::ScalarXmm) || regions.size() != 1)
 		return result;
 	const SourceRegionIR &region = regions.front();
 	if (VerifySourceStructure(region, ownership).status != SourceVerificationStatus::VerifiedStructure ||
