@@ -28,13 +28,13 @@ def identity(file):
     return {"file": file.name, "bytes": file.stat().st_size, "sha256": hashlib.sha256(file.read_bytes()).hexdigest()}
 
 
-def command(args, cwd, log, commands):
+def command(args, cwd, log, commands, expected_exit=0):
     started = perf_counter_ns()
     result = subprocess.run([str(arg) for arg in args], cwd=cwd, capture_output=True, timeout=90)
     log.write_bytes(result.stdout + result.stderr)
     commands.append({"argv": [str(arg) for arg in args], "cwd": str(cwd), "exit_code": result.returncode,
-                     "wall_ms": (perf_counter_ns() - started) / 1e6, "log": identity(log)})
-    require(result.returncode == 0, f"command failed, see {log}")
+                     "expected_exit": expected_exit, "wall_ms": (perf_counter_ns() - started) / 1e6, "log": identity(log)})
+    require(result.returncode == expected_exit, f"unexpected command exit, see {log}")
 
 
 class PeBytes:
@@ -324,25 +324,38 @@ def native_behavior(dll, contract):
             "indirect": {**call, "actual": indirect}, "relocated_entry_va": pointed}
 
 
-def build_fixture(output):
-    output.mkdir(parents=True)
-    tool = {name: shutil.which(name + ".exe") for name in ("ml64", "cl", "link", "dumpbin")}
-    require(os.name == "nt" and all(tool.values()), "use a Visual Studio x64 developer prompt")
-    commands = []
-    fixture = output / "source-ownership.dll"
-    map_file = output / "source-ownership.map"
-    disassembly = output / "dumpbin-disasm.txt"
-    command([tool["ml64"], "/nologo", "/c", "/Zi", "/Foownership.obj", HERE / "ownership.asm"],
-            output, output / "masm.log", commands)
+def build_debug_dll(output, tool, commands, stem, assembly, cpp, exports, libraries=(), log_prefix=""):
+    artifact = output / f"{stem}.dll"
+    map_file = output / f"{stem}.map"
+    cpp_obj = f"{cpp.stem}.obj"
+    objects = [cpp_obj]
+    if assembly is not None:
+        asm_obj = f"{assembly.stem}.obj"
+        command([tool["ml64"], "/nologo", "/c", "/Zi", f"/Fo{asm_obj}", assembly],
+                output, output / f"{log_prefix}masm.log", commands)
+        objects.insert(0, asm_obj)
     command([tool["cl"], "/nologo", "/c", "/Bv", "/Od", "/MTd", "/Z7", "/D_DEBUG", "/EHa", "/guard:cf", "/W4", "/WX",
-             "/Fometadata.obj", HERE / "metadata.cpp"], output, output / "cl.log", commands)
+             f"/Fo{cpp_obj}", cpp], output, output / f"{log_prefix}cl.log", commands)
     command([tool["link"], "/nologo", "/DLL", "/MACHINE:X64", "/DYNAMICBASE", "/HIGHENTROPYVA", "/NXCOMPAT", "/GUARD:CF",
              "/OPT:REF", "/OPT:NOICF", "/INCREMENTAL:NO", "/DEBUG:FULL", "/Brepro", "/PDBALTPATH:%_PDB%",
-             f"/DEF:{HERE / 'ownership.def'}", f"/OUT:{fixture.name}", f"/MAP:{map_file.name}", "/MAPINFO:EXPORTS",
-             "ownership.obj", "metadata.obj", "kernel32.lib"], output, output / "link.log", commands)
-    command([tool["dumpbin"], "/headers", "/exports", "/loadconfig", "/unwindinfo", "/relocations", fixture.name],
-            output, output / "dumpbin-metadata.txt", commands)
-    command([tool["dumpbin"], "/disasm", fixture.name], output, disassembly, commands)
+             f"/DEF:{exports}", f"/OUT:{artifact.name}", f"/MAP:{map_file.name}", "/MAPINFO:EXPORTS",
+             *objects, *libraries, "kernel32.lib"], output, output / f"{log_prefix}link.log", commands)
+    return artifact, map_file
+
+
+def dump_fixture(output, tool, commands, artifact, log_prefix=""):
+    disassembly = output / f"{log_prefix}dumpbin-disasm.txt"
+    command([tool["dumpbin"], "/headers", "/imports", "/exports", "/loadconfig", "/unwindinfo", "/relocations", artifact.name],
+            output, output / f"{log_prefix}dumpbin-metadata.txt", commands)
+    command([tool["dumpbin"], "/disasm", artifact.name], output, disassembly, commands)
+    return disassembly
+
+
+def ownership_suite(output, tool, toolchain):
+    commands = []
+    fixture, map_file = build_debug_dll(output, tool, commands, "source-ownership", HERE / "ownership.asm",
+                                         HERE / "metadata.cpp", HERE / "ownership.def")
+    disassembly = dump_fixture(output, tool, commands, fixture)
     contract_file = HERE / "contract.json"
     contract = json.loads(contract_file.read_text(encoding="utf-8"))
     initial = identity(fixture)
@@ -354,8 +367,7 @@ def build_fixture(output):
               "front_end_status": "not_run", "input": initial, "map": identity(map_file),
               "pdb": identity(output / "source-ownership.pdb"),
               "source_files": [identity(HERE / name) for name in ("ownership.asm", "metadata.cpp", "ownership.def", "contract.json", "run_fixture.py")],
-              "toolchain": {"vc_tools": os.environ.get("VCToolsVersion"), "windows_sdk": os.environ.get("WindowsSDKVersion"),
-                            "executables": [identity(Path(path)) for path in tool.values()]},
+              "toolchain": toolchain,
               "commands": commands, "oracle": oracle, "native_behavior": behavior, "selections": selections}
     manifest = output / "source-ownership-manifest.json"
     manifest.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -363,21 +375,139 @@ def build_fixture(output):
     return manifest
 
 
+def effects_suite(output, tool, toolchain):
+    from verify_effects import observe_native_effects
+
+    source = HERE.parent / "native-effects"
+    assembly, cpp, exports, contract = [source / name for name in ("effects.asm", "handle_divide.cpp", "effects.def", "contract.json")]
+    commands = []
+    dll, map_file = build_debug_dll(output, tool, commands, "native-effects", assembly, cpp, exports)
+    disassembly = dump_fixture(output, tool, commands, dll)
+    initial = identity(dll)
+    effects = observe_native_effects(dll, map_file, disassembly, contract, PeBytes)
+    require(identity(dll) == initial, "fixture bytes changed during native effects sampling")
+    report = {"format_version": 1, "profile": "Debug x64", "regionvm_lift_status": "not_run",
+              "input": initial, "map": identity(map_file), "pdb": identity(output / "native-effects.pdb"),
+              "source_files": [identity(path) for path in (assembly, cpp, exports, contract, HERE / "verify_effects.py", Path(__file__))],
+              "toolchain": toolchain, "commands": commands, "native_effects": effects}
+    manifest = output / "native-effects-manifest.json"
+    manifest.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(manifest)
+    return manifest
+
+
+def stack_borrow_suite(output, tool, toolchain):
+    from make_abi_projects import make_projects
+    from verify_abi import observe_abi, observe_pdb_types
+
+    source = HERE.parent / "stack-borrow"
+    callee_cpp, callee_def, caller_asm, caller_cpp, caller_def, contract = [
+        source / name for name in ("callee.cpp", "callee.def", "caller.asm", "caller_probe.cpp", "caller.def", "contract.json")
+    ]
+    commands = []
+    callee, callee_map = build_debug_dll(output, tool, commands, "stack-borrow-fixture", None, callee_cpp, callee_def,
+                                         log_prefix="callee-")
+    caller, caller_map = build_debug_dll(output, tool, commands, "stack-borrow", caller_asm, caller_cpp, caller_def,
+                                         libraries=[callee.with_suffix(".lib").name], log_prefix="caller-")
+    callee_disassembly = dump_fixture(output, tool, commands, callee, log_prefix="callee-")
+    dump_fixture(output, tool, commands, caller, log_prefix="caller-")
+    paths = {"caller": caller, "callee": callee}
+    initial = {name: identity(path) for name, path in paths.items()}
+    abi = observe_abi(caller, caller_map, callee, callee_disassembly, contract, PeBytes)
+    reader_source = source / "read_signatures.cpp"
+    abi["compiler_type_evidence"] = observe_pdb_types(output, tool["cl"], reader_source, callee, caller,
+                                                       contract, commands, command, identity, PeBytes)
+    require(initial == {name: identity(path) for name, path in paths.items()}, "native ABI module bytes changed")
+    report = {"format_version": 1, "profile": "Debug x64", "regionvm_abi_status": "not_run",
+              "input": initial, "map": {"caller": identity(caller_map), "callee": identity(callee_map)},
+              "pdb": {name: identity(path.with_suffix(".pdb")) for name, path in paths.items()},
+              "source_files": [identity(path) for path in (callee_cpp, callee_def, caller_asm, caller_cpp, caller_def, contract,
+                                                           reader_source, HERE / "verify_abi.py", HERE / "make_abi_projects.py",
+                                                           Path(__file__))],
+              "toolchain": toolchain, "commands": commands, "native_abi": abi}
+    manifest = output / "stack-borrow-manifest.json"
+    manifest.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(manifest)
+    make_projects(manifest, source)
+    overlay = output / "overlay"
+    overlay.mkdir()
+    for file in (callee, caller_map, callee_map, caller.with_suffix(".pdb"), callee.with_suffix(".pdb")):
+        shutil.copyfile(file, overlay / file.name)
+    original = caller.read_bytes()
+    marker = b"\nRegionVM public Win64 ABI fixture overlay 1\n"
+    variant = overlay / caller.name
+    variant.write_bytes(original + marker)
+    require(variant.read_bytes()[:len(original)] == original, "overlay changed the original linked image")
+    overlay_report = {**report, "input": {"caller": identity(variant), "callee": initial["callee"]},
+                      "overlay": {"original_manifest": identity(manifest), "original_input": initial["caller"],
+                                  "verified_image_prefix": len(original), "appended_bytes": marker.hex(),
+                                  "native_behavior": "observed on original module before adding overlay"}}
+    overlay_manifest = overlay / manifest.name
+    overlay_manifest.write_text(json.dumps(overlay_report, indent=2) + "\n", encoding="utf-8")
+    make_projects(overlay_manifest, source, {"borrow-compatible", "caller-compatible"})
+    return manifest
+
+
+def console_suite(name, manifest, console, output):
+    if name == "source-ownership":
+        from check_frontend import check_console
+
+        return check_console(manifest, console, output, identity, PeBytes)
+    from replay_product import replay
+
+    if name == "native-effects":
+        from check_lift_report import check
+
+        kind, report_name, check_name = "lift", "source-lift-oracle-comparison.json", "check_lift_report.py"
+    else:
+        from check_abi_report import check
+
+        kind, report_name, check_name = "abi", "call-binding-oracle-comparison.json", "check_abi_report.py"
+    capture = replay(kind, manifest, console, output)
+    try:
+        compared = check(manifest, capture)
+    except (OSError, KeyError, ValueError) as error:
+        compared = {"status": "failed", "comparison_error": f"{type(error).__name__}: {error}",
+                    "protected_execution": "not_run"}
+    compared["ordinary_console_capture"] = identity(capture)
+    compared["verification_tool"] = identity(HERE / check_name)
+    report = output / report_name
+    report.write_text(json.dumps(compared, indent=2) + "\n", encoding="utf-8")
+    print(report)
+    status = 0 if compared["status"] == "passed" else 1
+    if name == "stack-borrow":
+        overlay_manifest = manifest.parent / "overlay" / manifest.name
+        if overlay_manifest.is_file():
+            status |= console_suite(name, overlay_manifest, console, output / "overlay")
+    return status
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--console", type=Path, help="Verify the normal Debug x64 console against the source oracle")
-    parser.add_argument("--manifest", type=Path, help="Reuse an existing source oracle with --console")
+    suites = {"source-ownership": ownership_suite, "native-effects": effects_suite, "stack-borrow": stack_borrow_suite}
+    parser.add_argument("--suite", choices=(*suites, "all"), default="source-ownership")
+    parser.add_argument("--console", type=Path, help="Verify the selected fixtures against the ordinary Debug x64 console")
+    parser.add_argument("--manifest", type=Path, help="Reuse the native manifest for one suite with --console")
     args = parser.parse_args()
-    if args.manifest and not args.console:
-        parser.error("--manifest requires --console")
+    if args.manifest and (not args.console or args.suite == "all"):
+        parser.error("--manifest requires --console and one fixture suite")
     output = args.output.resolve()
-    manifest = args.manifest.resolve() if args.manifest else build_fixture(output)
-    if args.console:
-        from check_frontend import check_console
-
-        return check_console(manifest, args.console.resolve(), output / "console", identity, PeBytes)
-    return 0
+    if args.manifest:
+        return console_suite(args.suite, args.manifest.resolve(), args.console.resolve(), output / "console")
+    output.mkdir(parents=True)
+    tool = {name: shutil.which(name + ".exe") for name in ("ml64", "cl", "link", "dumpbin")}
+    require(os.name == "nt" and all(tool.values()), "use a Visual Studio x64 developer prompt")
+    toolchain = {"vc_tools": os.environ.get("VCToolsVersion"), "windows_sdk": os.environ.get("WindowsSDKVersion"),
+                 "executables": [identity(Path(path)) for path in tool.values()]}
+    status = 0
+    for name in suites if args.suite == "all" else (args.suite,):
+        directory = output / name if args.suite == "all" else output
+        directory.mkdir(exist_ok=True)
+        manifest = suites[name](directory, tool, toolchain)
+        if args.console:
+            status |= console_suite(name, manifest, args.console.resolve(), directory / "console")
+    return status
 
 
 if __name__ == "__main__":

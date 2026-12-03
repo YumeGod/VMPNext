@@ -1,0 +1,53 @@
+{
+  "version": "m2.3-native-abi-v2",
+  "callee_dll": "stack-borrow-fixture.dll",
+  "iat_calls": [
+    {"member": "ReenterStackFixture", "site": "M23BorrowCall", "target": "WriteAndReenter"},
+    {"member": "M23CallerState", "site": "M23CallerStateCall", "target": "WriteCaller"},
+    {"member": "M23OutgoingAlias", "site": "M23OutgoingCall", "target": "WriteBorrowWithFifth"},
+    {"member": "M23EscapedBorrow", "site": "M23EscapedBorrowCall", "target": "RememberBorrow"},
+    {"member": "M23RetainCallback", "site": "M23RetainCallbackCall", "target": "RememberCallback"},
+    {"member": "M23CallFault", "site": "M23FaultCallSite", "target": "WriteThenRead"}
+  ],
+  "direct_calls": [
+    {"site": "M23ChildCall", "target": "ReenterStackFixture"},
+    {"site": "M23LocalCallSite", "target": "M23LocalHelper"}
+  ],
+  "compiler_types": {
+    "WriteAndReenter": "void(ptr<u8>,ptr<u8>,ptr<void()>)",
+    "WriteCaller": "i32(i32,ptr<i32>,ptr<i32(i32,ptr<i32>)>,i32,i32)",
+    "WriteBorrowWithFifth": "u32(ptr<u8>,ptr<u8>,ptr<void()>,u32,u32)",
+    "RememberBorrow": "void(ptr<u8>,ptr<u8>,ptr<void()>)",
+    "RememberCallback": "void(ptr<i32(i32,ptr<i32>)>)",
+    "WriteThenRead": "u32(ptr<u32>,ptr<u8>)"
+  },
+  "stack_layouts": [
+    {"member": "ReenterStackFixture", "allocation": 56, "home_range": [0, 32], "ranges": [[40, 44], [42, 44]],
+     "expected_outgoing_alias": false, "sites": {"M23AliasBase": "488d4c2428", "M23AliasTail": "488d54242a"}},
+    {"member": "M23EscapedBorrow", "allocation": 56, "home_range": [0, 32], "ranges": [[40, 44], [42, 44]],
+     "expected_outgoing_alias": false, "sites": {"M23EscapedBorrowBase": "488d4c2428", "M23EscapedBorrowTail": "488d54242a"}},
+    {"member": "M23CallerState", "allocation": 56, "home_range": [0, 32], "fifth_slot": [32, 40], "ranges": [],
+     "expected_outgoing_alias": false, "sites": {"M23ScalarWidth": "8bc9", "M23FifthArg": "c74424200d000000"}},
+    {"member": "M23OutgoingAlias", "allocation": 56, "home_range": [0, 32], "fifth_slot": [32, 40], "ranges": [[32, 36], [34, 36]],
+     "expected_outgoing_alias": true, "sites": {"M23OutgoingArg": "c744242004030201", "M23OutgoingAliasBase": "488d4c2420", "M23OutgoingAliasTail": "488d542422"}}
+  ],
+  "stack_result": {"outer_bytes": "44337766", "inner_bytes": "44337766", "callback_count": 2, "depth_after": 0},
+  "caller_cases": [
+    {"input": 7, "cell_after": 16, "returned": 68},
+    {"input": -3, "cell_after": 6, "returned": 28},
+    {"input": 0, "cell_after": 9, "returned": 40},
+    {"input": 40000, "cell_after": 40009, "returned": 160040}
+  ],
+  "delayed_callback": {"input": 4, "cell": 6, "returned": 22, "returned_after_clear": 0},
+  "fault": {"code": "0xc0000005", "written_before_fault": "0x201e1a17", "callee": "WriteThenRead"},
+  "local_cases": [[5, 12], [-6, 1]],
+  "compile_only_variants": {
+    "missing-borrow": "Same live local pointer, Escape=never without StackBorrow",
+    "retained-borrow": "The callee retains a local pointer after returning",
+    "malformed-borrow-evidence": "A second real borrowing project deliberately omits one required range field",
+    "outgoing-alias": "The borrowed bytes are the actual fifth argument slot",
+    "wrong-width": "A descriptor changes the native i32 argument to i16",
+    "owned-target-as-external": "A descriptor labels the selected M23LocalHelper as external",
+    "callback-lifetime": "A retained callback is declared to have only the synchronous lifetime"
+  }
+}

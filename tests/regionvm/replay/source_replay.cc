@@ -1,0 +1,303 @@
+#include "../../../core/precompiled.h"
+#include "../../../core/objects.h"
+#include "../../../core/osutils.h"
+#include "../../../core/streams.h"
+#include "../../../core/files.h"
+#include "../../../core/pefile.h"
+#include "../../../core/regionvm_reference.h"
+#include "../../../core/regionvm_selection.h"
+#include "../../../core/regionvm_verify.h"
+
+#include <algorithm>
+#include <iomanip>
+#include <iostream>
+#include <stdexcept>
+
+int RunAbiReplay(int argc, char **argv);
+
+namespace {
+
+using namespace regionvm;
+
+constexpr uint64_t input_buffer = 0x6000;
+constexpr uint64_t output_buffer = 0x5000;
+constexpr uint64_t stack_pointer = 0x8000;
+constexpr unsigned flag_positions[] = {0, 2, 4, 6, 7, 11, 10};
+
+uint64_t Mask(uint16_t width)
+{
+	return width == 64 ? ~uint64_t(0) : (uint64_t(1) << width) - 1;
+}
+
+SourceRuntimeBits Known(uint16_t width, uint64_t value)
+{
+	return {width, value & Mask(width), Mask(width)};
+}
+
+class FixtureEnvironment : public SourceEnvironment {
+public:
+	FixtureEnvironment(const std::string &mode, const std::string &bytes, const std::string &initial_output)
+		: mode_(mode)
+	{
+		for (uint64_t address = output_buffer; address < output_buffer + 64; ++address)
+			memory_[address] = Known(8, 0);
+		for (uint64_t address = stack_pointer - 512; address < stack_pointer + 256; ++address)
+			memory_[address] = Known(8, 0);
+		Store(stack_pointer, Known(64, 0x4b0000));
+		if (mode == "stock")
+			Store(stack_pointer + 40, Known(64, output_buffer));
+		Install(input_buffer, bytes);
+		Install(output_buffer, initial_output);
+	}
+
+	SourceRuntimeBits Read(uint64_t address, uint16_t width) const
+	{
+		SourceRuntimeBits result(width, 0, 0);
+		for (unsigned i = 0; i < static_cast<unsigned>(width) / 8; ++i) {
+			const auto &byte = memory_.at(address + i);
+			result.value |= byte.value << (8 * i);
+			result.defined_mask |= byte.defined_mask << (8 * i);
+		}
+		return result;
+	}
+
+	SourceEffectReply Perform(const SourceEffectRequest &request) override
+	{
+		SourceEffectReply reply;
+		const auto &effect = *request.effect;
+		const auto &contract = effect.contract;
+		if (!request.permits_normal) {
+			reply.outcome = SourceOutcome::Fault;
+			fault_ = contract.fault == SourceFaultKind::DivideError ? "divide" : "unsupported";
+			return reply;
+		}
+		reply.outcome = SourceOutcome::Normal;
+		if (!request.has_address)
+			return reply;
+		const uint64_t address = request.address;
+		const uint16_t width = contract.width;
+		const bool guarded = address >= input_buffer && address < input_buffer + 32;
+		const bool rep_read_fault = guarded && ((mode_ == "rep-read" && address >= input_buffer + 2) ||
+			(mode_ == "rep-backward" && address < input_buffer + 3));
+		const bool rep_write_fault = mode_ == "rep-write" && contract.requires_write_access &&
+			address >= output_buffer + 2 && address < output_buffer + 8;
+		if ((guarded && (mode_ == "na" || (mode_ == "ro" && contract.requires_write_access))) || rep_read_fault || rep_write_fault) {
+			reply.outcome = SourceOutcome::Fault;
+			fault_ = contract.requires_write_access ? "write" : "read";
+			return reply;
+		}
+		if (contract.reads_memory)
+			reply.results.push_back(Read(address, width));
+		if (!contract.writes_memory)
+			return reply;
+		const auto &first = request.arguments.at(0);
+		switch (effect.kind) {
+		case SourceEffectKind::Store:
+		case SourceEffectKind::AtomicExchange:
+			Store(address, first);
+			break;
+		case SourceEffectKind::AtomicAdd: {
+			const auto &old = reply.results.front();
+			SourceValue arithmetic;
+			arithmetic.operation = SourceOp::Add;
+			arithmetic.bits = width;
+			SourceRuntimeBits result;
+			if (!EvaluateSourceValue(arithmetic, {old, first}, 0, 0, result))
+				throw std::runtime_error("Invalid atomic add fixture operands");
+			Store(address, result);
+			break;
+		}
+		case SourceEffectKind::AtomicCompareExchange: {
+			const auto &old = reply.results.front();
+			if (old.defined_mask != Mask(width) || first.defined_mask != Mask(width))
+				throw std::runtime_error("Undefined compare-exchange fixture input");
+			if (old.value == first.value)
+				Store(address, request.arguments.at(1));
+			break;
+		}
+		default:
+			throw std::runtime_error("Unmodeled fixture effect");
+		}
+		return reply;
+	}
+
+	const std::string &fault() const { return fault_; }
+
+private:
+	void Install(uint64_t address, const std::string &bytes)
+	{
+		for (size_t index = 0; index < bytes.size() / 2; ++index)
+			Store(address + index, Known(8, std::stoul(bytes.substr(index * 2, 2), nullptr, 16)));
+	}
+	void Store(uint64_t address, const SourceRuntimeBits &bits)
+	{
+		for (unsigned i = 0; i < static_cast<unsigned>(bits.bits) / 8; ++i)
+			memory_[address + i] = {8, (bits.value >> (i * 8)) & 255, (bits.defined_mask >> (i * 8)) & 255};
+	}
+
+	std::map<uint64_t, SourceRuntimeBits> memory_;
+	std::string mode_;
+	std::string fault_ = "none";
+};
+
+SourceMachineState InitialState(const std::array<uint64_t, 4> &args, uint64_t flags)
+{
+	SourceMachineState state;
+	for (auto &reg : state.registers)
+		reg = Known(64, 0);
+	const unsigned args_registers[] = {1, 2, 8, 9};
+	for (size_t index = 0; index < args.size(); ++index)
+		state.registers[args_registers[index]] = Known(64, args[index]);
+	state.registers[4] = Known(64, stack_pointer);
+	for (size_t index = 0; index < state.flags.size(); ++index)
+		state.flags[index] = Known(1, (flags >> flag_positions[index]) & 1);
+	state.rflags_rest = Known(64, flags);
+	return state;
+}
+
+void PrintCase(const std::string &case_id, const SourceExecutionResult &result, const FixtureEnvironment &environment, size_t bytes,
+	bool repeat_registers)
+{
+	uint64_t flags = 0, defined = 0;
+	for (size_t index = 0; index < result.state.flags.size(); ++index) {
+		flags |= result.state.flags[index].value << flag_positions[index];
+		defined |= result.state.flags[index].defined_mask << flag_positions[index];
+	}
+	std::cout << case_id << ' ' << environment.fault() << ' ' << std::hex << result.origin.instruction_rva << ' '
+		<< result.state.registers[0].value << ' ' << flags << ' ' << defined;
+	for (size_t index = 0; index < 8; ++index) {
+		auto slot = environment.Read(output_buffer + index * 8, 64);
+		std::cout << ' ' << slot.value << ' ' << slot.defined_mask;
+	}
+	if (repeat_registers)
+		std::cout << ' ' << result.state.registers[1].value << ' ' << result.state.registers[6].value << ' ' << result.state.registers[7].value;
+	std::cout << ' ';
+	for (size_t index = 0; index < bytes; ++index)
+		std::cout << std::setw(2) << std::setfill('0') << environment.Read(input_buffer + index, 8).value;
+	for (const auto &effect : result.effects) {
+		std::cout << " | " << effect.origin.instruction_rva << ':' << effect.origin.substep << ':'
+			<< static_cast<unsigned>(effect.kind) << ':' << effect.contract.width << ':' << effect.address << ':'
+			<< static_cast<unsigned>(effect.outcome) << ':' << effect.input_token << ':' << effect.output_token;
+	}
+	std::cout << '\n';
+}
+
+SourceRegionIR InjectAuxiliaryDefinedness(const SourceRegionIR &source)
+{
+	SourceRegionIR mutation = source;
+	const uint64_t specification = (static_cast<uint64_t>(SourceArithmetic::Logic) << 8) |
+		static_cast<uint64_t>(SourceFlag::Auxiliary);
+	for (auto &value : mutation.values) {
+		if (value.operation == SourceOp::ArithmeticFlag && value.immediate == specification) {
+			value.operation = SourceOp::Constant;
+			value.immediate = 0;
+			value.operands.clear();
+		}
+	}
+	return mutation;
+}
+
+bool ValidBytes(const std::string &bytes, size_t limit)
+{
+	return !bytes.empty() && !(bytes.size() & 1) && bytes.size() <= limit &&
+		std::all_of(bytes.begin(), bytes.end(), [](char byte) {
+			return (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f');
+		});
+}
+
+void PrintPrivateReturns(const SourceRegionIR &source)
+{
+	for (const auto &edge : source.edges) {
+		if (edge.role != SourceEdgeRole::PrivateReturn)
+			continue;
+		const auto &from = source.blocks.at(edge.from.block.index);
+		const auto &target = source.blocks.at(edge.to.block.index);
+		const auto &condition = source.values.at(edge.guard.index);
+		for (const auto id : condition.operands) {
+			const auto &operand = source.values.at(id.index);
+			if (operand.operation == SourceOp::ImageAddress) {
+				std::cout << from.origin.instruction_rva << ' ' << operand.immediate << ' '
+					<< target.origin.instruction_rva << '\n';
+			}
+		}
+	}
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+	if (argc > 1 && std::string(argv[1]) == "--reviewed")
+		return RunAbiReplay(argc, argv);
+	const bool describe_returns = argc > 1 && std::string(argv[1]) == "--describe-returns";
+	const int input_index = describe_returns ? 2 : 1;
+	PEFile image;
+	if (argc < input_index + 2 || image.Open(argv[input_index], foRead) != osSuccess || !image.arch_pe())
+		return 2;
+	auto &architecture = *image.arch_pe();
+	SelectionPlan selection;
+	std::map<std::string, uint32_t> symbols;
+	for (int index = input_index + 1; index < argc; ++index) {
+		const auto addresses = architecture.map_function_list()->GetAddressListByName(argv[index], true);
+		if (addresses.size() != 1)
+			return 2;
+		SelectedMember member;
+		member.region_id = "reference";
+		member.address = addresses.front();
+		member.rva = static_cast<uint32_t>(member.address - architecture.image_base());
+		member.selector.raw = argv[index];
+		symbols.emplace(argv[index], member.rva);
+		selection.members.push_back(std::move(member));
+	}
+	SourceAnalysis source;
+	RegionOwnershipPlan ownership;
+	std::vector<SourceRegionIR> regions;
+	ProjectError error;
+	const std::vector<EffectiveMemberSelection> effective(selection.members.size());
+	if (!AnalyzeSourceImage(architecture, selection, effective, source, error) ||
+		!BuildRegionOwnership(source, selection, ownership, error) || !LiftSourceRegions(source, ownership, regions, error)) {
+		std::cerr << error.reason << ' ' << error.selector << ' ' << error.detail << '\n';
+		return 3;
+	}
+	const auto verification = VerifySourceStructure(regions.front(), ownership);
+	if (verification.status == SourceVerificationStatus::InvalidStructure) {
+		std::cerr << verification.reason << ' ' << std::hex << verification.rva << ' ' << verification.detail << '\n';
+		return 3;
+	}
+	if (describe_returns) {
+		PrintPrivateReturns(regions.front());
+		return 0;
+	}
+	std::string case_id, symbol, mode, bytes, initial_output;
+	std::array<uint64_t, 4> arguments;
+	uint64_t flags = 0;
+	while (std::cin >> case_id) {
+		std::cin >> symbol >> std::hex;
+		for (auto &argument : arguments)
+			std::cin >> argument;
+		if (!(std::cin >> mode >> bytes >> flags >> initial_output) || !symbols.count(symbol) ||
+			!ValidBytes(bytes, 64) || !ValidBytes(initial_output, 128))
+			return 4;
+		try {
+			const bool inject = mode.size() > 3 && mode.compare(mode.size() - 3, 3, "+af") == 0;
+			if (inject)
+				mode.erase(mode.size() - 3);
+			FixtureEnvironment environment(mode, bytes, initial_output);
+			SourceExecutionInput input;
+			input.image_base = architecture.image_base();
+			input.entry_rva = symbols.at(symbol);
+			input.state = InitialState(arguments, flags);
+			const auto result = inject ? ExecuteSourceRegion(InjectAuxiliaryDefinedness(regions.front()), input, environment) :
+				ExecuteSourceRegion(regions.front(), input, environment);
+			if (result.status != SourceExecutionStatus::Returned && result.status != SourceExecutionStatus::Fault) {
+				std::cerr << case_id << ' ' << std::hex << result.origin.instruction_rva << ' ' << result.detail << '\n';
+				return 5;
+			}
+			PrintCase(case_id, result, environment, bytes.size() / 2, mode.compare(0, 4, "rep-") == 0);
+		} catch (const std::exception &failure) {
+			std::cerr << case_id << ' ' << failure.what() << '\n';
+			return 5;
+		}
+	}
+	return 0;
+}

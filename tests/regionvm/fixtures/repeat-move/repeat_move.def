@@ -1,0 +1,5 @@
+LIBRARY repeat-move
+EXPORTS
+    M3RepMove
+    M3RepFill
+    M3RepObserve

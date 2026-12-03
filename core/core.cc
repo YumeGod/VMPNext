@@ -1906,7 +1906,17 @@ bool Core::Compile()
 	report.observed_hooks.clear();
 	report.source_analysis.reset();
 	report.ownership_plan.reset();
+	report.source_regions.reset();
+	report.interface_bindings.reset();
+	report.call_frames.reset();
+	report.interface_evidence.reset();
+	report.verified_contracts.reset();
+	report.source_verifications.reset();
 	report.source_analysis_complete = false;
+	report.source_lift_complete = false;
+	report.call_frames_complete = false;
+	report.interface_evidence_matched = false;
+	report.interface_contracts_verified = false;
 	for (regionvm::ReportMember &member : report.members)
 		member.frozen = false;
 	regionvm_report_attempted_ = false;
@@ -2000,7 +2010,7 @@ bool Core::CompileProject()
 	
 	output_file_ = NULL;
 	output_architecture_ = NULL;
-	regionvm::BuildContext regionvm_build(*regionvm_selection_);
+	regionvm::BuildContext regionvm_build(*regionvm_config_, *regionvm_selection_, os::ExtractFilePath(project_file_name_.c_str()));
 	if (is_regionvm) {
 		if (!input_file_ || input_file_->count() != 1) {
 			Notify(mtError, NULL, "[unsupported-regionvm-input] RegionVM requires a native user-mode AMD64 PE32+ input");
@@ -2192,13 +2202,23 @@ bool Core::CompileRegionVM(CompileOptions &options)
 	const bool compiled = stage->Compile(options);
 	report.source_analysis = build.source_analysis;
 	report.ownership_plan = build.ownership_plan;
+	report.source_regions = build.source_regions;
+	report.interface_bindings = build.interface_bindings;
+	report.call_frames = build.call_frames;
+	report.interface_evidence = build.interface_evidence;
+	report.verified_contracts = build.verified_contracts;
+	report.source_verifications = build.source_verifications;
 	report.source_analysis_complete = build.source_analysis_complete;
+	report.source_lift_complete = build.source_lift_complete;
+	report.call_frames_complete = build.call_frames_complete;
+	report.interface_evidence_matched = build.interface_evidence_matched;
+	report.interface_contracts_verified = build.interface_contracts_verified;
 	if (report.reason == "frozen-regionvm-config") {
 		Notify(mtError, NULL, "[frozen-regionvm-config] " + report.detail);
 		return false;
 	}
 	if (!build.frozen_members.empty()) {
-		report.stage = build.ownership_plan && build.ownership_plan->accepted ? "backend" : "source-analysis";
+		report.stage = build.stage;
 		for (size_t index = 0; index < build.frozen_members.size(); ++index) {
 			regionvm::ReportMember &member = report.members.at(index);
 			member.frozen = true;

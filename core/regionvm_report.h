@@ -17,6 +17,12 @@ namespace regionvm {
 
 struct SourceAnalysis;
 struct RegionOwnershipPlan;
+struct SourceRegionIR;
+struct InterfaceBindingPlan;
+struct Win64CallFrame;
+struct InterfaceEvidenceMatch;
+struct VerifiedInterfaceContract;
+struct SourceVerification;
 
 struct ReportMember {
 	std::string region_id;
@@ -47,7 +53,17 @@ struct BuildResult {
 	std::vector<std::string> observed_hooks;
 	std::shared_ptr<const SourceAnalysis> source_analysis;
 	std::shared_ptr<const RegionOwnershipPlan> ownership_plan;
+	std::shared_ptr<const std::vector<SourceRegionIR>> source_regions;
+	std::shared_ptr<const InterfaceBindingPlan> interface_bindings;
+	std::shared_ptr<const std::vector<Win64CallFrame>> call_frames;
+	std::shared_ptr<const std::vector<InterfaceEvidenceMatch>> interface_evidence;
+	std::shared_ptr<const std::vector<VerifiedInterfaceContract>> verified_contracts;
+	std::shared_ptr<const std::vector<SourceVerification>> source_verifications;
 	bool source_analysis_complete = false;
+	bool source_lift_complete = false;
+	bool call_frames_complete = false;
+	bool interface_evidence_matched = false;
+	bool interface_contracts_verified = false;
 };
 
 bool WriteBuildResult(BuildResult &result, const std::string &root, std::string &error);

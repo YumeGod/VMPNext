@@ -1,0 +1,108 @@
+#ifndef REGIONVM_REFERENCE_H
+#define REGIONVM_REFERENCE_H
+
+#include "regionvm_source_ir.h"
+
+namespace regionvm {
+
+struct InterfaceBindingPlan;
+struct VerifiedInterfaceContract;
+struct Win64CallFrame;
+
+struct SourceMachineState {
+	std::array<SourceRuntimeBits, 16> registers;
+	std::array<SourceRuntimeBits, static_cast<size_t>(SourceFlag::Count)> flags;
+	SourceRuntimeBits rflags_rest;
+};
+
+enum class SourceExecutionStatus {
+	Returned, Fault, Unmodeled, UndefinedObservation, InvalidIR, InvalidEnvironment, StepLimit
+};
+
+struct SourceExecutionInput {
+	uint32_t entry_rva = 0;
+	uint64_t image_base = 0;
+	uint64_t undefined_seed = 0;
+	size_t max_steps = 100000;
+	size_t max_effects = 100000;
+	const InterfaceBindingPlan *call_bindings = nullptr;
+	const std::vector<VerifiedInterfaceContract> *verified_calls = nullptr;
+	const std::vector<Win64CallFrame> *call_frames = nullptr;
+	SourceMachineState state;
+};
+
+struct SourceCallWindow {
+	uint32_t argument = 0;
+	uint64_t address = 0;
+	uint32_t bytes = 0;
+};
+
+struct SourceExternalFault {
+	uint32_t exception_code = 0;
+	uint32_t callee_instruction_rva = 0;
+	uint64_t address = 0;
+};
+
+struct SourceEffectRequest {
+	const SourceEffect *effect = nullptr;
+	const VerifiedInterfaceContract *reviewed_call = nullptr;
+	uint64_t input_token = 0;
+	bool has_address = false;
+	uint64_t address = 0;
+	bool permits_normal = true;
+	bool permits_fault = false;
+	uint64_t caller_stack = 0;
+	uint64_t callee_stack = 0;
+	std::vector<SourceCallWindow> borrowed_windows;
+	std::vector<SourceRuntimeBits> arguments;
+};
+
+struct SourceEffectReply {
+	SourceOutcome outcome = SourceOutcome::Unbound;
+	std::vector<SourceRuntimeBits> results;
+	SourceExternalFault fault;
+};
+
+class SourceEnvironment {
+public:
+	virtual ~SourceEnvironment() {}
+	virtual SourceEffectReply Perform(const SourceEffectRequest &request) = 0;
+	virtual bool InspectCallStack(uint64_t, uint16_t, SourceRuntimeBits &) const { return false; }
+};
+
+struct SourceTraceEffect {
+	SourceOrigin origin;
+	SourceEffectId id;
+	SourceEffectKind kind = SourceEffectKind::Load;
+	SourceEffectContract contract;
+	SourceOutcome outcome = SourceOutcome::Unbound;
+	uint64_t input_token = 0;
+	uint64_t output_token = 0;
+	bool has_address = false;
+	uint64_t address = 0;
+	std::string reviewed_contract;
+	uint64_t caller_stack = 0;
+	std::vector<SourceCallWindow> borrowed_windows;
+	SourceExternalFault external_fault;
+	std::vector<SourceRuntimeBits> arguments;
+	std::vector<SourceRuntimeBits> results;
+};
+
+struct SourceExecutionResult {
+	SourceExecutionStatus status = SourceExecutionStatus::InvalidIR;
+	std::string detail;
+	SourceOrigin origin;
+	SourceMachineState state;
+	SourceRuntimeBits destination;
+	SourceFaultKind fault = SourceFaultKind::None;
+	SourceExternalFault external_fault;
+	std::vector<SourceEdgeId> edges;
+	std::vector<SourceTraceEffect> effects;
+};
+
+SourceExecutionResult ExecuteSourceRegion(const SourceRegionIR &region, const SourceExecutionInput &input,
+	SourceEnvironment &environment);
+
+} // namespace regionvm
+
+#endif

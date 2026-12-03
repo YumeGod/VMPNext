@@ -1,0 +1,190 @@
+#include "../../core/regionvm_source_ir.h"
+#include "../../core/regionvm_project_xml.h"
+#include "../../runtime/common.h"
+#include "../../runtime/crypto.h"
+#include "../../core/objects.h"
+#include "../../core/osutils.h"
+#include "../../core/streams.h"
+#include "../../core/files.h"
+#include "../../core/processors.h"
+#include "../../core/intel.h"
+
+namespace {
+
+using namespace regionvm;
+
+SourceRuntimeBits Evaluate(SourceOp op, uint16_t width, uint64_t immediate, std::vector<SourceRuntimeBits> arguments = {},
+	uint64_t choice = 0)
+{
+	SourceValue value;
+	value.operation = op;
+	value.bits = width;
+	value.immediate = immediate;
+	SourceRuntimeBits result;
+	EXPECT_TRUE(EvaluateSourceValue(value, arguments, 0x180000000, choice, result));
+	return result;
+}
+
+uint64_t FlagCode(SourceArithmetic op, SourceFlag flag)
+{
+	return (static_cast<uint64_t>(op) << 8) | static_cast<uint64_t>(flag);
+}
+
+TEST(RegionVMSourceIRTest, PartialRegisterMasksAndDefinedLogicalBits)
+{
+	const SourceRuntimeBits whole(64, 0x8877665544332211, 0xffffffffffffffffull);
+	const SourceRuntimeBits byte(8, 0xfe, 0xff);
+	const auto ah = Evaluate(SourceOp::Insert, 64, 8, {whole, byte});
+	EXPECT_EQ(0x887766554433fe11ull, ah.value);
+	const auto al = Evaluate(SourceOp::Insert, 64, 0, {whole, byte});
+	EXPECT_EQ(0x88776655443322feull, al.value);
+	const auto ax = Evaluate(SourceOp::Insert, 64, 0, {whole, {16, 0xbeef, 0xffff}});
+	EXPECT_EQ(0x887766554433beefull, ax.value);
+	const auto eax = Evaluate(SourceOp::ZeroExtend, 64, 0, {{32, 0xa1b2c3d4, 0xffffffff}});
+	EXPECT_EQ(0xa1b2c3d4u, eax.value);
+	EXPECT_EQ(0xffffffffffffffffull, eax.defined_mask);
+	const auto known = Evaluate(SourceOp::And, 8, 0, {{8, 0xee, 0}, {8, 0, 0xff}});
+	EXPECT_EQ(0u, known.value);
+	EXPECT_EQ(0xffu, known.defined_mask);
+}
+
+TEST(RegionVMSourceIRTest, CarryBorrowAndUndefinedLogicalAuxiliary)
+{
+	const auto result = Evaluate(SourceOp::Add, 8, 0, {{8, 0x7f, 0xff}, {8, 0, 0xff}, {1, 1, 1}});
+	EXPECT_EQ(0x80u, result.value);
+	const std::vector<SourceRuntimeBits> add{{8, 0x7f, 0xff}, {8, 0, 0xff}, result, {1, 1, 1}};
+	EXPECT_EQ(1u, Evaluate(SourceOp::ArithmeticFlag, 1, FlagCode(SourceArithmetic::Add, SourceFlag::Overflow), add).value);
+	EXPECT_EQ(1u, Evaluate(SourceOp::ArithmeticFlag, 1, FlagCode(SourceArithmetic::Add, SourceFlag::Auxiliary), add).value);
+	EXPECT_EQ(0u, Evaluate(SourceOp::ArithmeticFlag, 1, FlagCode(SourceArithmetic::Add, SourceFlag::Carry), add).value);
+	const auto subtract = Evaluate(SourceOp::Subtract, 64, 0, {{64, 0, ~0ull}, {64, 0, ~0ull}, {1, 1, 1}});
+	EXPECT_EQ(~0ull, subtract.value);
+	const std::vector<SourceRuntimeBits> sub{{64, 0, ~0ull}, {64, 0, ~0ull}, subtract, {1, 1, 1}};
+	EXPECT_EQ(1u, Evaluate(SourceOp::ArithmeticFlag, 1, FlagCode(SourceArithmetic::Subtract, SourceFlag::Carry), sub).value);
+	const auto undefined = Evaluate(SourceOp::ArithmeticFlag, 1, FlagCode(SourceArithmetic::Logic, SourceFlag::Auxiliary), add, 1);
+	EXPECT_EQ(0u, undefined.defined_mask);
+	EXPECT_EQ(1u, undefined.value);
+}
+
+TEST(RegionVMSourceIRTest, MaskedShiftsPreserveFlagsAtZeroAndMarkUndefinedAtWideCounts)
+{
+	const auto value = SourceRuntimeBits(32, 0x80000001, 0xffffffff);
+	const auto count = SourceRuntimeBits(8, 32, 0xff);
+	const auto zero_count = Evaluate(SourceOp::ShiftLeft, 32, 0, {value, count});
+	EXPECT_EQ(0x80000001u, zero_count.value);
+	const uint64_t overflow = (static_cast<uint64_t>(SourceOp::ShiftLeft) << 8) | static_cast<uint64_t>(SourceFlag::Overflow);
+	auto flag = Evaluate(SourceOp::ShiftFlag, 1, overflow, {value, count, zero_count, {1, 1, 1}});
+	EXPECT_EQ(1u, flag.value);
+	EXPECT_EQ(1u, flag.defined_mask);
+	const auto large = Evaluate(SourceOp::ShiftLeft, 8, 0, {{8, 0x81, 0xff}, {8, 8, 0xff}});
+	EXPECT_EQ(0u, large.value);
+	const uint64_t carry = (static_cast<uint64_t>(SourceOp::ShiftLeft) << 8) | static_cast<uint64_t>(SourceFlag::Carry);
+	flag = Evaluate(SourceOp::ShiftFlag, 1, carry, {{8, 0x81, 0xff}, {8, 8, 0xff}, large, {1, 1, 1}});
+	EXPECT_EQ(0u, flag.defined_mask);
+}
+
+TEST(RegionVMSourceIRTest, UnsignedDivideChecksZeroAndOverflowBeforeComputingResults)
+{
+	const std::vector<SourceRuntimeBits> valid{{64, 0, ~0ull}, {64, 1, ~0ull}, {64, 3, ~0ull}};
+	EXPECT_EQ(1u, Evaluate(SourceOp::DivideValid, 1, 0, valid).value);
+	EXPECT_EQ(0x5555555555555555ull, Evaluate(SourceOp::DivideQuotient, 64, 0, valid).value);
+	EXPECT_EQ(1u, Evaluate(SourceOp::DivideRemainder, 64, 0, valid).value);
+	EXPECT_EQ(0u, Evaluate(SourceOp::DivideValid, 1, 0, {{64, 0, ~0ull}, {64, 1, ~0ull}, {64, 1, ~0ull}}).value);
+	EXPECT_EQ(0u, Evaluate(SourceOp::DivideValid, 1, 0, {{64, 4, ~0ull}, {64, 0, ~0ull}, {64, 0, ~0ull}}).value);
+}
+
+TEST(RegionVMSourceIRTest, ComputesBothMultiplyHalvesAndSignedOverflow)
+{
+	const std::vector<SourceRuntimeBits> unsigned_max{{64, ~0ull, ~0ull}, {64, ~0ull, ~0ull}};
+	EXPECT_EQ(1u, Evaluate(SourceOp::MulLow, 64, 0, unsigned_max).value);
+	EXPECT_EQ(0xfffffffffffffffeull, Evaluate(SourceOp::MulHighUnsigned, 64, 0, unsigned_max).value);
+	const std::vector<SourceRuntimeBits> signed_overflow{{64, 0x8000000000000000ull, ~0ull}, {64, ~0ull, ~0ull}};
+	EXPECT_EQ(0x8000000000000000ull, Evaluate(SourceOp::MulLow, 64, 0, signed_overflow).value);
+	EXPECT_EQ(0u, Evaluate(SourceOp::MulHighSigned, 64, 0, signed_overflow).value);
+	EXPECT_EQ(1u, Evaluate(SourceOp::SignedMultiplyOverflow, 1, 0, signed_overflow).value);
+	const std::vector<SourceRuntimeBits> signed_fit{{32, 0xfffffffbu, 0xffffffffu}, {32, 3, 0xffffffffu}};
+	EXPECT_EQ(0xfffffff1u, Evaluate(SourceOp::MulLow, 32, 0, signed_fit).value);
+	EXPECT_EQ(0xffffffffu, Evaluate(SourceOp::MulHighSigned, 32, 0, signed_fit).value);
+	EXPECT_EQ(0u, Evaluate(SourceOp::SignedMultiplyOverflow, 1, 0, signed_fit).value);
+}
+
+TEST(RegionVMSourceIRTest, CompareExchangeAlwaysRequiresWriteAccessAndHasDistinctOutcomes)
+{
+	SourceAnalysis source;
+	RegionOwnershipPlan ownership;
+	ownership.accepted = true;
+
+	SourceInstruction instruction;
+	instruction.rva = 0x1000;
+	instruction.opcode = cmCmpxchg;
+	instruction.options = roLockPrefix;
+	instruction.bytes = {0xf0, 0x44, 0x0f, 0xb1, 0x01};
+	instruction.opcode_offset = 2;
+	instruction.operands[0].native_kind = otMemory | otRegistr;
+	instruction.operands[0].width = 32;
+	instruction.operands[0].address_width = 64;
+	instruction.operands[0].reg = regECX;
+	instruction.operands[1].native_kind = otRegistr;
+	instruction.operands[1].width = 32;
+	instruction.operands[1].reg = regR8;
+	source.instructions.emplace(instruction.rva, instruction);
+
+	SourceInstruction ret;
+	ret.rva = 0x1005;
+	ret.opcode = cmRet;
+	ret.bytes = {0xc3};
+	source.instructions.emplace(ret.rva, ret);
+
+	OwnedSourceInstruction owner;
+	owner.region_id = "atomic";
+	owner.member_rvas = {instruction.rva};
+	ownership.instructions.emplace(instruction.rva, owner);
+	ownership.instructions.emplace(ret.rva, owner);
+	RegionEntry entry;
+	entry.region_id = owner.region_id;
+	entry.rva = instruction.rva;
+	ownership.public_entries.push_back(entry);
+
+	RegionControlEdge edge;
+	edge.kind = RegionEdgeKind::PrivateControl;
+	edge.source_region = edge.target_region = owner.region_id;
+	edge.source.from_rva = instruction.rva;
+	edge.source.target_rva = ret.rva;
+	edge.source.has_target = true;
+	ownership.edges.push_back(edge);
+	edge.kind = RegionEdgeKind::Return;
+	edge.source.from_rva = ret.rva;
+	edge.source.kind = SourceEdgeKind::Return;
+	edge.source.has_target = false;
+	ownership.edges.push_back(edge);
+
+	std::vector<SourceRegionIR> result;
+	ProjectError error;
+	ASSERT_TRUE(LiftSourceRegions(source, ownership, result, error)) << error.reason << ' ' << error.detail;
+	ASSERT_EQ(1u, result.size());
+	const auto &region = result.front();
+	ASSERT_EQ(2u, region.effects.size());
+	const auto &effect = region.effects.front();
+	EXPECT_EQ(SourceEffectKind::AtomicCompareExchange, effect.kind);
+	EXPECT_EQ(32u, effect.contract.width);
+	EXPECT_EQ(SourceMemoryOrder::Locked, effect.contract.order);
+	EXPECT_TRUE(effect.contract.reads_memory);
+	EXPECT_TRUE(effect.contract.writes_memory);
+	EXPECT_TRUE(effect.contract.requires_write_access);
+	EXPECT_TRUE(effect.contract.conditional_byte_replacement);
+	EXPECT_EQ(SourceFaultKind::Memory, effect.contract.fault);
+	ASSERT_EQ(2u, effect.outcomes.size());
+	EXPECT_EQ(SourceOutcome::Normal, effect.outcomes[0].kind);
+	EXPECT_EQ(SourceOutcome::Fault, effect.outcomes[1].kind);
+	EXPECT_NE(effect.outcomes[0].token, effect.outcomes[1].token);
+
+	const auto &block = region.blocks.front();
+	const auto &rax = region.values.at(block.output.registers[regEAX].index);
+	ASSERT_EQ(SourceOp::Select, rax.operation);
+	EXPECT_EQ(block.input.registers[regEAX], rax.operands.at(1));
+	EXPECT_EQ(SourceOp::ZeroExtend, region.values.at(rax.operands.at(2).index).operation);
+	const auto &second = region.blocks.at(1);
+	ASSERT_EQ(1u, second.phis.front().incoming.size());
+	EXPECT_EQ(block.output.registers[regEAX], second.phis.front().incoming.front().value);
+}
+
+} // namespace

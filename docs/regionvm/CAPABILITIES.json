@@ -7,7 +7,7 @@
     {
       "capability_id": "integer-values",
       "stage": "M2–M5",
-      "state": "Pending",
+      "state": "In Progress",
       "required_forms": [
         "8/16/32/64-bit integer register and ordinary memory operands",
         "MOV, extensions, LEA, ADD/ADC/SUB/SBB/CMP, INC/DEC/NEG, boolean operations, shifts/rotates, multiplication/division",
@@ -24,9 +24,10 @@
         "C04-E"
       ],
       "required_negative_cases": [],
-      "implementation": [],
-      "positive_tests": [],
-      "negative_tests": [],
+      "implementation": ["core/regionvm_source_ir.cc", "core/regionvm_reference.cc"],
+      "positive_tests": ["tests/regionvm/replay/verify_native.py"],
+      "negative_tests": ["tests/core/regionvm_source_ir_tests.cc", "tests/regionvm/replay/verify_native.py"],
+      "source_analysis_evidence": ["tmp/regionvm/source-reference-integrated-main/evidence.json"],
       "product_evidence": []
     },
     {
@@ -65,7 +66,7 @@
     {
       "capability_id": "source-stack-and-aliases",
       "stage": "M2–M6",
-      "state": "Pending",
+      "state": "In Progress",
       "required_forms": [
         "Known frame layouts, caller-owned objects, shared backing, overlapping reads/writes, synchronous borrow and reentry"
       ],
@@ -81,15 +82,16 @@
       "required_negative_cases": [
         "C03-R"
       ],
-      "implementation": [],
-      "positive_tests": [],
-      "negative_tests": [],
+      "implementation": ["core/regionvm_source_ir.cc", "core/regionvm_call_binding.cc", "core/regionvm_reference.cc"],
+      "positive_tests": ["tests/regionvm/replay/verify_reviewed_abi.py"],
+      "negative_tests": ["tests/regionvm/fixtures/stack-borrow/contract.json"],
+      "source_analysis_evidence": ["tmp/regionvm/source-reference-integrated-main/evidence.json"],
       "product_evidence": []
     },
     {
       "capability_id": "memory-and-faults",
       "stage": "M2–M6",
-      "state": "Pending",
+      "state": "In Progress",
       "required_forms": [
         "Ordered external reads/writes, unaligned accesses, page faults and already committed effects"
       ],
@@ -105,15 +107,16 @@
       "required_negative_cases": [
         "C04-R"
       ],
-      "implementation": [],
-      "positive_tests": [],
-      "negative_tests": [],
+      "implementation": ["core/regionvm_source_ir.cc", "core/regionvm_reference.cc"],
+      "positive_tests": ["tests/regionvm/replay/verify_native.py", "tests/regionvm/replay/verify_repeat_move.py"],
+      "negative_tests": ["tests/core/regionvm_reference_tests.cc", "tests/regionvm/replay/verify_native.py"],
+      "source_analysis_evidence": ["tmp/regionvm/source-reference-integrated-main/evidence.json"],
       "product_evidence": []
     },
     {
       "capability_id": "atomic-operations",
       "stage": "M2–M6",
-      "state": "Pending",
+      "state": "In Progress",
       "required_forms": [
         "Admitted atomic RMW forms, LOCK/fence ordering, success and failure of compare-exchange"
       ],
@@ -127,15 +130,16 @@
       "required_negative_cases": [
         "C05-R"
       ],
-      "implementation": [],
-      "positive_tests": [],
-      "negative_tests": [],
+      "implementation": ["core/regionvm_source_ir.cc", "core/regionvm_reference.cc"],
+      "positive_tests": ["tests/regionvm/replay/verify_native.py"],
+      "negative_tests": ["tests/core/regionvm_source_ir_tests.cc"],
+      "source_analysis_evidence": ["tmp/regionvm/source-reference-integrated-main/evidence.json"],
       "product_evidence": []
     },
     {
       "capability_id": "win64-abi",
       "stage": "M2–M6",
-      "state": "Pending",
+      "state": "In Progress",
       "required_forms": [
         "Direct and described external calls, callbacks, recursion, concurrent activations",
         "Win64 GPR/XMM preservation, shadow space, stack arguments, supported variadic and sret forms"
@@ -155,9 +159,10 @@
         "C03-R",
         "C06-R"
       ],
-      "implementation": [],
-      "positive_tests": [],
-      "negative_tests": [],
+      "implementation": ["core/regionvm_call_binding.cc", "core/regionvm_abi_win64.cc", "core/regionvm_pdb_signature.cc"],
+      "positive_tests": ["tests/regionvm/replay/verify_reviewed_abi.py"],
+      "negative_tests": ["tests/core/regionvm_call_binding_tests.cc", "tests/regionvm/fixtures/stack-borrow/contract.json"],
+      "source_analysis_evidence": ["tmp/regionvm/source-reference-integrated-main/evidence.json"],
       "product_evidence": []
     },
     {

@@ -16,14 +16,22 @@ SOURCES := \
 	packer.cc \
 	pefile.cc \
 	processors.cc \
+	regionvm_abi_win64.cc \
+	regionvm_call_binding.cc \
 	regionvm_config.cc \
 	regionvm_frontend.cc \
+	regionvm_interface_evidence.cc \
 	regionvm_interfaces.cc \
+	regionvm_pdb_signature.cc \
 	regionvm_product.cc \
 	regionvm_project_xml.cc \
+	regionvm_reference.cc \
 	regionvm_regions.cc \
 	regionvm_report.cc \
+	regionvm_reviewed_contracts.cc \
 	regionvm_selection.cc \
+	regionvm_source_ir.cc \
+	regionvm_verify.cc \
 	script.cc \
 	streams.cc) \
 	../runtime/crypto.cc

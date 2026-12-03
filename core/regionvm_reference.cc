@@ -1,0 +1,598 @@
+#include "precompiled.h"
+#include "regionvm_reference.h"
+#include "regionvm_reviewed_contracts.h"
+
+#include <algorithm>
+#include <limits>
+#include <stdexcept>
+#include <utility>
+
+namespace regionvm {
+namespace {
+
+uint64_t WidthMask(uint16_t bits)
+{
+	return bits == 64 ? ~uint64_t(0) : (uint64_t(1) << bits) - 1;
+}
+
+struct ExecutionError : public std::runtime_error {
+	ExecutionError(SourceExecutionStatus status, const char *detail) : std::runtime_error(detail), status(status) {}
+	SourceExecutionStatus status;
+};
+
+void Require(bool valid, const char *detail, SourceExecutionStatus status = SourceExecutionStatus::InvalidIR)
+{
+	if (!valid)
+		throw ExecutionError(status, detail);
+}
+
+uint64_t Mix(uint64_t value)
+{
+	value += 0x9e3779b97f4a7c15ull;
+	value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ull;
+	value = (value ^ (value >> 27)) * 0x94d049bb133111ebull;
+	return value ^ (value >> 31);
+}
+
+template <typename State, typename Action>
+void ForState(State &state, Action action)
+{
+	for (auto &reg : state.registers)
+		action(reg);
+	for (auto &flag : state.flags)
+		action(flag);
+	action(state.rflags_rest);
+}
+
+struct RuntimeValue {
+	SourceRuntimeBits bits;
+	uint64_t token = 0;
+	bool has_token = false;
+};
+
+struct ActiveFrame {
+	ActiveFrame(uint32_t rva, SourceRuntimeBits stack, uint64_t destination = 0)
+		: rva(rva), stack(stack), destination(destination) {}
+	uint32_t rva;
+	SourceRuntimeBits stack;
+	uint64_t destination;
+};
+
+class Execution {
+public:
+	Execution(const SourceRegionIR &region, const SourceExecutionInput &input, SourceEnvironment &environment)
+		: region_(region), input_(input), environment_(environment), values_(region.values.size()), visits_(region.blocks.size()) {}
+	SourceExecutionResult Run();
+
+private:
+	void InstallEntry(const SourceEntry &entry);
+	void InstallPhi(const SourceBlock &block, SourceEdgeId incoming);
+	const RuntimeValue &Read(SourceValueId value) const;
+	void StoreBits(SourceValueId value, SourceRuntimeBits bits, SourceExecutionStatus on_error);
+	void StoreToken(SourceValueId value, uint64_t token);
+	void Compute(SourceValueId id, const SourceBlock &block);
+	bool Predicate(SourceValueId id, const char *detail) const;
+	SourceEdgeId Step(const SourceBlock &block, SourceEdgeId incoming);
+	SourceEdgeId Perform(const SourceEffect &effect, const SourceBlock &block);
+	SourceEdgeId PerformReviewedCall(const SourceEffect &effect);
+	SourceMachineState ReadState(const SourceState &state) const;
+	void ObserveTransition(const SourceEdge &edge);
+	void Finish(const SourceExit &exit);
+
+	const SourceRegionIR &region_;
+	const SourceExecutionInput &input_;
+	SourceEnvironment &environment_;
+	std::vector<RuntimeValue> values_;
+	std::vector<uint64_t> visits_;
+	std::vector<ActiveFrame> frames_;
+	uint64_t effect_token_ = 0;
+	bool external_fault_ = false;
+	SourceExecutionResult result_;
+};
+
+const RuntimeValue &Execution::Read(SourceValueId id) const
+{
+	const auto &known = values_.at(id.index);
+	const auto &node = region_.values.at(id.index);
+	Require(node.kind == SourceValueKind::Bits ? known.bits.bits != 0 : known.has_token, "An SSA value was read before its definition");
+	return known;
+}
+
+void Execution::StoreBits(SourceValueId id, SourceRuntimeBits bits, SourceExecutionStatus on_error)
+{
+	const auto &node = region_.values.at(id.index);
+	Require(node.kind == SourceValueKind::Bits && node.bits && node.bits <= 64 && bits.bits == node.bits,
+		"A source value was supplied at the wrong bit width", on_error);
+	auto &value = values_.at(id.index);
+	const auto mask = WidthMask(bits.bits);
+	value.bits = {bits.bits, bits.value & mask, bits.defined_mask & mask};
+}
+
+void Execution::StoreToken(SourceValueId id, uint64_t token)
+{
+	const auto &node = region_.values.at(id.index);
+	Require(node.kind == SourceValueKind::EffectToken && node.bits == 0, "Effect order refers to a non-token source value");
+	auto &value = values_.at(id.index);
+	value.token = token;
+	value.has_token = true;
+}
+
+void Execution::InstallEntry(const SourceEntry &entry)
+{
+	std::vector<SourceRuntimeBits> initial;
+	ForState(input_.state, [&](const SourceRuntimeBits &value) { initial.push_back(value); });
+	size_t index = 0;
+	ForState(entry.state, [&](SourceValueId value) {
+		StoreBits(value, initial.at(index++), SourceExecutionStatus::InvalidEnvironment);
+	});
+	StoreToken(entry.state.token, 0);
+}
+
+void Execution::InstallPhi(const SourceBlock &block, SourceEdgeId incoming)
+{
+	std::vector<std::pair<SourceValueId, RuntimeValue>> updates;
+	for (const auto &phi : block.phis) {
+		const auto found = std::find_if(phi.incoming.begin(), phi.incoming.end(),
+			[incoming](const SourcePhiInput &input) { return input.edge == incoming; });
+		Require(found != phi.incoming.end(), "An incoming control edge lacks an SSA phi binding");
+		Require(std::find_if(std::next(found), phi.incoming.end(),
+			[incoming](const SourcePhiInput &input) { return input.edge == incoming; }) == phi.incoming.end(),
+			"An incoming control edge binds the same SSA phi twice");
+		const auto &value = Read(found->value);
+		const auto &from = region_.values.at(found->value.index);
+		const auto &to = region_.values.at(phi.value.index);
+		Require(from.kind == to.kind && from.bits == to.bits && to.operation == SourceOp::Phi,
+			"An edge binds incompatible source values");
+		updates.emplace_back(phi.value, value);
+	}
+	for (const auto id : block.values)
+		values_.at(id.index) = RuntimeValue();
+	for (const auto id : block.effects) {
+		const auto &effect = region_.effects.at(id.index);
+		for (const auto &outcome : effect.outcomes) {
+			values_.at(outcome.token.index) = RuntimeValue();
+			for (const auto value : outcome.results)
+				values_.at(value.index) = RuntimeValue();
+		}
+	}
+	for (const auto &update : updates)
+		values_.at(update.first.index) = update.second;
+}
+
+void Execution::Compute(SourceValueId id, const SourceBlock &block)
+{
+	const auto &node = region_.values.at(id.index);
+	Require(node.point.block == block.id, "Scheduled source value belongs to a different block");
+	std::vector<SourceRuntimeBits> operands;
+	operands.reserve(node.operands.size());
+	for (const auto operand : node.operands) {
+		const auto bits = Read(operand).bits;
+		Require(bits.bits != 0, "A pure operation used an effect token as an integer");
+		operands.push_back(bits);
+	}
+	const uint64_t choice = Mix(input_.undefined_seed ^ Mix(id.index) ^ Mix(visits_.at(block.id.index)));
+	SourceRuntimeBits calculated;
+	Require(EvaluateSourceValue(node, operands, input_.image_base, choice, calculated),
+		"Source operation cannot be evaluated at the specified width");
+	StoreBits(id, calculated, SourceExecutionStatus::InvalidIR);
+}
+
+bool Execution::Predicate(SourceValueId id, const char *detail) const
+{
+	const auto &bits = Read(id).bits;
+	Require(bits.bits == 1, "Source control predicate does not have one bit");
+	Require(bits.defined_mask == 1, detail, SourceExecutionStatus::UndefinedObservation);
+	return bits.value != 0;
+}
+
+SourceMachineState Execution::ReadState(const SourceState &state) const
+{
+	std::vector<SourceRuntimeBits> values;
+	ForState(state, [&](SourceValueId id) { values.push_back(Read(id).bits); });
+	size_t index = 0;
+	SourceMachineState result;
+	ForState(result, [&](SourceRuntimeBits &value) { value = values.at(index++); });
+	return result;
+}
+
+uint64_t CheckedAddress(uint64_t base, uint64_t offset, const char *detail)
+{
+	Require(offset <= std::numeric_limits<uint64_t>::max() - base, detail, SourceExecutionStatus::InvalidEnvironment);
+	return base + offset;
+}
+
+uint64_t BorrowAddress(uint64_t base, int64_t offset)
+{
+	if (offset >= 0)
+		return CheckedAddress(base, static_cast<uint64_t>(offset), "A source borrowed address overflows");
+	const uint64_t magnitude = static_cast<uint64_t>(-(offset + 1)) + 1;
+	Require(magnitude <= base, "A source borrowed address underflows", SourceExecutionStatus::InvalidEnvironment);
+	return base - magnitude;
+}
+
+SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
+{
+	const auto unmodeled = SourceExecutionStatus::Unmodeled;
+	Require(input_.verified_calls && input_.call_bindings && input_.call_bindings->matched && input_.call_frames,
+		"Call boundary must be bound before source execution", unmodeled);
+	const auto &proofs = *input_.verified_calls;
+	const auto matches_proof = [&](const VerifiedInterfaceContract &proof) {
+		return proof.source_region == region_.region_id && proof.source_effect == effect.id.index &&
+			proof.call_rva == effect.origin.instruction_rva && proof.source_target_is_iat == effect.binding_is_iat &&
+			proof.source_target_rva == effect.binding_rva;
+	};
+	const auto proof = std::find_if(proofs.begin(), proofs.end(), matches_proof);
+	Require(proof != proofs.end() && std::find_if(std::next(proof), proofs.end(), matches_proof) == proofs.end(),
+		"No unique reviewed contract is linked to this original call effect", unmodeled);
+	const auto &sites = input_.call_bindings->sites;
+	const auto site = std::find_if(sites.begin(), sites.end(), [&](const BoundCallSite &item) {
+		return item.region_id == region_.region_id && item.instruction_rva == effect.origin.instruction_rva;
+	});
+	Require(site != sites.end() && site->has_continuation, "No admitted caller continuation is attached to this ABI", unmodeled);
+	const auto target = std::find_if(site->targets.begin(), site->targets.end(), [&](const BoundCallTarget &item) {
+		return item.descriptor_id == proof->descriptor_id && item.edge_target_rva == effect.binding_rva;
+	});
+	Require(target != site->targets.end() && !target->shape.variadic && !target->shape.return_buffer_bytes &&
+		target->shape.returns != InterfaceType::F32 && target->shape.returns != InterfaceType::F64,
+		"The reviewed call shape is outside the supported integer source environment", unmodeled);
+	const auto &layouts = *input_.call_frames;
+	const auto layout = std::find_if(layouts.begin(), layouts.end(), [&](const Win64CallFrame &candidate) {
+		return candidate.call_rva == proof->call_rva && candidate.descriptor_id == proof->descriptor_id &&
+			candidate.entry_rva == frames_.back().rva;
+	});
+	Require(layout != layouts.end(), "The dynamic source frame does not correspond to the reviewed caller path", unmodeled);
+	const auto caller = ReadState(effect.call_state);
+	const auto &caller_sp = caller.registers[4];
+	const auto &entry_sp = frames_.back().stack;
+	const auto &direction = caller.flags[static_cast<size_t>(SourceFlag::Direction)];
+	Require(caller_sp.defined_mask == WidthMask(64) && entry_sp.defined_mask == WidthMask(64) &&
+		direction.defined_mask == 1 && direction.value == 0, "The reviewed ABI observes an undefined stack or direction state",
+		SourceExecutionStatus::UndefinedObservation);
+	Require(caller_sp.value >= 8 && (caller_sp.value & 15) == 0, "The original Win64 call stack is not aligned",
+		SourceExecutionStatus::InvalidEnvironment);
+	Require(BorrowAddress(entry_sp.value, layout->stack_offset) == caller_sp.value,
+		"Runtime caller stack does not agree with the original proved instruction path", unmodeled);
+	SourceEffectRequest request;
+	request.effect = &effect;
+	request.reviewed_call = &*proof;
+	request.caller_stack = caller_sp.value;
+	request.callee_stack = caller_sp.value - 8;
+	request.permits_fault = true;
+	request.input_token = Read(effect.input_token).token;
+	Require(request.input_token == effect_token_, "Reviewed call consumed a stale effect token");
+	Require(!result_.effects.empty(), "A reviewed call did not write its return port");
+	const auto &pushed = result_.effects.back();
+	const uint64_t continuation = CheckedAddress(input_.image_base, site->continuation_rva, "A reviewed continuation overflows");
+	Require(pushed.kind == SourceEffectKind::Store && pushed.origin.instruction_rva == effect.origin.instruction_rva &&
+		pushed.outcome == SourceOutcome::Normal && pushed.has_address && pushed.address == request.callee_stack &&
+		pushed.arguments.size() == 1 && pushed.arguments.front().bits == 64 &&
+		pushed.arguments.front().defined_mask == WidthMask(64) && pushed.arguments.front().value == continuation,
+		"A reviewed call did not push the original full-width continuation");
+	if (effect.address.valid()) {
+		const auto &address = Read(effect.address).bits;
+		Require(address.bits == 64 && address.defined_mask == WidthMask(64), "Call observes an undefined target address",
+			SourceExecutionStatus::UndefinedObservation);
+		request.has_address = true;
+		request.address = address.value;
+	}
+	const unsigned integer_registers[] = {1, 2, 8, 9};
+	size_t synchronous_callbacks = 0;
+	for (const auto &argument : target->shape.arguments) {
+		Require(argument.width && argument.width <= 64 &&
+			argument.location != Win64ArgumentLocation::VectorRegister && !argument.hidden_return_buffer,
+			"The reviewed argument needs an unavailable source port", unmodeled);
+		SourceRuntimeBits bits;
+		if (argument.location == Win64ArgumentLocation::IntegerRegister) {
+			Require(argument.register_index < 4, "An argument selects an invalid Win64 register");
+			const auto &raw = caller.registers[integer_registers[argument.register_index]];
+			bits = {argument.width, raw.value & WidthMask(argument.width), raw.defined_mask & WidthMask(argument.width)};
+		} else {
+			Require(argument.stack_offset >= 32 && (argument.stack_offset & 7) == 0 &&
+				uint64_t(argument.stack_offset) + argument.width / 8 <= target->shape.outgoing_bytes,
+				"A Win64 stack argument is outside the proved outgoing area");
+			const auto address = CheckedAddress(request.caller_stack, argument.stack_offset, "A Win64 stack argument address overflows");
+			Require(environment_.InspectCallStack(address, argument.width, bits) && bits.bits == argument.width,
+				"The environment cannot inspect the proved outgoing stack argument", unmodeled);
+		}
+		Require(bits.defined_mask == WidthMask(argument.width), "A reviewed call observes undefined argument bits",
+			SourceExecutionStatus::UndefinedObservation);
+		if (argument.type == InterfaceType::FunctionPointer && proof->synchronous_callback) {
+			Require(bits.value == CheckedAddress(input_.image_base, proof->callback_rva, "A callback address overflows"),
+				"The source callback identity differs from the reviewed public entry", unmodeled);
+			++synchronous_callbacks;
+		}
+		request.arguments.push_back(bits);
+	}
+	Require(!proof->synchronous_callback || synchronous_callbacks == 1,
+		"The reviewed synchronous callback could not be identified at the call", unmodeled);
+	for (const auto &borrow : proof->borrowed_stack) {
+		const uint64_t address = BorrowAddress(entry_sp.value, borrow.original_stack_offset);
+		Require(borrow.argument < request.arguments.size() && request.arguments[borrow.argument].bits == 64 &&
+			request.arguments[borrow.argument].value == address && borrow.bytes &&
+			borrow.bytes <= std::numeric_limits<uint64_t>::max() - address,
+			"The original borrowed argument does not match its reviewed stack window", unmodeled);
+		SourceCallWindow window;
+		window.argument = borrow.argument;
+		window.address = address;
+		window.bytes = borrow.bytes;
+		request.borrowed_windows.push_back(window);
+	}
+
+	const auto reply = environment_.Perform(request);
+	Require(reply.outcome != SourceOutcome::Unbound, "The environment has no response for the reviewed call", unmodeled);
+	SourceTraceEffect trace;
+	trace.origin = effect.origin;
+	trace.id = effect.id;
+	trace.kind = effect.kind;
+	trace.contract = effect.contract;
+	trace.outcome = reply.outcome;
+	trace.input_token = effect_token_;
+	Require(effect_token_ < std::numeric_limits<uint64_t>::max(), "Source effect token range was exhausted", SourceExecutionStatus::StepLimit);
+	trace.output_token = ++effect_token_;
+	trace.has_address = request.has_address;
+	trace.address = request.address;
+	trace.reviewed_contract = proof->id;
+	trace.caller_stack = request.caller_stack;
+	trace.borrowed_windows = std::move(request.borrowed_windows);
+	trace.external_fault = reply.fault;
+	trace.arguments = std::move(request.arguments);
+	trace.results = reply.results;
+	result_.effects.push_back(std::move(trace));
+	if (reply.outcome == SourceOutcome::Fault) {
+		Require(reply.results.empty() && reply.fault.exception_code && reply.fault.callee_instruction_rva,
+			"The environment supplied an incomplete external fault observation", SourceExecutionStatus::InvalidEnvironment);
+		result_.state = caller;
+		result_.external_fault = reply.fault;
+		result_.status = SourceExecutionStatus::Fault;
+		result_.fault = SourceFaultKind::External;
+		external_fault_ = true;
+		return {};
+	}
+	const auto width = target->shape.return_width;
+	Require(width <= 64 && reply.results.size() == size_t(width != 0) && (!width || reply.results.front().bits == width),
+		"The reviewed call reply does not match its return width", SourceExecutionStatus::InvalidEnvironment);
+	SourceMachineState returned = caller;
+	const unsigned volatile_registers[] = {0, 1, 2, 8, 9, 10, 11};
+	for (unsigned reg : volatile_registers)
+		returned.registers[reg] = {64, 0, 0};
+	if (width) {
+		const auto &raw = reply.results.front();
+		returned.registers[0] = {64, raw.value & WidthMask(width), raw.defined_mask & WidthMask(width)};
+	}
+	for (size_t i = 0; i < static_cast<size_t>(SourceFlag::Direction); ++i)
+		returned.flags[i] = {1, 0, 0};
+	returned.rflags_rest = {64, 0, 0};
+	const auto &pending = effect.outcomes.at(0);
+	Require(effect.outcomes.size() == 1 && pending.kind == SourceOutcome::Unbound,
+		"A reviewed call must resolve the original pending outcome");
+	StoreToken(pending.token, effect_token_);
+	size_t result_index = 0;
+	ForState(returned, [&](const SourceRuntimeBits &value) {
+		StoreBits(pending.results.at(result_index++), value, SourceExecutionStatus::InvalidIR);
+	});
+	Require(result_index == pending.results.size(), "A reviewed call has additional unbound state ports");
+	const auto &edge = region_.edges.at(pending.edge.index);
+	Require(edge.to.block.valid() && region_.blocks.at(edge.to.block.index).origin.instruction_rva == site->continuation_rva,
+		"The reviewed call continuation differs from the original ABI binding", unmodeled);
+	return pending.edge;
+}
+
+void Execution::ObserveTransition(const SourceEdge &edge)
+{
+	if (edge.role != SourceEdgeRole::PrivateCall && edge.role != SourceEdgeRole::PrivateReturn)
+		return;
+	const auto &from = region_.blocks.at(edge.from.block.index);
+	const auto &target = region_.blocks.at(edge.to.block.index);
+	if (edge.role == SourceEdgeRole::PrivateCall) {
+		const auto &stack = Read(from.output.registers[4]).bits;
+		Require(stack.bits == 64 && stack.defined_mask == WidthMask(64) && !result_.effects.empty(),
+			"Private call has no fully defined pushed source frame");
+		const auto &push = result_.effects.back();
+		Require(push.origin.instruction_rva == from.origin.instruction_rva && push.kind == SourceEffectKind::Store &&
+			push.outcome == SourceOutcome::Normal && push.has_address && push.address == stack.value &&
+			push.arguments.size() == 1 && push.arguments.front().bits == 64 && push.arguments.front().defined_mask == WidthMask(64),
+			"A private continuation was not stored to the new source frame");
+		frames_.emplace_back(target.origin.instruction_rva, stack, push.arguments.front().value);
+	} else {
+		Require(frames_.size() > 1 && CheckedAddress(input_.image_base, target.origin.instruction_rva,
+			"A private return address overflows") == frames_.back().destination,
+			"A private return does not resume the active caller frame", SourceExecutionStatus::Unmodeled);
+		frames_.pop_back();
+	}
+}
+
+SourceEdgeId Execution::Perform(const SourceEffect &effect, const SourceBlock &block)
+{
+	Require(result_.effects.size() < input_.max_effects, "Source effect limit was reached", SourceExecutionStatus::StepLimit);
+	Require(effect.point.block == block.id, "Scheduled effect belongs to a different source block");
+	result_.origin = effect.origin;
+	if (effect.kind == SourceEffectKind::UnboundCall)
+		return PerformReviewedCall(effect);
+	SourceEffectRequest request;
+	request.effect = &effect;
+	request.input_token = Read(effect.input_token).token;
+	Require(request.input_token == effect_token_, "An effect consumed a stale or unrelated ordering token");
+	if (effect.address.valid()) {
+		const auto &address = Read(effect.address).bits;
+		Require(address.bits == 64, "Effect uses a non-address bit width");
+		Require(address.defined_mask == WidthMask(address.bits), "An effect observes undefined address bits",
+			SourceExecutionStatus::UndefinedObservation);
+		request.has_address = true;
+		request.address = address.value;
+	}
+	request.permits_normal = false;
+	const SourceEffectOutcome *normal = nullptr;
+	const SourceEffectOutcome *fault = nullptr;
+	for (const auto &branch : effect.outcomes) {
+		if (branch.condition.valid() && !Predicate(branch.condition, "An effect observes an undefined outcome predicate"))
+			continue;
+		if (branch.kind == SourceOutcome::Normal) {
+			Require(!normal, "An effect has overlapping normal outcomes");
+			normal = &branch;
+			request.permits_normal = true;
+		}
+		if (branch.kind == SourceOutcome::Fault) {
+			Require(!fault && effect.contract.may_fault, "An effect has an invalid fault outcome");
+			fault = &branch;
+			request.permits_fault = true;
+		}
+	}
+	Require(normal || fault, "Effect has no admissible normal or fault outcome");
+	for (const auto id : effect.arguments) {
+		const auto &argument = Read(id).bits;
+		Require(argument.bits != 0, "An effect argument is not a bit-vector");
+		request.arguments.push_back(argument);
+	}
+	auto reply = environment_.Perform(request);
+	if (reply.outcome == SourceOutcome::Unbound)
+		throw ExecutionError(SourceExecutionStatus::Unmodeled, "The environment has no response for a source effect");
+	const auto *outcome = reply.outcome == SourceOutcome::Normal ? normal : fault;
+	Require(outcome != nullptr, "The effect reply is outside the permitted outcomes", SourceExecutionStatus::InvalidEnvironment);
+	std::vector<SourceRuntimeBits> outputs;
+	size_t supplied = 0;
+	for (const auto id : outcome->results) {
+		const auto &node = region_.values.at(id.index);
+		if (node.operation == SourceOp::EffectResult) {
+			Require(supplied < reply.results.size(), "An effect reply left a source result unbound", SourceExecutionStatus::InvalidEnvironment);
+			StoreBits(id, reply.results[supplied++], SourceExecutionStatus::InvalidEnvironment);
+		} else {
+			Require(effect.kind == SourceEffectKind::IntegerDivide && reply.outcome == SourceOutcome::Normal,
+				"An effect outcome refers to a result outside its effect");
+			Compute(id, block);
+		}
+		outputs.push_back(Read(id).bits);
+	}
+	Require(reply.results.size() == supplied, "An effect reply supplied extra source results", SourceExecutionStatus::InvalidEnvironment);
+	Require(effect_token_ < std::numeric_limits<uint64_t>::max(), "Source effect token range was exhausted", SourceExecutionStatus::StepLimit);
+	StoreToken(outcome->token, ++effect_token_);
+	SourceTraceEffect trace;
+	trace.origin = effect.origin;
+	trace.id = effect.id;
+	trace.kind = effect.kind;
+	trace.contract = effect.contract;
+	trace.outcome = reply.outcome;
+	trace.input_token = request.input_token;
+	trace.output_token = effect_token_;
+	trace.has_address = request.has_address;
+	trace.address = request.address;
+	trace.arguments = std::move(request.arguments);
+	trace.results = std::move(outputs);
+	result_.effects.push_back(std::move(trace));
+	const auto &selected = region_.edges.at(outcome->edge.index);
+	Require(selected.effect == effect.id && selected.from.block == block.id,
+		"An effect outcome is connected to another source effect");
+	return outcome->edge;
+}
+
+SourceEdgeId Execution::Step(const SourceBlock &block, SourceEdgeId incoming)
+{
+	result_.origin = block.origin;
+	++visits_.at(block.id.index);
+	InstallPhi(block, incoming);
+	Require(Read(block.input.token).token == effect_token_, "Block input did not preserve the preceding effect token");
+
+	size_t value_index = 0, effect_index = 0;
+	while (value_index < block.values.size() || effect_index < block.effects.size()) {
+		const auto *value = value_index < block.values.size() ?
+			&region_.values.at(block.values[value_index].index) : nullptr;
+		const auto *effect = effect_index < block.effects.size() ?
+			&region_.effects.at(block.effects[effect_index].index) : nullptr;
+		if (value && (!effect || value->point.position < effect->point.position)) {
+			Compute(block.values[value_index++], block);
+		} else {
+			const auto selected = Perform(*effect, block);
+			++effect_index;
+			if (external_fault_)
+				return {};
+			const auto &edge = region_.edges.at(selected.index);
+			if (edge.role == SourceEdgeRole::Unbound && effect->kind == SourceEffectKind::UnboundCall)
+				return selected;
+			if (edge.role == SourceEdgeRole::Fault) {
+				result_.fault = effect->contract.fault;
+				return selected;
+			}
+			Require(edge.role == SourceEdgeRole::EffectNormal && edge.to.block == block.id &&
+				edge.to.position == effect->point.position + 1, "Normal effect target is not the following source point");
+			result_.edges.push_back(selected);
+		}
+	}
+
+	SourceEdgeId selected;
+	for (const auto id : block.outgoing) {
+		const auto &edge = region_.edges.at(id.index);
+		Require(edge.from.block == block.id, "Outgoing source edge belongs to a different block");
+		if (edge.role == SourceEdgeRole::EffectNormal || edge.role == SourceEdgeRole::Fault)
+			continue;
+		if (edge.guard.valid() && !Predicate(edge.guard, "A control transfer observes an undefined predicate"))
+			continue;
+		Require(!selected.valid(), "Source control alternatives overlap");
+		selected = id;
+	}
+	Require(selected.valid(), "Source control alternatives omit a reachable execution");
+	return selected;
+}
+
+void Execution::Finish(const SourceExit &exit)
+{
+	result_.origin = exit.origin;
+	result_.state = ReadState(exit.state);
+	if (exit.destination.valid())
+		result_.destination = Read(exit.destination).bits;
+	switch (exit.kind) {
+	case SourceExitKind::Return:
+		Require(frames_.size() == 1, "An active private frame cannot return directly to the host", SourceExecutionStatus::Unmodeled);
+		result_.status = SourceExecutionStatus::Returned;
+		break;
+	case SourceExitKind::Fault:
+		result_.status = SourceExecutionStatus::Fault;
+		break;
+	default:
+		result_.status = SourceExecutionStatus::Unmodeled;
+		result_.detail = "Source exit has no admitted runtime continuation";
+		break;
+	}
+}
+
+SourceExecutionResult Execution::Run()
+{
+	try {
+		const auto entry = std::find_if(region_.entries.begin(), region_.entries.end(),
+			[this](const SourceEntry &candidate) { return candidate.rva == input_.entry_rva; });
+		Require(entry != region_.entries.end(), "Requested RVA is not a source entry", SourceExecutionStatus::InvalidEnvironment);
+		Require(region_.edges.at(entry->edge.index).role == SourceEdgeRole::Entry, "Source entry does not name an entry edge");
+		InstallEntry(*entry);
+		frames_.emplace_back(entry->rva, input_.state.registers[4]);
+		auto next = entry->edge;
+		for (size_t steps = 0; ; ++steps) {
+			const auto &edge = region_.edges.at(next.index);
+			Require(edge.id == next && edge.to.block.valid() != edge.to.exit.valid(), "Source edge must identify exactly one destination");
+			result_.edges.push_back(next);
+			ObserveTransition(edge);
+			if (edge.to.exit.valid()) {
+				Finish(region_.exits.at(edge.to.exit.index));
+				break;
+			}
+			Require(steps < input_.max_steps, "Source block visit limit was reached", SourceExecutionStatus::StepLimit);
+			next = Step(region_.blocks.at(edge.to.block.index), next);
+			if (external_fault_)
+				break;
+		}
+	} catch (const ExecutionError &failure) {
+		result_.status = failure.status;
+		result_.detail = failure.what();
+	} catch (const std::out_of_range &) {
+		result_.status = SourceExecutionStatus::InvalidIR;
+		result_.detail = "A source IR ID is out of range";
+	}
+	return std::move(result_);
+}
+
+} // namespace
+
+SourceExecutionResult ExecuteSourceRegion(const SourceRegionIR &region, const SourceExecutionInput &input,
+	SourceEnvironment &environment)
+{
+	return Execution(region, input, environment).Run();
+}
+
+} // namespace regionvm

@@ -1,0 +1,17 @@
+# RegionVM 源语义参考验证
+
+Windows Debug x64 的 `build.bat -Target Test -Configuration Debug` 在既有套件之后运行 [regionvm-fixtures.proj](../fixtures/regionvm-fixtures.proj)。该项目构建本次原生夹具和源参考工具，再读取当次 PE 和 MAP 运行差分。测试调度器在 `tmp/regionvm` 下为每次运行创建输出目录。
+
+在 Visual Studio x64 开发者提示符中可直接运行同一个项目。已构建的夹具和参考工具可用 `Replay` 重跑。`Proof` 使用 [依赖锁](../../../tools/regionvm/dependencies.lock.json) 指定的 Windows x64 Z3。可用 `RegionVMSolver` 指向同一个锁定发行包中的已解压 `z3.exe`。执行前会验证可执行文件及同目录 `libz3.dll` 的版本和 SHA-256。
+
+```bat
+msbuild tests\regionvm\fixtures\regionvm-fixtures.proj /t:Test /p:Configuration=Debug /p:Platform=x64
+```
+
+`reference/native-reference.json` 关联原生观测清单、输入 PE、MAP 和参考工具的 SHA-256。故障样本使用原生观测的初始输出槽字节，比较三个末槽、真实 RVA 和完整跟踪标志定义掩码。Windows 异常上下文中的 RF 由原生侧单独记录。`reference/reference-trace.log` 含每个实际执行效果的站点、宽度、地址、结果类型和顺序令牌。`reference/control-reference.json` 记录循环及私有调用结果。
+
+`verify_native.py --mutation initial-output-byte` 故意变更除零样本的首个输出初值字节。`--mutation defined-af` 将一个 CMOV 源图的未规定 AF 改成常量定义。两种变更均应退出 1，并保存首个差异与具体重放输入。
+
+`repeat-move/repeat-move-reference.json` 记录 REP MOVSB 和 STOSB 的提交字节、剩余计数、触发读写的原 RVA 和方向标志。`abi-reference/reviewed-abi-reference.json` 从普通 Core 的审核结果取回可重放外调，比较同一栈后备与独立回调帧、调用方整段缓冲区、返回值和故障前提交的内存。撤去审核结果的对照用例必须在调用环境之前停止。
+
+`proof/proof.json` 记录逐个公式的前提哈希、查询、结果和反例。私有返回实例的输入域限定为原生见证的调用续点。任意深度的帧保持、任意重定位基址和源与候选区域的循环等价需要各自的证明义务。

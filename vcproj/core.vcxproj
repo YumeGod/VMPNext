@@ -51,15 +51,23 @@
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Checked|x64'">Create</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\core\processors.cc" />
+    <ClCompile Include="..\core\regionvm_abi_win64.cc" />
+    <ClCompile Include="..\core\regionvm_call_binding.cc" />
     <ClCompile Include="..\core\regionvm_config.cc" />
     <ClCompile Include="..\core\regionvm_frontend.cc" />
+    <ClCompile Include="..\core\regionvm_interface_evidence.cc" />
     <ClCompile Include="..\core\regionvm_interfaces.cc" />
+    <ClCompile Include="..\core\regionvm_pdb_signature.cc" />
     <ClCompile Include="..\core\regionvm_product.cc" />
     <ClCompile Include="..\core\regionvm_project_xml.cc" />
+    <ClCompile Include="..\core\regionvm_reference.cc" />
     <ClCompile Include="..\core\regionvm_regions.cc" />
     <ClCompile Include="..\core\regionvm_report.cc" />
+    <ClCompile Include="..\core\regionvm_reviewed_contracts.cc" />
     <ClCompile Include="..\core\regionvm_selection.cc" />
+    <ClCompile Include="..\core\regionvm_source_ir.cc" />
     <ClCompile Include="..\core\regionvm_transaction.cc" />
+    <ClCompile Include="..\core\regionvm_verify.cc" />
     <ClCompile Include="..\core\script.cc" />
     <ClCompile Include="..\core\streams.cc" />
     <ClCompile Include="..\runtime\crypto.cc" />
@@ -86,15 +94,23 @@
     <ClInclude Include="..\core\pefile.h" />
     <ClInclude Include="..\core\precompiled.h" />
     <ClInclude Include="..\core\processors.h" />
+    <ClInclude Include="..\core\regionvm_abi_win64.h" />
+    <ClInclude Include="..\core\regionvm_call_binding.h" />
     <ClInclude Include="..\core\regionvm_config.h" />
     <ClInclude Include="..\core\regionvm_frontend.h" />
+    <ClInclude Include="..\core\regionvm_interface_evidence.h" />
     <ClInclude Include="..\core\regionvm_interfaces.h" />
+    <ClInclude Include="..\core\regionvm_pdb_signature.h" />
     <ClInclude Include="..\core\regionvm_product.h" />
     <ClInclude Include="..\core\regionvm_project_xml.h" />
+    <ClInclude Include="..\core\regionvm_reference.h" />
     <ClInclude Include="..\core\regionvm_regions.h" />
     <ClInclude Include="..\core\regionvm_report.h" />
+    <ClInclude Include="..\core\regionvm_reviewed_contracts.h" />
     <ClInclude Include="..\core\regionvm_selection.h" />
+    <ClInclude Include="..\core\regionvm_source_ir.h" />
     <ClInclude Include="..\core\regionvm_transaction.h" />
+    <ClInclude Include="..\core\regionvm_verify.h" />
     <ClInclude Include="..\core\script.h" />
     <ClInclude Include="..\core\streams.h" />
     <ClInclude Include="..\core\objc.h" />

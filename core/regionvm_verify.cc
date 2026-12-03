@@ -1,0 +1,411 @@
+#include "precompiled.h"
+#include "regionvm_verify.h"
+
+#include <algorithm>
+#include <set>
+#include <stdexcept>
+#include <utility>
+
+namespace regionvm {
+namespace {
+
+class InvalidSource : public std::runtime_error {
+public:
+	InvalidSource(const char *reason, const char *detail) : std::runtime_error(detail), reason(reason) {}
+	const char *reason;
+};
+
+void Require(bool valid, const char *reason, const char *detail)
+{
+	if (!valid)
+		throw InvalidSource(reason, detail);
+}
+
+bool ScalarWidth(uint16_t width)
+{
+	return width == 8 || width == 16 || width == 32 || width == 64;
+}
+
+struct Verification {
+	const SourceRegionIR &ir;
+	const RegionOwnershipPlan &ownership;
+	SourceVerification result;
+	std::map<SourceBlockId, std::set<SourceEdgeId>> predecessors;
+	std::map<uint32_t, std::set<uint32_t>> call_returns;
+	bool unbound = false;
+
+	Verification(const SourceRegionIR &ir, const RegionOwnershipPlan &ownership) : ir(ir), ownership(ownership) {}
+	void Check();
+	void CheckEdge(const SourceEdge &edge);
+	void CheckBlock(const SourceBlock &block);
+	void CheckValue(const SourceValue &value, SourceValueId id) const;
+	void CheckEffect(const SourceEffect &effect, const SourceBlock &block, SourceValueId &token);
+	void CheckState(const SourceState &state) const;
+	void CheckDominates(SourceValueId id, SourcePoint use, SourceValueKind kind, uint16_t width = 0) const;
+	void CheckReturnEdge(const SourceEdge &edge) const;
+	void CheckReachability() const;
+};
+
+void Verification::CheckDominates(SourceValueId id, SourcePoint use, SourceValueKind kind, uint16_t width) const
+{
+	const auto &value = ir.values.at(id.index);
+	Require(value.kind == kind && (!width || value.bits == width), "source-value-width", "An operand has the wrong source type or width");
+	Require(value.point.block == use.block &&
+		(value.point.position < use.position || value.operation == SourceOp::Phi),
+		"source-value-dominance", "An SSA operand does not dominate its source use");
+}
+
+void Verification::CheckState(const SourceState &state) const
+{
+	const auto same = [&](SourceValueId id, uint16_t bits) {
+		const auto &value = ir.values.at(id.index);
+		Require(value.bits == bits && value.kind == (bits ? SourceValueKind::Bits : SourceValueKind::EffectToken),
+			"source-state-width", "A machine register, flag or effect token has an invalid port width");
+	};
+	for (const auto reg : state.registers)
+		same(reg, 64);
+	for (const auto flag : state.flags)
+		same(flag, 1);
+	same(state.rflags_rest, 64);
+	same(state.token, 0);
+}
+
+void Verification::CheckValue(const SourceValue &value, SourceValueId id) const
+{
+	Require(value.kind == SourceValueKind::Bits ? value.bits >= 1 && value.bits <= 64 : !value.bits,
+		"source-value-width", "The source value type has an invalid width");
+	for (const auto operand : value.operands) {
+		Require(operand != id, "source-value-cycle", "A pure source value directly depends on itself");
+		CheckDominates(operand, value.point, SourceValueKind::Bits);
+	}
+	const auto width = [&](size_t i) { return i < value.operands.size() ? ir.values.at(value.operands[i].index).bits : 0; };
+	const auto count = value.operands.size();
+	const auto same_width = [&](size_t i) { return width(i) == value.bits; };
+	bool typed = false;
+	switch (value.operation) {
+	case SourceOp::EntryValue: case SourceOp::Phi: case SourceOp::EffectResult: case SourceOp::EffectToken:
+	case SourceOp::Constant: case SourceOp::Undefined:
+		typed = !count;
+		break;
+	case SourceOp::ImageAddress:
+		typed = !count && value.bits == 64;
+		break;
+	case SourceOp::Slice:
+		typed = count == 1 && value.immediate <= width(0) && value.bits <= width(0) - value.immediate;
+		break;
+	case SourceOp::Insert:
+		typed = count == 2 && same_width(0) && value.immediate <= value.bits && width(1) <= value.bits - value.immediate;
+		break;
+	case SourceOp::ZeroExtend: case SourceOp::SignExtend:
+		typed = count == 1 && width(0) <= value.bits;
+		break;
+	case SourceOp::Not:
+		typed = count == 1 && same_width(0);
+		break;
+	case SourceOp::Add: case SourceOp::Subtract:
+		typed = (count == 2 || (count == 3 && width(2) == 1)) && same_width(0) && same_width(1);
+		break;
+	case SourceOp::And: case SourceOp::Or: case SourceOp::Xor:
+	case SourceOp::MulLow: case SourceOp::MulHighSigned: case SourceOp::MulHighUnsigned:
+		typed = count == 2 && same_width(0) && same_width(1);
+		break;
+	case SourceOp::SignedMultiplyOverflow: case SourceOp::Equal:
+		typed = count == 2 && value.bits == 1 && width(0) == width(1);
+		break;
+	case SourceOp::ShiftLeft: case SourceOp::ShiftRight: case SourceOp::ShiftArithmetic:
+		typed = count == 2 && same_width(0) && width(1) >= (value.bits == 64 ? 6 : 5);
+		break;
+	case SourceOp::Select:
+		typed = count == 3 && width(0) == 1 && same_width(1) && same_width(2);
+		break;
+	case SourceOp::ArithmeticFlag:
+		typed = count == 4 && value.bits == 1 && width(0) == width(1) && width(0) == width(2) && width(3) == 1 &&
+			(value.immediate >> 8) <= static_cast<uint64_t>(SourceArithmetic::Logic) &&
+			(value.immediate & 255) < static_cast<uint64_t>(SourceFlag::Direction);
+		break;
+	case SourceOp::ShiftFlag:
+		typed = count == 4 && value.bits == 1 && width(0) == width(2) && width(1) >= (width(0) == 64 ? 6 : 5) &&
+			width(3) == 1 && (value.immediate >> 8) >= static_cast<uint64_t>(SourceOp::ShiftLeft) &&
+			(value.immediate >> 8) <= static_cast<uint64_t>(SourceOp::ShiftArithmetic) &&
+			(value.immediate & 255) < static_cast<uint64_t>(SourceFlag::Direction);
+		break;
+	case SourceOp::DivideValid: case SourceOp::DivideQuotient: case SourceOp::DivideRemainder:
+		typed = count == 3 && width(0) == width(1) && width(0) == width(2) &&
+			value.bits == (value.operation == SourceOp::DivideValid ? 1 : width(0));
+		break;
+	}
+	Require(typed, "source-value-operator", "Source operation and operand widths do not agree");
+}
+
+void Verification::CheckReturnEdge(const SourceEdge &edge) const
+{
+	Require(edge.to.block.valid() && edge.guard.valid(), "source-private-return", "A private return has no guarded continuation");
+	const auto &predicate = ir.values.at(edge.guard.index);
+	Require(predicate.operation == SourceOp::Equal && predicate.operands.size() == 2, "source-private-return",
+		"A private return guard must compare the saved return address");
+	const auto &continuation = ir.blocks.at(edge.to.block.index);
+	const auto is_destination = [&](SourceValueId operand) {
+		const auto &value = ir.values.at(operand.index);
+		return value.operation == SourceOp::ImageAddress && value.immediate == continuation.origin.instruction_rva;
+	};
+	Require(std::any_of(predicate.operands.begin(), predicate.operands.end(), is_destination),
+		"source-private-return", "A return guard disagrees with the attached continuation");
+	const auto &origin = ir.blocks.at(edge.from.block.index).origin;
+	const auto &block = ir.blocks.at(edge.from.block.index);
+	const auto saved_return = [&](SourceEffectId id) {
+		const auto &effect = ir.effects.at(id.index);
+		if (effect.kind != SourceEffectKind::Load || effect.address != block.input.registers[4] || effect.contract.width != 64)
+			return false;
+		for (const auto &outcome : effect.outcomes) {
+			if (outcome.kind == SourceOutcome::Normal && outcome.results.size() == 1 &&
+				std::find(predicate.operands.begin(), predicate.operands.end(), outcome.results.front()) != predicate.operands.end())
+				return true;
+		}
+		return false;
+	};
+	Require(std::any_of(block.effects.begin(), block.effects.end(), saved_return),
+		"source-private-return", "A return guard does not use the qword loaded from the original source stack pointer");
+	const bool witnessed = std::any_of(origin.member_rvas.begin(), origin.member_rvas.end(), [&](uint32_t member) {
+		const auto found = call_returns.find(member);
+		return found != call_returns.end() && found->second.count(continuation.origin.instruction_rva);
+	});
+	Require(witnessed, "source-private-return", "The private return was not paired with an original caller continuation");
+}
+
+void Verification::CheckEdge(const SourceEdge &edge)
+{
+	Require(edge.to.block.valid() != edge.to.exit.valid(), "source-edge-target", "A source edge must have exactly one destination");
+	if (edge.role == SourceEdgeRole::Entry) {
+		Require(!edge.from.block.valid() && edge.to.block.valid() && !edge.to.position && !edge.effect.valid() && !edge.guard.valid(),
+			"source-entry-edge", "A source entry was attached to a non-entry transfer");
+	} else {
+		const auto &from = ir.blocks.at(edge.from.block.index);
+		result.rva = from.origin.instruction_rva;
+		Require(std::count(from.outgoing.begin(), from.outgoing.end(), edge.id) == 1, "source-edge-origin",
+			"A source edge is missing or duplicated at its original block");
+		if (edge.guard.valid())
+			CheckDominates(edge.guard, edge.from, SourceValueKind::Bits, 1);
+	}
+	if (edge.to.block.valid()) {
+		(void)ir.blocks.at(edge.to.block.index);
+		if (edge.role == SourceEdgeRole::EffectNormal) {
+			Require(edge.effect.valid() && edge.to.block == edge.from.block && edge.to.position == edge.from.position + 1,
+				"source-effect-continuation", "Normal effect continuation is not its next source point");
+		} else {
+			Require(edge.to.position == 0, "source-edge-target", "A non-effect edge enters an instruction substep");
+			predecessors[edge.to.block].insert(edge.id);
+		}
+	} else {
+		const auto &exit = ir.exits.at(edge.to.exit.index);
+		Require((edge.role == SourceEdgeRole::Fault) == (exit.kind == SourceExitKind::Fault), "source-fault-target",
+			"A fault edge and source exit disagree about the observed outcome");
+		CheckState(exit.state);
+	}
+	if (edge.role == SourceEdgeRole::PrivateReturn)
+		CheckReturnEdge(edge);
+	if (edge.role == SourceEdgeRole::Unbound)
+		unbound = true;
+	++result.checked_edges;
+}
+
+void Verification::CheckEffect(const SourceEffect &effect, const SourceBlock &block, SourceValueId &token)
+{
+	const auto &contract = effect.contract;
+	Require(effect.point.block == block.id && effect.origin.instruction_rva == block.origin.instruction_rva,
+		"source-effect-provenance", "A source effect belongs to a different instruction");
+	Require(effect.input_token == token, "source-effect-order", "The effect input token is not its predecessor's normal token");
+	CheckDominates(token, effect.point, SourceValueKind::EffectToken);
+	const bool memory = contract.reads_memory || contract.writes_memory;
+	const bool atomic = effect.kind == SourceEffectKind::AtomicExchange || effect.kind == SourceEffectKind::AtomicAdd ||
+		effect.kind == SourceEffectKind::AtomicCompareExchange;
+	if (effect.kind == SourceEffectKind::UnboundCall) {
+		CheckState(effect.call_state);
+		for (const auto reg : effect.call_state.registers)
+			CheckDominates(reg, effect.point, SourceValueKind::Bits, 64);
+		for (const auto flag : effect.call_state.flags)
+			CheckDominates(flag, effect.point, SourceValueKind::Bits, 1);
+		CheckDominates(effect.call_state.rflags_rest, effect.point, SourceValueKind::Bits, 64);
+		CheckDominates(effect.call_state.token, effect.point, SourceValueKind::EffectToken);
+	}
+	Require(!memory || (ScalarWidth(contract.width) && effect.address.valid() && contract.fault == SourceFaultKind::Memory &&
+		contract.requires_write_access == contract.writes_memory), "source-effect-contract", "A memory effect has incompatible access, fault or width information");
+	Require(!atomic || (contract.reads_memory && contract.writes_memory && contract.requires_write_access &&
+		contract.conditional_byte_replacement == (effect.kind == SourceEffectKind::AtomicCompareExchange) &&
+		contract.order == SourceMemoryOrder::Locked), "source-atomic-contract", "An atomic effect lost its required memory access or order");
+	Require(contract.may_fault == (contract.fault != SourceFaultKind::None), "source-fault-contract",
+		"A source effect declares inconsistent fault capability");
+	if (effect.address.valid())
+		CheckDominates(effect.address, effect.point, SourceValueKind::Bits, 64);
+	for (const auto id : effect.arguments)
+		CheckDominates(id, effect.point, SourceValueKind::Bits, memory ? contract.width : 0);
+
+	std::set<SourceOutcome> outcomes;
+	SourceValueId next;
+	for (const auto &outcome : effect.outcomes) {
+		Require(outcomes.insert(outcome.kind).second, "source-effect-outcome", "A source effect has duplicate outcome classes");
+		const auto &edge = ir.edges.at(outcome.edge.index);
+		const auto &definition = ir.values.at(outcome.token.index);
+		Require(edge.effect == effect.id && edge.from.block == block.id && edge.guard == outcome.condition &&
+			definition.kind == SourceValueKind::EffectToken && definition.operation == SourceOp::EffectToken &&
+			definition.point.block == block.id && outcome.token != token,
+			"source-effect-outcome", "An effect has an invalid outcome edge or result token");
+		if (outcome.kind == SourceOutcome::Fault) {
+			Require(edge.role == SourceEdgeRole::Fault && outcome.results.empty() && edge.from.position == effect.point.position,
+				"source-fault-position", "A source fault is attached outside its exact effect position");
+			const auto &exit = ir.exits.at(edge.to.exit.index);
+			Require(exit.origin.instruction_rva == effect.origin.instruction_rva && exit.origin.substep == effect.origin.substep &&
+				exit.state.token == outcome.token, "source-fault-position", "A fault exit lost the originating operation or token");
+			continue;
+		}
+		next = outcome.token;
+		const bool pending = outcome.kind == SourceOutcome::Unbound;
+		Require((edge.role == SourceEdgeRole::Unbound) == pending &&
+			(pending ? effect.kind == SourceEffectKind::UnboundCall : edge.role == SourceEdgeRole::EffectNormal),
+			"source-effect-outcome", "Normal and unresolved effects have incompatible continuations");
+		if (!pending)
+			Require(edge.from.position == effect.point.position, "source-effect-position", "Effect and normal continuation disagree on the source position");
+		for (const auto id : outcome.results) {
+			const auto &returned = ir.values.at(id.index);
+			Require(returned.point.block == block.id && returned.kind == SourceValueKind::Bits &&
+				(!memory || returned.bits == contract.width), "source-effect-result", "An effect result has the wrong scope or width");
+		}
+	}
+	Require(next.valid() && (outcomes.count(SourceOutcome::Fault) != 0) == contract.may_fault,
+		"source-effect-outcome", "The effect is missing its normal or fault outcome");
+	token = next;
+	++result.checked_effects;
+}
+
+void Verification::CheckBlock(const SourceBlock &block)
+{
+	result.rva = block.origin.instruction_rva;
+	const auto owner = ownership.instructions.find(result.rva);
+	Require(owner != ownership.instructions.end() && owner->second.region_id == ir.region_id &&
+		owner->second.member_rvas == block.origin.member_rvas, "source-block-ownership", "Source block has inconsistent original ownership");
+	CheckState(block.input);
+	CheckState(block.output);
+	Require(!predecessors[block.id].empty(), "source-block-predecessor", "A source block has no predecessor or admitted entry");
+
+	std::vector<SourceValueId> ports;
+	ports.insert(ports.end(), block.input.registers.begin(), block.input.registers.end());
+	ports.insert(ports.end(), block.input.flags.begin(), block.input.flags.end());
+	ports.push_back(block.input.rflags_rest);
+	ports.push_back(block.input.token);
+	std::set<SourceValueId> bound;
+	for (const auto &phi : block.phis) {
+		const auto &definition = ir.values.at(phi.value.index);
+		Require(bound.insert(phi.value).second && definition.point.block == block.id && definition.operation == SourceOp::Phi,
+			"source-phi-definition", "A source phi is missing or duplicated at its defining block");
+		std::set<SourceEdgeId> incoming;
+		for (const auto &operand : phi.incoming) {
+			const auto &from = ir.edges.at(operand.edge.index);
+			const auto &value = ir.values.at(operand.value.index);
+			Require(incoming.insert(operand.edge).second && definition.bits == value.bits && definition.kind == value.kind,
+				"source-phi-width", "A phi input has an incompatible width or a duplicate predecessor");
+			if (from.role == SourceEdgeRole::Entry)
+				Require(value.operation == SourceOp::EntryValue, "source-phi-entry", "A public entry is not wired to an entry-state value");
+			else
+				CheckDominates(operand.value, from.from, definition.kind, definition.bits);
+		}
+		Require(incoming == predecessors[block.id], "source-phi-predecessors", "A phi does not exactly cover its incoming source edges");
+	}
+	Require(bound.size() == ports.size() && std::all_of(ports.begin(), ports.end(), [&](SourceValueId id) { return bound.count(id) != 0; }),
+		"source-phi-ports", "The block input state does not match its phi definitions");
+	std::set<uint32_t> positions;
+	for (const auto id : block.values) {
+		const auto &value = ir.values.at(id.index);
+		Require(value.point.block == block.id && positions.insert(value.point.position).second,
+			"source-value-schedule", "A scheduled source value has a duplicate position or different owner");
+	}
+	SourceValueId token = block.input.token;
+	uint32_t previous = 0;
+	bool has_effect = false;
+	for (const auto id : block.effects) {
+		const auto &effect = ir.effects.at(id.index);
+		Require(positions.insert(effect.point.position).second && (!has_effect || previous < effect.point.position),
+			"source-effect-order", "Source effects are duplicated or out of program order");
+		CheckEffect(effect, block, token);
+		has_effect = true;
+		previous = effect.point.position;
+	}
+	Require(block.output.token == token, "source-output-token", "A block output bypasses its last effect token");
+	++result.checked_blocks;
+}
+
+void Verification::CheckReachability() const
+{
+	std::set<SourceBlockId> reached;
+	std::vector<SourceBlockId> pending;
+	for (const auto &entry : ir.entries)
+		pending.push_back(ir.edges.at(entry.edge.index).to.block);
+	while (!pending.empty()) {
+		const auto current = pending.back();
+		pending.pop_back();
+		if (!reached.insert(current).second)
+			continue;
+		for (const auto id : ir.blocks.at(current.index).outgoing) {
+			const auto &edge = ir.edges.at(id.index);
+			if (edge.to.block.valid() && edge.role != SourceEdgeRole::EffectNormal)
+				pending.push_back(edge.to.block);
+		}
+	}
+	Require(reached.size() == ir.blocks.size(), "source-reachability", "A source block cannot be reached from any admitted entry");
+}
+
+void Verification::Check()
+{
+	Require(ownership.accepted && !ir.entries.empty() && !ir.blocks.empty(), "source-verification-input", "Ownership, source blocks and an entry are required");
+	std::map<uint32_t, uint32_t> continuations;
+	for (const auto &edge : ownership.edges) {
+		if (edge.source.kind == SourceEdgeKind::CallContinuation && edge.source_region == ir.region_id && edge.source.has_target)
+			continuations.emplace(edge.source.from_rva, edge.source.target_rva);
+	}
+	for (const auto &edge : ownership.edges) {
+		if (edge.kind == RegionEdgeKind::PrivateCall && edge.source_region == ir.region_id && edge.source.has_target)
+			call_returns[edge.source.target_rva].insert(continuations.at(edge.source.from_rva));
+	}
+	for (size_t i = 0; i < ir.values.size(); ++i)
+		CheckValue(ir.values[i], SourceValueId(static_cast<uint32_t>(i)));
+	for (size_t i = 0; i < ir.edges.size(); ++i) {
+		Require(ir.edges[i].id.index == i, "source-edge-id", "Source edge storage and IDs disagree");
+		CheckEdge(ir.edges[i]);
+	}
+	for (size_t i = 0; i < ir.effects.size(); ++i)
+		Require(ir.effects[i].id.index == i, "source-effect-id", "Source effect storage and IDs disagree");
+	for (size_t i = 0; i < ir.blocks.size(); ++i) {
+		Require(ir.blocks[i].id.index == i, "source-block-id", "Source block storage and IDs disagree");
+		CheckBlock(ir.blocks[i]);
+	}
+	for (const auto &entry : ir.entries) {
+		const auto &edge = ir.edges.at(entry.edge.index);
+		Require(edge.role == SourceEdgeRole::Entry && ir.blocks.at(edge.to.block.index).origin.instruction_rva == entry.rva,
+			"source-entry-rva", "The admitted RVA differs from the entry block address");
+		CheckState(entry.state);
+	}
+	CheckReachability();
+	result.rva = 0;
+	result.status = unbound ? SourceVerificationStatus::UnresolvedBoundary : SourceVerificationStatus::VerifiedStructure;
+	if (unbound) {
+		result.reason = "source-boundary-unresolved";
+		result.detail = "An external effect or dynamic continuation still requires a proof";
+	}
+}
+
+} // namespace
+
+SourceVerification VerifySourceStructure(const SourceRegionIR &region, const RegionOwnershipPlan &ownership)
+{
+	Verification verification(region, ownership);
+	try {
+		verification.Check();
+	} catch (const InvalidSource &invalid) {
+		verification.result.reason = invalid.reason;
+		verification.result.detail = invalid.what();
+	} catch (const std::out_of_range &) {
+		verification.result.reason = "source-id-range";
+		verification.result.detail = "A source reference is outside its declared storage";
+	}
+	return std::move(verification.result);
+}
+
+} // namespace regionvm

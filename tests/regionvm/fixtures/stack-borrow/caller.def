@@ -1,0 +1,14 @@
+LIBRARY "stack-borrow"
+EXPORTS
+    ReenterStackFixture
+    M23StackReenter
+    M23BorrowLeaf
+    M23ObserveStack
+    M23CallerState
+    M23CallerCallback
+    M23OutgoingAlias
+    M23EscapedBorrow
+    M23RetainCallback
+    M23CallFault
+    M23ObserveFault
+    M23LocalCall

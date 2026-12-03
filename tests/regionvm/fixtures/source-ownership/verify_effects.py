@@ -1,0 +1,272 @@
+"""Native effects checks for the shared Debug fixture runner."""
+
+import ctypes as ct
+import json
+import re
+
+
+FLAGS = {"CF": 0, "PF": 2, "AF": 4, "ZF": 6, "SF": 7, "DF": 10, "OF": 11}
+LAHF_FLAGS = {"CF", "PF", "AF", "ZF", "SF"}
+INPUT_FLAGS = {"CF": 1, "PF": 1, "ZF": 1, "SF": 0, "DF": 0, "OF": 0}
+TRACKED_FLAG_MASK = sum(1 << position for position in FLAGS.values())
+VALUE_MASK = (1 << 64) - 1
+SENTINEL = 0xC0DEC0DE12345678
+MAP_SITE = re.compile(r"^\s+[0-9a-f]+:[0-9a-f]+\s+(M22\w+)\s+([0-9a-f]+)\s", re.IGNORECASE)
+DUMP_LINE = re.compile(r"^\s+([0-9a-f]{16}):\s+((?:[0-9a-f]{2} )+)\s*(.*)$", re.IGNORECASE)
+
+
+class Observation(ct.Structure):
+    _fields_ = [("value", ct.c_uint64), ("auxiliary", ct.c_uint64), ("flags", ct.c_uint64),
+                ("exception_code", ct.c_uint32), ("exception_pc", ct.c_size_t),
+                ("pre_flags", ct.c_uint64), ("fault_flags", ct.c_uint64)]
+
+
+class PageObservation(ct.Structure):
+    _fields_ = [("instruction", Observation), ("memory_after", ct.c_uint64), ("fault_address", ct.c_size_t),
+                ("access", ct.c_size_t), ("fault_rax", ct.c_uint64), ("completed", ct.c_uint32)]
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def snapshot(result, expected_flags, lahf=False):
+    verified = {flag: (result.flags >> FLAGS[flag]) & 1 for flag in expected_flags}
+    require(verified == expected_flags, f"flags {verified} yielded different bits than {expected_flags}")
+    observed = {"value": hex(result.value), "flag_snapshot": hex(result.flags), "verified_flags": verified,
+                "verified_flag_mask": hex(sum(1 << FLAGS[flag] for flag in verified))}
+    if lahf:
+        expected = {flag: value for flag, value in expected_flags.items() if flag in LAHF_FLAGS}
+        actual = {flag: (result.auxiliary >> FLAGS[flag]) & 1 for flag in expected}
+        require(actual == expected, f"LAHF bits {actual} differ from {expected}")
+        observed.update({"lahf_snapshot": hex(result.auxiliary), "lahf_verified_flags": actual})
+    return observed
+
+
+def classify_flags(value, expected):
+    checked = {flag: (value >> FLAGS[flag]) & 1 for flag in expected}
+    require(checked == expected, f"defined flags {checked} differ from fixture setup {expected}")
+    defined = sum(1 << FLAGS[flag] for flag in expected)
+    return {"value": hex(value), "tracked_mask": hex(TRACKED_FLAG_MASK), "defined_mask": hex(defined),
+            "undefined_mask": hex(TRACKED_FLAG_MASK & ~defined), "defined_values": checked}
+
+
+def instruction_fault_flags(result, expected):
+    observed = classify_flags(result.fault_flags, expected)
+    observed["windows_exception_context_rf"] = {"mask": "0x10000", "pre_instruction": (result.pre_flags >> 16) & 1,
+                                                  "exception_context": (result.fault_flags >> 16) & 1}
+    return observed
+
+
+def output_slots(initial, result):
+    final = (result.value, result.auxiliary, result.flags)
+    return {"slots": ["value", "auxiliary", "flags"],
+            "initial_le_bytes": b"".join(value.to_bytes(8, "little") for value in initial).hex(),
+            "final_le_bytes": b"".join(value.to_bytes(8, "little") for value in final).hex()}
+
+
+def bind(dll, name, *argtypes):
+    method = getattr(dll, name)
+    method.argtypes = argtypes
+    method.restype = None
+    return method
+
+
+def shift_cases(contract):
+    for row in contract:
+        width = row["width"]
+        incoming = int(row["input"], 0)
+        width_mask = (1 << width) - 1
+        low = incoming & width_mask
+        for raw in row["raw_counts"]:
+            count = raw & (63 if width == 64 else 31)
+            shifted = (low << count) & width_mask
+            if count == 0:
+                flags = dict(INPUT_FLAGS)
+            else:
+                flags = {"DF": 0, "ZF": int(shifted == 0), "SF": (shifted >> (width - 1)) & 1,
+                         "PF": int(bin(shifted & 255).count("1") % 2 == 0)}
+                if count < width:
+                    flags["CF"] = (low >> (width - count)) & 1
+                if count == 1:
+                    flags["OF"] = flags["SF"] ^ flags["CF"]
+            value = (incoming & ~width_mask) | shifted if width < 32 else shifted
+            case = {"id": f"shift{width}-{raw}", "symbol": f"M22Shift{width}",
+                    "width": width, "inputs": [row["input"], hex(raw)], "masked_count": count,
+                    "value": hex(value), "flags": flags}
+            if count == 0 and width == 32:
+                case["value_mask"] = hex(width_mask)
+            yield case
+
+
+def witnesses(image, map_file, disassembly, contract):
+    symbols = {m[1]: int(m[2], 16) - image.image_base for line in map_file.read_text(encoding="oem").splitlines()
+               if (m := MAP_SITE.match(line))}
+    decoded = {int(m[1], 16) - image.image_base: (bytes.fromhex(m[2]), m[3])
+               for line in disassembly.read_text(encoding="oem").splitlines() if (m := DUMP_LINE.match(line))}
+    sites = {"M22DirectionSet": "std", "M22DirectionRestore": "cld", "M22DivideSite": "div",
+             "M22ExchangeAddEffect": "lock xadd", "M22ExchangeEffect": "xchg", "M22CompareExchangeEffect": "lock cmpxchg",
+             "M22CompareExchangeDwordEffect": "lock cmpxchg", "M22ConditionalReadEffect": "cmovne"}
+    for case in contract["register_cases"]:
+        sites[case["symbol"] + "Effect"] = "add" if case["symbol"].startswith("M22Add") else "mov"
+    for row in contract["shift_inputs"]:
+        sites[f"M22Shift{row['width']}Effect"] = "shl"
+    for case in contract["store_cases"]:
+        sites[case["symbol"] + "Effect"] = "mov"
+    for case in contract["alias_cases"]:
+        width = case["width"]
+        read = "movzx" if width < 32 else "mov"
+        sites.update({f"M22Alias{width}Read": read, f"M22Alias{width}Write": "mov", f"M22Alias{width}ReadAgain": read})
+    records = {}
+    for label, mnemonic in sites.items():
+        rva = symbols[label]
+        data, assembly = decoded[rva]
+        require(" ".join(assembly.lower().split()).startswith(mnemonic + " ") or assembly.lower() == mnemonic,
+                f"{label} disassembled to {assembly!r}, expected {mnemonic}")
+        require(image.read(rva, len(data)) == data, f"linked bytes differ at {label}")
+        records[label] = {**image.witness(rva, len(data)), "disassembly": assembly, "mnemonic": mnemonic}
+    return records
+
+
+def observe_page_cases(library, cases, sites):
+    operations = {"M22CompareExchangeDword": 0, "M22CompareExchange": 1, "M22ConditionalRead": 2}
+    protections = {"no_access": 1, "read_only": 2, "read_write": 4}
+    accesses = {0: "read", 1: "write"}
+    call = library.M22ObservePageEffect
+    call.argtypes = (ct.c_uint32, ct.c_uint32, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.POINTER(PageObservation))
+    call.restype = ct.c_bool
+    for case in cases:
+        site = case["symbol"] + "Effect"
+        initial = (SENTINEL, SENTINEL, SENTINEL)
+        result = PageObservation(Observation(*initial))
+        setup = dict(INPUT_FLAGS)
+        if case["symbol"] == "M22ConditionalRead":
+            selected = int(case["source"], 0) != 0
+            setup.update({"CF": 0, "PF": int(not selected), "ZF": int(not selected)})
+        made = call(operations[case["symbol"]], protections[case["page"]],
+                    *(int(case[key], 0) for key in ("before", "input_rax", "source")), ct.byref(result))
+        require(made, f"{case['id']} did not allocate, protect and release a private page")
+        outputs = result.instruction
+        require(result.memory_after == int(case["after"], 0), f"{case['id']} memory after instruction differs")
+        raw = {"completed": bool(result.completed), "memory_after": hex(result.memory_after),
+               "exception_code": hex(outputs.exception_code), "output_slots": output_slots(initial, outputs),
+               "pre_instruction_flags": classify_flags(outputs.pre_flags, setup)}
+        if "fault" in case:
+            rva = outputs.exception_pc - library._handle
+            access = accesses.get(result.access)
+            require(not result.completed and outputs.exception_code == 0xc0000005 and access == case["fault"] and
+                    result.fault_address and rva == sites[site]["rva"], f"{case['id']} fault did not match the effect")
+            require(outputs.value == outputs.auxiliary == outputs.flags == SENTINEL and
+                    result.fault_rax == int(case["input_rax"], 0), f"{case['id']} changed output or RAX before the fault")
+            if "fault_zf" in case:
+                require((outputs.fault_flags >> FLAGS["ZF"]) & 1 == case["fault_zf"], f"{case['id']} fault had wrong predicate")
+            raw.update({"fault_access": access, "fault_address_confirmed": True, "fault_rva": rva,
+                        "fault_context_rax": hex(result.fault_rax), "fault_context_flags": hex(outputs.fault_flags),
+                        "fault_flags": instruction_fault_flags(outputs, setup),
+                        "unwritten_output_sentinel": hex(outputs.value)})
+        else:
+            require(result.completed and not outputs.exception_code and outputs.value == int(case["result"], 0),
+                    f"{case['id']} register or completion differs: {outputs.value:#x}")
+            raw.update(snapshot(outputs, case["flags"]))
+        yield {**case, "effect_sites": [site], "observed": raw}
+
+
+def observe_native_effects(dll, map_file, disassembly, contract_file, image_type):
+    contract = json.loads(contract_file.read_text(encoding="utf-8"))
+    library = ct.WinDLL(str(dll))
+    pointer = ct.POINTER(Observation)
+    memory_pointer = ct.POINTER(ct.c_ubyte)
+    sites = witnesses(image_type(dll), map_file, disassembly, contract)
+    records = []
+    for case in [*contract["register_cases"], *shift_cases(contract["shift_inputs"])]:
+        result = Observation()
+        call = bind(library, case["symbol"], ct.c_uint64, ct.c_uint64, pointer)
+        call(*(int(value, 0) for value in case["inputs"]), ct.byref(result))
+        mask = int(case["value_mask"], 0) if "value_mask" in case else VALUE_MASK
+        require(result.value & mask == int(case["value"], 0), f"{case['id']} register value differs: {result.value:#x}")
+        records.append({**case, "effect_sites": [case["symbol"] + "Effect"], "observed": snapshot(result, case["flags"], lahf=True)})
+
+    direction = bind(library, "M22Direction", ct.c_uint32, pointer)
+    for value in contract["direction"]:
+        result = Observation()
+        direction(value, ct.byref(result))
+        checked = snapshot(result, {"DF": value})
+        require((result.auxiliary >> FLAGS["DF"]) & 1 == 0, "fixture did not restore caller DF")
+        records.append({"id": f"direction-{value}", "input": value, "observed": checked,
+                        "effect_sites": (["M22DirectionSet"] if value else []) + ["M22DirectionRestore"],
+                        "returned_flag_snapshot": hex(result.auxiliary)})
+
+    divide = bind(library, "M22ObserveDivide", ct.c_uint64, ct.c_uint64, pointer)
+    divide_site = sites["M22DivideSite"]
+    for case in contract["divide_cases"]:
+        initial = (SENTINEL, SENTINEL, 0)
+        result = Observation(*initial)
+        divide(*case["inputs"], ct.byref(result))
+        setup = {**INPUT_FLAGS, "CF": 0}
+        raw = {"quotient_slot": hex(result.value), "remainder_slot": hex(result.auxiliary),
+               "exception_code": hex(result.exception_code), "exception_pc": hex(result.exception_pc),
+               "fault_rva": None, "flags": None, "output_slots": output_slots(initial, result),
+               "pre_instruction_flags": classify_flags(result.pre_flags, setup)}
+        if "exception_code" in case:
+            require(result.exception_code == int(case["exception_code"], 0), "wrong exception for zero denominator")
+            require(result.value == result.auxiliary == SENTINEL and result.flags == 0, "zero divide completed an output write")
+            actual_rva = result.exception_pc - library._handle
+            require(actual_rva == divide_site["rva"], "fault PC differs from the linked DIV instruction")
+            raw["fault_rva"] = actual_rva
+            raw["fault_instruction"] = divide_site
+            raw["fault_flags"] = instruction_fault_flags(result, setup)
+        else:
+            require(result.exception_code == result.exception_pc == 0 and result.value == int(case["quotient"], 0) and
+                    result.auxiliary == int(case["remainder"], 0), "native division returned the wrong quotient or remainder")
+        records.append({**case, "effect_sites": ["M22DivideSite"], "observed": raw})
+
+    starting_bytes = bytes.fromhex(contract["store_bytes_before"])
+    array_type = ct.c_ubyte * len(starting_bytes)
+    for case in contract["store_cases"]:
+        memory = array_type.from_buffer_copy(starting_bytes)
+        store = bind(library, case["symbol"], memory_pointer, ct.c_uint64)
+        store(memory, int(case["value"], 0))
+        actual = bytes(memory).hex()
+        require(actual == case["bytes_after"], f"{case['symbol']} changed different bytes: {actual}")
+        records.append({**case, "effect_sites": [case["symbol"] + "Effect"],
+                        "observed": {"write_range": [1, 1 + case["width"] // 8],
+                                     "bytes_before": starting_bytes.hex(), "bytes_after": actual}})
+
+    for case in contract["alias_cases"]:
+        memory = array_type.from_buffer_copy(starting_bytes)
+        result = Observation()
+        width = case["width"]
+        symbol = f"M22Alias{width}"
+        length = width // 8
+        read_offset, write_offset = (case[key] for key in ("read_offset", "write_offset"))
+        require(0 <= read_offset <= len(memory) - length and 0 <= write_offset <= len(memory) - length, "range leaves buffer")
+        read_pointer = ct.cast(ct.byref(memory, read_offset), memory_pointer)
+        write_pointer = ct.cast(ct.byref(memory, write_offset), memory_pointer)
+        load_store = bind(library, symbol, memory_pointer, memory_pointer, ct.c_uint64, pointer)
+        load_store(read_pointer, write_pointer, int(case["write"], 0), ct.byref(result))
+        actual = bytes(memory).hex()
+        require(actual == case["bytes_after"] and result.value == int(case["first_read"], 0) and
+                result.auxiliary == int(case["next_read"], 0), f"{case['id']} memory or ordered reads differ")
+        records.append({**case, "symbol": symbol, "effect_sites": [symbol + suffix for suffix in ("Read", "Write", "ReadAgain")],
+                        "observed": {"write_minus_read": write_offset - read_offset,
+                                     "same_address": ct.addressof(read_pointer.contents) == ct.addressof(write_pointer.contents),
+                                     "read_range": [read_offset, read_offset + length], "write_range": [write_offset, write_offset + length],
+                                     "first_read": hex(result.value), "next_read": hex(result.auxiliary),
+                                     "bytes_before": starting_bytes.hex(), "bytes_after": actual}})
+
+    for case in contract["atomic_cases"]:
+        cell = ct.c_uint64(int(case["before"], 0))
+        result = Observation()
+        operands = [int(value, 0) for value in case["operands"]]
+        operation = bind(library, case["symbol"], ct.POINTER(ct.c_uint64), *([ct.c_uint64] * len(operands)), pointer)
+        operation(ct.byref(cell), *operands, ct.byref(result))
+        require(cell.value == int(case["after"], 0) and result.value == int(case["result"], 0),
+                f"native atomic memory or result differs for {case['id']}")
+        records.append({**case, "effect_sites": [case["symbol"] + "Effect"],
+                        "observed": {**snapshot(result, case["flags"]), "memory_after": hex(cell.value)}})
+
+    records.extend(observe_page_cases(library, contract["page_cases"], sites))
+    require(len({row["id"] for row in records}) == len(records), "duplicate effect observation ID")
+    return {"fixture_version": contract["version"], "loaded_base": hex(library._handle), "case_count": len(records),
+            "records": records, "instruction_sites": sites, "divide_instruction": divide_site}

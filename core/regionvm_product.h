@@ -1,9 +1,14 @@
 #ifndef REGIONVM_PRODUCT_H
 #define REGIONVM_PRODUCT_H
 
+#include "regionvm_abi_win64.h"
+#include "regionvm_interface_evidence.h"
 #include "regionvm_regions.h"
+#include "regionvm_reviewed_contracts.h"
 #include "regionvm_selection.h"
+#include "regionvm_source_ir.h"
 #include "regionvm_transaction.h"
+#include "regionvm_verify.h"
 
 #include <functional>
 #include <memory>
@@ -26,15 +31,29 @@ private:
 };
 
 struct BuildContext {
-	explicit BuildContext(const SelectionPlan &plan) : selection(plan) {}
+	BuildContext(const ProjectConfig &project_config, const SelectionPlan &plan, const std::string &directory)
+		: project(project_config), selection(plan), project_directory(directory) {}
 
+	const ProjectConfig &project;
 	const SelectionPlan &selection;
+	const std::string project_directory;
 	std::vector<EffectiveMemberSelection> frozen_members;
 	IArchitecture *source_architecture = nullptr;
 	SourceImageSnapshot source_image;
 	std::shared_ptr<SourceAnalysis> source_analysis;
 	std::shared_ptr<RegionOwnershipPlan> ownership_plan;
+	std::shared_ptr<std::vector<SourceRegionIR>> source_regions;
+	std::shared_ptr<InterfaceBindingPlan> interface_bindings;
+	std::shared_ptr<std::vector<Win64CallFrame>> call_frames;
+	std::shared_ptr<std::vector<InterfaceEvidenceMatch>> interface_evidence;
+	std::shared_ptr<std::vector<VerifiedInterfaceContract>> verified_contracts;
+	std::shared_ptr<std::vector<SourceVerification>> source_verifications;
 	bool source_analysis_complete = false;
+	bool source_lift_complete = false;
+	bool call_frames_complete = false;
+	bool interface_evidence_matched = false;
+	bool interface_contracts_verified = false;
+	const char *stage = "before-compilation";
 	ProjectError error;
 	std::function<bool(HANDLE, std::string &)> verify_staged_image;
 };

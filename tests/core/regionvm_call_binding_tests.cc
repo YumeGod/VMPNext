@@ -1,0 +1,309 @@
+#include "../../core/precompiled.h"
+#include "../../core/regionvm_call_binding.h"
+#include "../../core/regionvm_abi_win64.h"
+#include "../../core/regionvm_selection.h"
+#include "../../runtime/common.h"
+#include "../../runtime/crypto.h"
+#include "../../core/objects.h"
+#include "../../core/osutils.h"
+#include "../../core/streams.h"
+#include "../../core/files.h"
+#include "../../core/processors.h"
+#include "../../core/intel.h"
+
+#include <gtest/gtest.h>
+
+namespace {
+
+using namespace regionvm;
+
+InterfaceArgument Argument(InterfaceType type)
+{
+	InterfaceArgument argument;
+	argument.type = type;
+	return argument;
+}
+
+void Instruction(SourceAnalysis &source, uint32_t rva, const std::vector<uint8_t> &bytes)
+{
+	source.instructions[rva].rva = rva;
+	source.instructions[rva].bytes = bytes;
+}
+
+struct ImportCallFixture {
+	ImportCallFixture()
+	{
+		Instruction(source, 0x1000, {0xff, 0x15, 0xfa, 0x1f, 0, 0});
+		Instruction(source, 0x1006, {0xc3});
+		Instruction(source, 0x2000, {0xc3});
+		source.edges = {{0x1000, 0x3000, true, SourceEdgeKind::ImportCall},
+			{0x1000, 0x1006, true, SourceEdgeKind::CallContinuation}};
+		SourceImport import;
+		import.iat_rva = 0x3000;
+		import.library = "FIXTURE.dll";
+		import.name = "WriteAndReenter";
+		source.imports_by_slot.emplace(import.iat_rva, import);
+		ownership.accepted = true;
+		ownership.instructions[0x1000].region_id = "order";
+		ownership.instructions[0x1006].region_id = "order";
+		ownership.instructions[0x2000].region_id = "order";
+		RegionControlEdge edge;
+		edge.source = source.edges[0];
+		edge.kind = RegionEdgeKind::ExternalCall;
+		edge.source_region = "order";
+		ownership.edges.push_back(edge);
+		Region region;
+		region.id = "order";
+		project.regions.push_back(region);
+		CallDescriptor descriptor;
+		descriptor.id = "write";
+		descriptor.signature.returns = InterfaceType::I32;
+		descriptor.signature.arguments = {Argument(InterfaceType::I32)};
+		descriptor.target.kind = ExternalTargetKind::ImportName;
+		descriptor.target.dll = "fixture";
+		descriptor.target.name = import.name;
+		project.interfaces.calls.push_back(descriptor);
+	}
+	ProjectConfig project;
+	SelectionPlan selection;
+	SourceAnalysis source;
+	RegionOwnershipPlan ownership;
+	InterfaceBindingPlan plan;
+	ProjectError error;
+	bool Bind() { return BindRegionInterfaces(project, selection, source, ownership, plan, error); }
+};
+
+TEST(RegionVMCallBindingTest, NormalizesShadowSpaceStackAndDuplicateVariadicVectorArguments)
+{
+	InterfaceSignature signature;
+	signature.var_args = true;
+	signature.fixed_count = 1;
+	signature.returns = InterfaceType::Pointer;
+	signature.sret_bytes = 24;
+	signature.arguments = {Argument(InterfaceType::U32)};
+	CallSite site;
+	site.arguments = {Argument(InterfaceType::U32), Argument(InterfaceType::F64),
+		Argument(InterfaceType::U64), Argument(InterfaceType::I32), Argument(InterfaceType::Pointer)};
+	Win64CallShape shape;
+	ProjectError error;
+	ASSERT_TRUE(NormalizeWin64Signature(signature, &site, shape, error)) << error.reason;
+	EXPECT_EQ(48u, shape.outgoing_bytes);
+	EXPECT_EQ(24u, shape.return_buffer_bytes);
+	EXPECT_EQ(64u, shape.return_width);
+	ASSERT_EQ(6u, shape.arguments.size());
+	EXPECT_TRUE(shape.arguments[0].hidden_return_buffer);
+	EXPECT_EQ(1u, shape.arguments[1].register_index);
+	EXPECT_EQ(Win64ArgumentLocation::VectorRegister, shape.arguments[2].location);
+	EXPECT_EQ(2u, shape.arguments[2].register_index);
+	EXPECT_TRUE(shape.arguments[2].duplicate_to_integer_register);
+	EXPECT_EQ(Win64ArgumentLocation::StackSlot, shape.arguments[4].location);
+	EXPECT_EQ(32u, shape.arguments[4].stack_offset);
+	EXPECT_EQ(40u, shape.arguments[5].stack_offset);
+	site.arguments[2] = Argument(InterfaceType::F32);
+	EXPECT_FALSE(NormalizeWin64Signature(signature, &site, shape, error));
+	EXPECT_EQ("unsupported-call-shape", error.reason);
+}
+
+TEST(RegionVMCallBindingTest, UsesExactOriginalImportSlotAndCaseSensitiveName)
+{
+	ImportCallFixture fixture;
+	ASSERT_TRUE(fixture.Bind()) << fixture.error.reason;
+	ASSERT_EQ(1u, fixture.plan.sites.size());
+	const BoundCallSite &site = fixture.plan.sites.front();
+	EXPECT_TRUE(site.has_continuation);
+	EXPECT_EQ(0x1006u, site.continuation_rva);
+	ASSERT_EQ(1u, site.targets.size());
+	EXPECT_EQ(CallTransport::ImportSlot, site.targets.front().transport);
+	EXPECT_EQ(0x3000u, site.targets.front().import.iat_rva);
+	EXPECT_EQ(32u, site.targets.front().shape.arguments.front().width);
+	fixture.project.interfaces.calls.front().target.name = "writeAndReenter";
+	EXPECT_FALSE(fixture.Bind());
+	EXPECT_EQ("missing-external-call-descriptor", fixture.error.reason);
+	fixture.project.interfaces.calls.front().target.kind = ExternalTargetKind::ImportOrdinal;
+	fixture.project.interfaces.calls.front().target.ordinal = 83;
+	fixture.source.imports_by_slot.at(0x3000).by_ordinal = true;
+	fixture.source.imports_by_slot.at(0x3000).ordinal = 83;
+	fixture.source.imports_by_slot.at(0x3000).name.clear();
+	ASSERT_TRUE(fixture.Bind()) << fixture.error.reason;
+	EXPECT_EQ(83u, fixture.plan.sites.front().targets.front().import.ordinal);
+}
+
+TEST(RegionVMCallBindingTest, UsesAnOriginalSingleJumpThunkAndRejectsUnknownSlots)
+{
+	ImportCallFixture fixture;
+	Instruction(fixture.source, 0x1000, {0xe8, 0xfb, 0x00, 0x00, 0x00});
+	Instruction(fixture.source, 0x1005, {0xc3});
+	Instruction(fixture.source, 0x1100, {0xff, 0x25, 0xfa, 0x1e, 0, 0});
+	fixture.source.edges = {{0x1000, 0x1100, true, SourceEdgeKind::DirectCall},
+		{0x1000, 0x1005, true, SourceEdgeKind::CallContinuation},
+		{0x1100, 0x3000, true, SourceEdgeKind::ImportJump}};
+	fixture.ownership.edges[0].source = fixture.source.edges[0];
+	ASSERT_TRUE(fixture.Bind()) << fixture.error.reason;
+	ASSERT_EQ(1u, fixture.plan.sites.size());
+	EXPECT_EQ(CallTransport::ImportThunk, fixture.plan.sites.front().targets.front().transport);
+	EXPECT_EQ(0x1100u, fixture.plan.sites.front().targets.front().edge_target_rva);
+	fixture.source.imports_by_slot.clear();
+	EXPECT_FALSE(fixture.Bind());
+	EXPECT_EQ("unproved-external-call-target", fixture.error.reason);
+}
+
+TEST(RegionVMCallBindingTest, DisallowsClassifyingOwnedBytesAsExternalAndRequiresPublicCallback)
+{
+	ImportCallFixture fixture;
+	CallDescriptor false_external;
+	false_external.id = "false-external";
+	false_external.target.kind = ExternalTargetKind::Rva;
+	false_external.target.rva = 0x1002;
+	fixture.project.interfaces.calls.push_back(false_external);
+	EXPECT_FALSE(fixture.Bind());
+	EXPECT_EQ("external-target-owned-by-region", fixture.error.reason);
+	fixture.project.interfaces.calls.pop_back();
+	SelectedMember member;
+	member.region_id = "order";
+	member.rva = 0x2000;
+	fixture.selection.members.push_back(member);
+	CallbackDescriptor callback;
+	callback.id = "callback";
+	callback.region = "order";
+	callback.entry.rva = 0x2000;
+	callback.lifetime = CallbackLifetime::Unknown;
+	fixture.project.interfaces.callbacks.push_back(callback);
+	EXPECT_FALSE(fixture.Bind());
+	EXPECT_EQ("unproved-callback-entry", fixture.error.reason);
+	RegionEntry entry;
+	entry.rva = 0x2000;
+	entry.region_id = "order";
+	fixture.ownership.public_entries.push_back(entry);
+	ASSERT_TRUE(fixture.Bind()) << fixture.error.reason;
+	ASSERT_EQ(1u, fixture.plan.callbacks.size());
+	EXPECT_EQ(CallbackLifetime::Unknown, fixture.plan.callbacks.front().lifetime);
+}
+
+SourceOperand Register(uint8_t reg, uint16_t width)
+{
+	SourceOperand operand;
+	operand.native_kind = otRegistr;
+	operand.reg = reg;
+	operand.width = width;
+	return operand;
+}
+
+SourceOperand Immediate(uint64_t value)
+{
+	SourceOperand operand;
+	operand.native_kind = otValue;
+	operand.value = value;
+	return operand;
+}
+
+SourceOperand StackAddress(uint64_t offset)
+{
+	SourceOperand operand;
+	operand.native_kind = otMemory | otBaseRegistr | otValue;
+	operand.base_reg = regESP;
+	operand.address_width = 64;
+	operand.value = offset;
+	return operand;
+}
+
+struct FrameFixture : ImportCallFixture {
+	FrameFixture()
+	{
+		source.instructions.clear();
+		source.edges.clear();
+		ownership.instructions.clear();
+		ownership.edges.clear();
+		Original(0x1100, {0x48, 0x83, 0xec, 0x48}, cmSub, Register(regESP, 64), Immediate(0x48));
+		Original(0x1104, {0x48, 0x8d, 0x4c, 0x24, 0x30}, cmLea, Register(regECX, 64), StackAddress(0x30));
+		Original(0x1109, {0x48, 0x8d, 0x54, 0x24, 0x32}, cmLea, Register(regEDX, 64), StackAddress(0x32));
+		Original(0x110e, {0x41, 0xb8, 0x2a, 0, 0, 0}, cmMov, Register(regR8, 32), Immediate(42));
+		Original(0x1114, {0xff, 0x15, 0xe6, 0x1e, 0, 0}, cmCall, SourceOperand(), SourceOperand());
+		Original(0x111a, {0xc3}, cmRet, SourceOperand(), SourceOperand());
+		Control(0x1100, 0x1104, SourceEdgeKind::Fallthrough, RegionEdgeKind::PrivateControl);
+		Control(0x1104, 0x1109, SourceEdgeKind::Fallthrough, RegionEdgeKind::PrivateControl);
+		Control(0x1109, 0x110e, SourceEdgeKind::Fallthrough, RegionEdgeKind::PrivateControl);
+		Control(0x110e, 0x1114, SourceEdgeKind::Fallthrough, RegionEdgeKind::PrivateControl);
+		Control(0x1114, 0x3000, SourceEdgeKind::ImportCall, RegionEdgeKind::ExternalCall);
+		Control(0x1114, 0x111a, SourceEdgeKind::CallContinuation, RegionEdgeKind::PrivateControl);
+		SelectedMember member;
+		member.rva = 0x1100;
+		member.region_id = "order";
+		selection.members.push_back(member);
+		SourceRoot root;
+		root.rva = 0x1100;
+		root.kind = SourceRootKind::Member;
+		root.function_entry = true;
+		source.roots.push_back(root);
+		InterfaceArgument left = Argument(InterfaceType::Pointer);
+		left.bytes = 4;
+		left.relocatable_sync_borrow = true;
+		InterfaceArgument right = left;
+		right.bytes = 2;
+		project.interfaces.calls.front().signature.arguments = {left, right, Argument(InterfaceType::I32)};
+	}
+	void Original(uint32_t rva, const std::vector<uint8_t> &bytes, IntelCommandType opcode, const SourceOperand &first, const SourceOperand &second)
+	{
+		Instruction(source, rva, bytes);
+		source.instructions[rva].opcode = opcode;
+		source.instructions[rva].operands[0] = first;
+		source.instructions[rva].operands[1] = second;
+		ownership.instructions[rva].region_id = "order";
+	}
+	void Control(uint32_t from, uint32_t target, SourceEdgeKind kind, RegionEdgeKind role)
+	{
+		source.edges.push_back({from, target, true, kind});
+		RegionControlEdge edge;
+		edge.kind = role;
+		edge.source = source.edges.back();
+		edge.source_region = "order";
+		ownership.edges.push_back(edge);
+	}
+	bool Prove()
+	{
+		return Bind() && ProveWin64CallFrames(project, selection, source, ownership, plan, frames, error);
+	}
+	std::vector<Win64CallFrame> frames;
+};
+
+TEST(RegionVMCallBindingTest, ProvesOriginalFrameAndFindsOverlappingLocalAddresses)
+{
+	FrameFixture fixture;
+	ASSERT_TRUE(fixture.Prove()) << fixture.error.reason << ' ' << fixture.error.detail;
+	ASSERT_EQ(1u, fixture.frames.size());
+	const Win64CallFrame &frame = fixture.frames.front();
+	EXPECT_EQ(-72, frame.stack_offset);
+	EXPECT_EQ((std::vector<uint32_t>{0x1100, 0x1104, 0x1109, 0x110e}), frame.original_path);
+	ASSERT_EQ(3u, frame.arguments.size());
+	EXPECT_EQ(Win64ValueOrigin::SourceStackAddress, frame.arguments[0].origin);
+	EXPECT_EQ(-24, frame.arguments[0].source_stack_offset);
+	EXPECT_EQ(4u, frame.arguments[0].source_stack_extent);
+	EXPECT_EQ(-22, frame.arguments[1].source_stack_offset);
+	EXPECT_EQ(2u, frame.arguments[1].source_stack_extent);
+	EXPECT_EQ(32u, frame.arguments[2].machine_write_width);
+}
+
+TEST(RegionVMCallBindingTest, RejectsNarrowingMissingBorrowOutgoingAliasAndUnknownStack)
+{
+	FrameFixture fixture;
+	auto &arguments = fixture.project.interfaces.calls.front().signature.arguments;
+	arguments.back().type = InterfaceType::I16;
+	EXPECT_FALSE(fixture.Prove());
+	EXPECT_EQ("unproved-call-argument-width", fixture.error.reason);
+	arguments.back().type = InterfaceType::I32;
+	arguments[0].relocatable_sync_borrow = false;
+	EXPECT_FALSE(fixture.Prove());
+	EXPECT_EQ("unknown-stack-borrow-contract", fixture.error.reason);
+	arguments[0].relocatable_sync_borrow = true;
+	fixture.source.instructions.at(0x1104).operands[1] = StackAddress(0x18);
+	fixture.source.instructions.at(0x1104).bytes.back() = 0x18;
+	EXPECT_FALSE(fixture.Prove());
+	EXPECT_EQ("stack-outgoing-alias", fixture.error.reason);
+	fixture.source.instructions.at(0x1104).operands[1] = StackAddress(0x30);
+	fixture.source.instructions.at(0x1104).bytes.back() = 0x30;
+	fixture.source.instructions.at(0x1100).operands[1] = Immediate(0x40);
+	fixture.source.instructions.at(0x1100).bytes.back() = 0x40;
+	EXPECT_FALSE(fixture.Prove());
+	EXPECT_EQ("invalid-win64-outgoing-frame", fixture.error.reason);
+}
+
+} // namespace

@@ -30,13 +30,25 @@
     <ClCompile Include="..\core\processors.cc">
       <Filter>src</Filter>
     </ClCompile>
+    <ClCompile Include="..\core\regionvm_abi_win64.cc">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\core\regionvm_call_binding.cc">
+      <Filter>src</Filter>
+    </ClCompile>
     <ClCompile Include="..\core\regionvm_config.cc">
       <Filter>src</Filter>
     </ClCompile>
     <ClCompile Include="..\core\regionvm_interfaces.cc">
       <Filter>src</Filter>
     </ClCompile>
+    <ClCompile Include="..\core\regionvm_pdb_signature.cc">
+      <Filter>src</Filter>
+    </ClCompile>
     <ClCompile Include="..\core\regionvm_frontend.cc">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\core\regionvm_interface_evidence.cc">
       <Filter>src</Filter>
     </ClCompile>
     <ClCompile Include="..\core\regionvm_product.cc">
@@ -45,7 +57,13 @@
     <ClCompile Include="..\core\regionvm_project_xml.cc">
       <Filter>src</Filter>
     </ClCompile>
+    <ClCompile Include="..\core\regionvm_reference.cc">
+      <Filter>src</Filter>
+    </ClCompile>
     <ClCompile Include="..\core\regionvm_report.cc">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\core\regionvm_reviewed_contracts.cc">
       <Filter>src</Filter>
     </ClCompile>
     <ClCompile Include="..\core\regionvm_regions.cc">
@@ -54,7 +72,13 @@
     <ClCompile Include="..\core\regionvm_selection.cc">
       <Filter>src</Filter>
     </ClCompile>
+    <ClCompile Include="..\core\regionvm_source_ir.cc">
+      <Filter>src</Filter>
+    </ClCompile>
     <ClCompile Include="..\core\regionvm_transaction.cc">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\core\regionvm_verify.cc">
       <Filter>src</Filter>
     </ClCompile>
     <ClCompile Include="..\core\streams.cc">
@@ -122,13 +146,25 @@
     <ClInclude Include="..\core\processors.h">
       <Filter>src</Filter>
     </ClInclude>
+    <ClInclude Include="..\core\regionvm_abi_win64.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="..\core\regionvm_call_binding.h">
+      <Filter>src</Filter>
+    </ClInclude>
     <ClInclude Include="..\core\regionvm_config.h">
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="..\core\regionvm_interfaces.h">
       <Filter>src</Filter>
     </ClInclude>
+    <ClInclude Include="..\core\regionvm_pdb_signature.h">
+      <Filter>src</Filter>
+    </ClInclude>
     <ClInclude Include="..\core\regionvm_frontend.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="..\core\regionvm_interface_evidence.h">
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="..\core\regionvm_product.h">
@@ -137,7 +173,13 @@
     <ClInclude Include="..\core\regionvm_project_xml.h">
       <Filter>src</Filter>
     </ClInclude>
+    <ClInclude Include="..\core\regionvm_reference.h">
+      <Filter>src</Filter>
+    </ClInclude>
     <ClInclude Include="..\core\regionvm_report.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="..\core\regionvm_reviewed_contracts.h">
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="..\core\regionvm_regions.h">
@@ -146,7 +188,13 @@
     <ClInclude Include="..\core\regionvm_selection.h">
       <Filter>src</Filter>
     </ClInclude>
+    <ClInclude Include="..\core\regionvm_source_ir.h">
+      <Filter>src</Filter>
+    </ClInclude>
     <ClInclude Include="..\core\regionvm_transaction.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="..\core\regionvm_verify.h">
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="..\core\objects.h">

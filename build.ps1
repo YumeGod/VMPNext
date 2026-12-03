@@ -4,6 +4,7 @@ param(
     [string] $Target = 'Console',
     [string] $LibffiDirectory,
     [string] $DeployDirectory,
+    [string] $RegionVMSolver,
     [string] $PlatformToolset = 'v145',
     [ValidateSet('Release', 'Debug')]
     [string] $Configuration = 'Release'
@@ -59,12 +60,24 @@ if ($isDebug -and $hasLocalLicense) {
     Copy-Item -LiteralPath $licenseSource -Destination $binDirectory -Force
 }
 if ($Target -eq 'Test') {
-    Invoke-BuildTool 'python' @(
+    $testArguments = @(
         (Join-Path $PSScriptRoot 'tests\run_tests.py'),
         (Join-Path $binDirectory 'VMProtectCon.exe'),
         (Join-Path $binDirectory 'unit-tests.exe'),
         (Join-Path $binDirectory 'win_runtime.Tests.exe')
     )
+    if ($isDebug) {
+        $testArguments += @(
+            '--regionvm-msbuild', $msbuild,
+            '--regionvm-vsdevcmd', (Join-Path $vs 'Common7\Tools\VsDevCmd.bat'),
+            '--regionvm-libffi', $LibffiDirectory,
+            '--regionvm-toolset', $PlatformToolset
+        )
+        if ($RegionVMSolver) {
+            $testArguments += @('--regionvm-solver', $RegionVMSolver)
+        }
+    }
+    Invoke-BuildTool 'python' $testArguments
     return
 }
 

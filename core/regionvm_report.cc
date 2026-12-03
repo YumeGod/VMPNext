@@ -5,7 +5,12 @@
 #include "objects.h"
 #include "osutils.h"
 #include "streams.h"
+#include "regionvm_abi_win64.h"
+#include "regionvm_interface_evidence.h"
 #include "regionvm_regions.h"
+#include "regionvm_reviewed_contracts.h"
+#include "regionvm_source_ir.h"
+#include "regionvm_verify.h"
 
 #include <bcrypt.h>
 #include <sddl.h>
@@ -173,6 +178,8 @@ std::string EvidenceJson(const BuildResult &result, const std::string &id)
 		",\n  \"output_sha256\": " + StringValue(result.output_sha256) +
 		",\n  \"product_pe_sha256\": " + StringValue(result.output_sha256) +
 		",\n  \"source_analysis_file\": " + (result.source_analysis ? "\"source-analysis.json\"" : "null") +
+		",\n  \"source_lift_file\": " + (result.source_regions ? "\"source-lift.json\"" : "null") +
+		",\n  \"call_binding_file\": " + (result.interface_bindings ? "\"call-binding.json\"" : "null") +
 		",\n  \"observed_hooks\": [";
 	const char *separator = "";
 	for (const auto &hook : result.observed_hooks) {
@@ -330,6 +337,18 @@ std::string SourceOwnershipJson(const BuildResult &result, const std::string &id
 			text += "[]";
 		else
 			AppendRvas(text, owner->second.member_rvas);
+		if (owner != plan.instructions.end()) {
+			text += ",\"prefix\":" + std::to_string(instruction.prefix) + ",\"segment\":" + std::to_string(instruction.segment) +
+				",\"options\":" + std::to_string(instruction.options) + ",\"operands\":";
+			AppendArray(text, instruction.operands, [](std::string &output, const SourceOperand &operand) {
+				output += "{\"kind\":" + std::to_string(operand.native_kind) + ",\"width\":" + std::to_string(operand.width) +
+					",\"address_width\":" + std::to_string(operand.address_width) + ",\"value_width\":" + std::to_string(operand.value_width) +
+					",\"reg\":" + std::to_string(operand.reg) + ",\"base_reg\":" + std::to_string(operand.base_reg) +
+					",\"scale_shift\":" + std::to_string(operand.scale_shift) + ",\"value\":" + JsonString(std::to_string(operand.value)) +
+					",\"absolute\":" + (operand.has_absolute_address ? "true" : "false") +
+					",\"relocated\":" + (operand.has_relocation ? "true" : "false") + "}";
+			});
+		}
 		text += '}';
 	});
 	json += ",\n  \"roots\":";
@@ -391,6 +410,383 @@ std::string SourceOwnershipJson(const BuildResult &result, const std::string &id
 			",\"conflicting_rva\":" + (diagnostic.has_conflicting_rva ? std::to_string(diagnostic.conflicting_rva) : "null") +
 			",\"reason\":" + SourceText(diagnostic.reason) + ",\"detail\":" + SourceText(diagnostic.detail) + "}";
 	});
+	json += "\n}\n";
+	return json;
+}
+
+template <typename Tag>
+std::string SourceIdJson(SourceId<Tag> id)
+{
+	return id.valid() ? std::to_string(id.index) : "null";
+}
+
+template <typename Items>
+void AppendSourceIds(std::string &json, const Items &items)
+{
+	AppendArray(json, items, [](std::string &text, typename Items::value_type item) { text += SourceIdJson(item); });
+}
+
+void AppendSourceState(std::string &json, const SourceState &state)
+{
+	json += "{\"registers\":";
+	AppendSourceIds(json, state.registers);
+	json += ",\"flags\":";
+	AppendSourceIds(json, state.flags);
+	json += ",\"rflags_rest\":" + SourceIdJson(state.rflags_rest) + ",\"token\":" + SourceIdJson(state.token) + "}";
+}
+
+const char *SourceEffectName(SourceEffectKind kind)
+{
+	switch (kind) {
+	case SourceEffectKind::Load: return "load";
+	case SourceEffectKind::Store: return "store";
+	case SourceEffectKind::AtomicExchange: return "atomic-exchange";
+	case SourceEffectKind::AtomicAdd: return "atomic-add";
+	case SourceEffectKind::AtomicCompareExchange: return "atomic-compare-exchange";
+	case SourceEffectKind::Fence: return "fence";
+	case SourceEffectKind::IntegerDivide: return "integer-divide";
+	case SourceEffectKind::UnboundCall: return "unbound-call";
+	}
+	return "unknown";
+}
+
+void AppendSourceEffect(std::string &json, const SourceEffect &effect)
+{
+	json += "{\"id\":" + SourceIdJson(effect.id) + ",\"kind\":" + JsonString(SourceEffectName(effect.kind)) +
+		",\"rva\":" + std::to_string(effect.origin.instruction_rva) + ",\"substep\":" + std::to_string(effect.origin.substep) +
+		",\"unwind_rva\":" + (effect.origin.unwind_rva ? std::to_string(effect.origin.unwind_rva) : "null") +
+		",\"block\":" + SourceIdJson(effect.point.block) + ",\"position\":" + std::to_string(effect.point.position) +
+		",\"address\":" + SourceIdJson(effect.address) + ",\"input_token\":" + SourceIdJson(effect.input_token) +
+		",\"width\":" + std::to_string(effect.contract.width) + ",\"required_alignment\":" + std::to_string(effect.contract.required_alignment) +
+		",\"ordering\":" + std::to_string(static_cast<unsigned>(effect.contract.order)) +
+		",\"reads_memory\":" + (effect.contract.reads_memory ? "true" : "false") +
+		",\"writes_memory\":" + (effect.contract.writes_memory ? "true" : "false") +
+		",\"requires_write_access\":" + (effect.contract.requires_write_access ? "true" : "false") +
+		",\"conditional_byte_replacement\":" + (effect.contract.conditional_byte_replacement ? "true" : "false") +
+		",\"may_fault\":" + (effect.contract.may_fault ? "true" : "false") +
+		",\"fault_kind\":" + std::to_string(static_cast<unsigned>(effect.contract.fault)) +
+		",\"may_reenter\":" + (effect.contract.may_reenter ? "true" : "false") +
+		",\"native_binding_rva\":" + (effect.kind == SourceEffectKind::UnboundCall ? std::to_string(effect.binding_rva) : "null") +
+		",\"native_binding_is_iat\":" + (effect.kind == SourceEffectKind::UnboundCall ? (effect.binding_is_iat ? "true" : "false") : "null") +
+		",\"arguments\":";
+	AppendSourceIds(json, effect.arguments);
+	json += ",\"outcomes\":";
+	AppendArray(json, effect.outcomes, [](std::string &text, const SourceEffectOutcome &outcome) {
+		text += "{\"kind\":" + std::to_string(static_cast<unsigned>(outcome.kind)) + ",\"token\":" + SourceIdJson(outcome.token) +
+			",\"condition\":" + SourceIdJson(outcome.condition) + ",\"edge\":" + SourceIdJson(outcome.edge) + ",\"results\":";
+		AppendSourceIds(text, outcome.results);
+		text += '}';
+	});
+	json += '}';
+}
+
+std::string SourceLiftJson(const BuildResult &result, const std::string &id)
+{
+	const size_t instruction_count = result.ownership_plan ? result.ownership_plan->instructions.size() : 0;
+	std::map<uint32_t, bool> lifted_instructions;
+	size_t unbound_count = 0;
+	for (const SourceRegionIR &region : *result.source_regions) {
+		for (const SourceBlock &block : region.blocks) {
+			const auto entry = lifted_instructions.emplace(block.origin.instruction_rva, true);
+			entry.first->second = entry.first->second && block.output.token.valid();
+		}
+		unbound_count += std::count_if(region.effects.begin(), region.effects.end(), [](const SourceEffect &effect) { return effect.kind == SourceEffectKind::UnboundCall; });
+	}
+	const size_t lifted_count = std::count_if(lifted_instructions.begin(), lifted_instructions.end(), [](const std::pair<const uint32_t, bool> &entry) { return entry.second; });
+	std::string json = "{\n  \"schema_version\":1,\n  \"scope\":\"build\",\n  \"schema_kind\":\"regionvm-source-lift\",\n  \"run_id\":" + JsonString(id) +
+		",\n  \"input_sha256\":" + StringValue(result.input_sha256) + ",\n  \"complete\":" + (result.source_lift_complete ? "true" : "false") +
+		",\n  \"owned_instruction_count\":" + std::to_string(instruction_count) +
+		",\n  \"lifted_instruction_count\":" + std::to_string(lifted_count) +
+		",\n  \"unbound_external_effect_count\":" + std::to_string(unbound_count) + ",\n  \"regions\":";
+	AppendArray(json, *result.source_regions, [](std::string &text, const SourceRegionIR &region) {
+		text += "{\"id\":" + StringValue(region.region_id) + ",\"blocks\":";
+		AppendArray(text, region.blocks, [](std::string &entry, const SourceBlock &block) {
+			entry += "{\"id\":" + SourceIdJson(block.id) + ",\"rva\":" + std::to_string(block.origin.instruction_rva) +
+				",\"substep\":" + std::to_string(block.origin.substep) +
+				",\"unwind_rva\":" + (block.origin.unwind_rva ? std::to_string(block.origin.unwind_rva) : "null") + ",\"member_rvas\":";
+			AppendRvas(entry, block.origin.member_rvas);
+			entry += ",\"input\":";
+			AppendSourceState(entry, block.input);
+			entry += ",\"output\":";
+			AppendSourceState(entry, block.output);
+			entry += ",\"values\":";
+			AppendSourceIds(entry, block.values);
+			entry += ",\"phis\":";
+			AppendArray(entry, block.phis, [](std::string &text, const SourcePhi &phi) {
+				text += "{\"id\":" + SourceIdJson(phi.value) + ",\"incoming\":";
+				AppendArray(text, phi.incoming, [](std::string &item, const SourcePhiInput &incoming) {
+					item += "{\"edge\":" + SourceIdJson(incoming.edge) + ",\"value\":" + SourceIdJson(incoming.value) + "}";
+				});
+				text += '}';
+			});
+			entry += ",\"effects\":";
+			AppendSourceIds(entry, block.effects);
+			entry += ",\"outgoing\":";
+			AppendSourceIds(entry, block.outgoing);
+			entry += '}';
+		});
+		text += ",\"values\":";
+		AppendArray(text, region.values, [](std::string &entry, const SourceValue &value) {
+			entry += "{\"kind\":" + std::to_string(static_cast<unsigned>(value.kind)) + ",\"bits\":" + std::to_string(value.bits) +
+				",\"operation\":" + std::to_string(static_cast<unsigned>(value.operation)) + ",\"immediate\":" + JsonString(std::to_string(value.immediate)) +
+				",\"block\":" + SourceIdJson(value.point.block) + ",\"position\":" + std::to_string(value.point.position) + ",\"operands\":";
+			AppendSourceIds(entry, value.operands);
+			entry += '}';
+		});
+		text += ",\"edges\":";
+		AppendArray(text, region.edges, [](std::string &entry, const SourceEdge &edge) {
+			entry += "{\"id\":" + SourceIdJson(edge.id) + ",\"role\":" + std::to_string(static_cast<unsigned>(edge.role)) +
+				",\"from_block\":" + SourceIdJson(edge.from.block) + ",\"from_position\":" + std::to_string(edge.from.position) +
+				",\"to_block\":" + SourceIdJson(edge.to.block) + ",\"to_exit\":" + SourceIdJson(edge.to.exit) +
+				",\"to_position\":" + std::to_string(edge.to.position) + ",\"guard\":" + SourceIdJson(edge.guard) +
+				",\"effect\":" + SourceIdJson(edge.effect) + "}";
+		});
+		text += ",\"effects\":";
+		AppendArray(text, region.effects, AppendSourceEffect);
+		text += ",\"entries\":";
+		AppendArray(text, region.entries, [](std::string &entry, const SourceEntry &root) {
+			entry += "{\"rva\":" + std::to_string(root.rva) + ",\"edge\":" + SourceIdJson(root.edge) + ",\"state\":";
+			AppendSourceState(entry, root.state);
+			entry += '}';
+		});
+		text += ",\"exits\":";
+		AppendArray(text, region.exits, [](std::string &entry, const SourceExit &exit) {
+			entry += "{\"rva\":" + std::to_string(exit.origin.instruction_rva) + ",\"kind\":" + std::to_string(static_cast<unsigned>(exit.kind)) +
+				",\"unwind_rva\":" + (exit.origin.unwind_rva ? std::to_string(exit.origin.unwind_rva) : "null") +
+				",\"substep\":" + std::to_string(exit.origin.substep) +
+				",\"destination\":" + SourceIdJson(exit.destination) + ",\"state\":";
+			AppendSourceState(entry, exit.state);
+			entry += '}';
+		});
+		text += ",\"diagnostics\":";
+		AppendArray(text, region.diagnostics, [](std::string &entry, const SourceDiagnostic &issue) {
+			entry += "{\"rva\":" + (issue.has_source_rva ? std::to_string(issue.source_rva) : "null") +
+				",\"reason\":" + SourceText(issue.reason) + ",\"detail\":" + SourceText(issue.detail) + "}";
+		});
+		text += '}';
+	});
+	json += ",\n  \"structural_verification\":";
+	if (result.source_verifications) {
+		size_t region_index = 0;
+		AppendArray(json, *result.source_verifications, [&](std::string &text, const SourceVerification &verification) {
+			const char *status = verification.status == SourceVerificationStatus::VerifiedStructure ? "verified-structure" :
+				(verification.status == SourceVerificationStatus::UnresolvedBoundary ? "unresolved-boundary" : "invalid-structure");
+			text += "{\"region\":" + StringValue(result.source_regions->at(region_index++).region_id) +
+				",\"scope\":\"original-ssa-and-control-flow\",\"status\":" + JsonString(status) +
+				",\"rva\":" + (verification.rva ? std::to_string(verification.rva) : "null") +
+				",\"reason\":" + StringValue(verification.reason) + ",\"detail\":" + StringValue(verification.detail) +
+				",\"checked_blocks\":" + std::to_string(verification.checked_blocks) +
+				",\"checked_edges\":" + std::to_string(verification.checked_edges) +
+				",\"checked_effects\":" + std::to_string(verification.checked_effects) + "}";
+		});
+	} else {
+		json += "null";
+	}
+	json += "\n}\n";
+	return json;
+}
+
+const char *CallTransportName(CallTransport transport)
+{
+	switch (transport) {
+	case CallTransport::ImageRva: return "image-rva";
+	case CallTransport::ImportSlot: return "iat-slot";
+	case CallTransport::ImportThunk: return "iat-thunk";
+	}
+	return "unknown";
+}
+
+const char *ArgumentLocationName(Win64ArgumentLocation location)
+{
+	switch (location) {
+	case Win64ArgumentLocation::IntegerRegister: return "integer-register";
+	case Win64ArgumentLocation::VectorRegister: return "vector-register";
+	case Win64ArgumentLocation::StackSlot: return "stack-slot";
+	}
+	return "unknown";
+}
+
+const char *InterfaceTypeName(InterfaceType type)
+{
+	switch (type) {
+	case InterfaceType::Void: return "void";
+	case InterfaceType::I8: return "i8";
+	case InterfaceType::U8: return "u8";
+	case InterfaceType::I16: return "i16";
+	case InterfaceType::U16: return "u16";
+	case InterfaceType::I32: return "i32";
+	case InterfaceType::U32: return "u32";
+	case InterfaceType::I64: return "i64";
+	case InterfaceType::U64: return "u64";
+	case InterfaceType::F32: return "f32";
+	case InterfaceType::F64: return "f64";
+	case InterfaceType::Pointer: return "ptr";
+	case InterfaceType::FunctionPointer: return "fnptr";
+	}
+	return "unknown";
+}
+
+const char *FrameValueOriginName(Win64ValueOrigin origin)
+{
+	switch (origin) {
+	case Win64ValueOrigin::RegisterValue: return "register-value";
+	case Win64ValueOrigin::IncomingRegister: return "incoming-register";
+	case Win64ValueOrigin::SourceStackAddress: return "source-stack-address";
+	case Win64ValueOrigin::PublicCodeAddress: return "public-code-address";
+	}
+	return "unknown";
+}
+
+void AppendCallShape(std::string &json, const Win64CallShape &shape)
+{
+	json += "{\"abi\":\"win64\",\"return_type\":" + std::to_string(static_cast<unsigned>(shape.returns)) +
+		",\"return_width\":" + std::to_string(shape.return_width) + ",\"outgoing_bytes\":" + std::to_string(shape.outgoing_bytes) +
+		",\"return_buffer_bytes\":" + std::to_string(shape.return_buffer_bytes) + ",\"variadic\":" + (shape.variadic ? "true" : "false") +
+		",\"arguments\":";
+	AppendArray(json, shape.arguments, [](std::string &text, const Win64Argument &argument) {
+		const bool on_stack = argument.location == Win64ArgumentLocation::StackSlot;
+		text += "{\"type\":" + std::to_string(static_cast<unsigned>(argument.type)) + ",\"width\":" + std::to_string(argument.width) +
+			",\"location\":" + JsonString(ArgumentLocationName(argument.location)) +
+			",\"register_index\":" + (on_stack ? "null" : std::to_string(argument.register_index)) +
+			",\"stack_offset\":" + (on_stack ? std::to_string(argument.stack_offset) : "null") +
+			",\"duplicate_integer_register\":" + (argument.duplicate_to_integer_register ? "true" : "false") +
+			",\"hidden_return_buffer\":" + (argument.hidden_return_buffer ? "true" : "false") + "}";
+	});
+	json += '}';
+}
+
+void AppendCallFrame(std::string &json, const Win64CallFrame &frame)
+{
+	json += "{\"entry_rva\":" + std::to_string(frame.entry_rva) + ",\"call_rva\":" + std::to_string(frame.call_rva) +
+		",\"descriptor_id\":" + StringValue(frame.descriptor_id) + ",\"rsp_offset_from_entry\":" + std::to_string(frame.stack_offset) +
+		",\"original_path_rvas\":";
+	AppendRvas(json, frame.original_path);
+	json += ",\"arguments\":";
+	AppendArray(json, frame.arguments, [&frame](std::string &text, const Win64ArgumentWitness &argument) {
+		const bool stack = argument.origin == Win64ValueOrigin::SourceStackAddress;
+		text += "{\"origin\":" + JsonString(FrameValueOriginName(argument.origin)) +
+			",\"definition_rva\":" + (argument.machine_write_width ? std::to_string(argument.definition_rva) : "null") +
+			",\"machine_write_width\":" + (argument.machine_write_width ? std::to_string(argument.machine_write_width) : "null") +
+			",\"object_offset_from_entry_rsp\":" + (stack ? std::to_string(argument.source_stack_offset) : "null") +
+			",\"object_offset_from_call_rsp\":" + (stack ? std::to_string(argument.source_stack_offset - frame.stack_offset) : "null") +
+			",\"object_extent\":" + (stack ? std::to_string(argument.source_stack_extent) : "null") +
+			",\"callback_entry_rva\":" + (argument.origin == Win64ValueOrigin::PublicCodeAddress ? std::to_string(argument.callback_entry_rva) : "null") + "}";
+	});
+	json += ",\"original_stack_aliases\":[";
+	const char *separator = "";
+	for (size_t left = 0; left < frame.arguments.size(); ++left) {
+		const Win64ArgumentWitness &first = frame.arguments[left];
+		if (!first.source_stack_extent)
+			continue;
+		for (size_t right = left + 1; right < frame.arguments.size(); ++right) {
+			const Win64ArgumentWitness &second = frame.arguments[right];
+			const int64_t start = std::max(first.source_stack_offset, second.source_stack_offset);
+			const int64_t end = std::min(first.source_stack_offset + first.source_stack_extent, second.source_stack_offset + second.source_stack_extent);
+			if (second.source_stack_extent && end > start) {
+				json += std::string(separator) + "{\"first_argument\":" + std::to_string(left) + ",\"second_argument\":" + std::to_string(right) +
+					",\"intersection_offset_from_entry_rsp\":" + std::to_string(start) + ",\"intersection_bytes\":" + std::to_string(end - start) + "}";
+				separator = ",";
+			}
+		}
+	}
+	json += "]}";
+}
+
+std::string CallBindingJson(const BuildResult &result, const std::string &id)
+{
+	const InterfaceBindingPlan &plan = *result.interface_bindings;
+	const bool verified = result.interface_contracts_verified && result.verified_contracts && !result.verified_contracts->empty();
+	const bool effects_reviewed = verified && std::all_of(result.verified_contracts->begin(), result.verified_contracts->end(),
+		[](const VerifiedInterfaceContract &contract) { return contract.reviewed_effects; });
+	std::string json = "{\n  \"schema_version\":1,\n  \"scope\":\"build\",\n  \"schema_kind\":\"regionvm-original-call-binding\",\n  \"run_id\":" + JsonString(id) +
+		",\n  \"input_sha256\":" + StringValue(result.input_sha256) + ",\n  \"project_sha256\":" + StringValue(result.project_sha256) +
+		",\n  \"targets_matched\":" + (plan.matched ? "true" : "false") +
+		",\n  \"caller_frames_complete\":" + (result.call_frames ? (result.call_frames_complete ? "true" : "false") : "null") +
+		",\n  \"declared_evidence_inputs_matched\":" + (result.interface_evidence ? (result.interface_evidence_matched ? "true" : "false") : "null") +
+		",\n  \"callee_signatures_verified\":" + (verified ? "true" : "null") +
+		",\n  \"effect_claims_verified\":" + (effects_reviewed ? "true" : "null") + ",\n  \"calls\":";
+	AppendArray(json, plan.sites, [](std::string &text, const BoundCallSite &site) {
+		text += "{\"region\":" + StringValue(site.region_id) + ",\"instruction_rva\":" + std::to_string(site.instruction_rva) +
+			",\"continuation_rva\":" + (site.has_continuation ? std::to_string(site.continuation_rva) : "null") + ",\"targets\":";
+		AppendArray(text, site.targets, [](std::string &entry, const BoundCallTarget &target) {
+			const bool imported = target.transport != CallTransport::ImageRva;
+			entry += "{\"descriptor_id\":" + StringValue(target.descriptor_id) + ",\"transport\":" + JsonString(CallTransportName(target.transport)) +
+				",\"edge_target_rva\":" + std::to_string(target.edge_target_rva) +
+				",\"table_slot_rva\":" + (target.has_table_slot ? std::to_string(target.table_slot_rva) : "null") +
+				",\"iat_rva\":" + (imported ? std::to_string(target.import.iat_rva) : "null") +
+				",\"iat_file_offset\":" + (imported ? std::to_string(target.import.iat_file_offset) : "null") +
+				",\"import_dll\":" + (imported ? SourceText(target.import.library) : "null") +
+				",\"import_name\":" + (imported && !target.import.by_ordinal ? SourceText(target.import.name) : "null") +
+				",\"ordinal\":" + (imported && target.import.by_ordinal ? std::to_string(target.import.ordinal) : "null") + ",\"shape\":";
+			AppendCallShape(entry, target.shape);
+			entry += '}';
+		});
+		text += '}';
+	});
+	json += ",\n  \"callbacks\":";
+	AppendArray(json, plan.callbacks, [](std::string &text, const BoundCallback &callback) {
+		text += "{\"descriptor_id\":" + StringValue(callback.descriptor_id) + ",\"region\":" + StringValue(callback.region_id) +
+			",\"entry_rva\":" + std::to_string(callback.entry_rva) + ",\"lifetime\":" + std::to_string(static_cast<unsigned>(callback.lifetime)) + ",\"shape\":";
+		AppendCallShape(text, callback.shape);
+		text += '}';
+	});
+	json += ",\n  \"caller_frames\":";
+	if (result.call_frames)
+		AppendArray(json, *result.call_frames, AppendCallFrame);
+	else
+		json += "null";
+	json += ",\n  \"evidence_inputs\":";
+	if (result.interface_evidence) {
+		AppendArray(json, *result.interface_evidence, [](std::string &text, const InterfaceEvidenceMatch &match) {
+			text += "{\"descriptor_id\":" + StringValue(match.descriptor_id) + ",\"manifest_sha256\":" + StringValue(match.manifest_sha256) +
+				",\"callee_sha256\":" + StringValue(match.callee_sha256) + ",\"callee_rva\":" + std::to_string(match.callee_rva) +
+				",\"compiler_pdb_sha256\":" + StringValue(match.pdb_sha256) + ",\"source_callsites\":";
+			AppendRvas(text, match.source_callsites);
+			text += ",\"compiler_signature\":";
+			if (match.has_compiler_signature) {
+				text += "{\"return_type\":" + JsonString(InterfaceTypeName(match.compiler_signature.returns)) + ",\"argument_types\":";
+				AppendArray(text, match.compiler_signature.arguments, [](std::string &entry, const InterfaceArgument &argument) {
+					entry += JsonString(InterfaceTypeName(argument.type));
+				});
+				text += '}';
+			} else {
+				text += "null";
+			}
+			const auto artifact = [](std::string &entry, const InterfaceArtifactDigest &digest) {
+				entry += "{\"kind\":" + SourceText(digest.kind) + ",\"sha256\":" + StringValue(digest.sha256) +
+					",\"version\":" + std::to_string(digest.version) + "}";
+			};
+			text += ",\"proof_references\":";
+			AppendArray(text, match.proof_references, artifact);
+			text += ",\"fixture_references\":";
+			AppendArray(text, match.fixture_references, artifact);
+			text += '}';
+		});
+	} else {
+		json += "null";
+	}
+	json += ",\n  \"verified_contracts\":";
+	if (result.verified_contracts) {
+		AppendArray(json, *result.verified_contracts, [](std::string &text, const VerifiedInterfaceContract &contract) {
+			text += "{\"id\":" + StringValue(contract.id) + ",\"version\":" + std::to_string(contract.version) +
+				",\"scope\":" + JsonString(contract.reviewed_effects ? "original-abi-and-effect" : "original-abi") +
+				",\"descriptor_id\":" + StringValue(contract.descriptor_id) +
+				",\"call_rva\":" + std::to_string(contract.call_rva) + ",\"iat_rva\":" + std::to_string(contract.iat_rva) +
+				",\"callee_rva\":" + std::to_string(contract.callee_rva) + ",\"callback_rva\":" + (contract.callback_rva ? std::to_string(contract.callback_rva) : "null") +
+				",\"callee_sha256\":" + StringValue(contract.callee_sha256) + ",\"compiler_pdb_sha256\":" + StringValue(contract.pdb_sha256) +
+				",\"source_region\":" + StringValue(contract.source_region) +
+				",\"source_effect\":" + (contract.source_effect != uint32_t(-1) ? std::to_string(contract.source_effect) : "null") +
+				",\"synchronous_callback\":" + (contract.synchronous_callback ? "true" : "false") +
+				",\"requires_single_stack_backing\":" + (!contract.borrowed_stack.empty() ? "true" : "false") + ",\"borrowed_stack\":";
+			AppendArray(text, contract.borrowed_stack, [](std::string &entry, const ReviewedBorrowWindow &window) {
+				entry += "{\"argument\":" + std::to_string(window.argument) + ",\"offset_from_entry_rsp\":" + std::to_string(window.original_stack_offset) +
+					",\"bytes\":" + std::to_string(window.bytes) + "}";
+			});
+			text += '}';
+		});
+	} else {
+		json += "null";
+	}
 	json += "\n}\n";
 	return json;
 }
@@ -598,41 +994,29 @@ bool WriteBuildResult(BuildResult &result, const std::string &root, std::string 
 	std::wstring directory;
 	if (!AllocateRunDirectory(base, id, directory, error))
 		return false;
-	std::wstring evidence;
-	std::wstring coverage;
-	std::wstring ownership;
 	std::string directory_utf8;
-	std::string evidence_json;
-	std::string coverage_json;
-	std::string ownership_json;
+	std::vector<std::pair<std::wstring, std::string>> files;
 	try {
-		evidence = Child(directory, L"evidence.json");
-		coverage = Child(directory, L"coverage.json");
 		directory_utf8 = os::ToUTF8(directory);
-		evidence_json = EvidenceJson(result, id);
-		coverage_json = CoverageJson(result, id);
-		if (result.source_analysis) {
-			ownership = Child(directory, L"source-analysis.json");
-			ownership_json = SourceOwnershipJson(result, id);
-		}
+		files.emplace_back(Child(directory, L"evidence.json"), EvidenceJson(result, id));
+		files.emplace_back(Child(directory, L"coverage.json"), CoverageJson(result, id));
+		if (result.source_analysis)
+			files.emplace_back(Child(directory, L"source-analysis.json"), SourceOwnershipJson(result, id));
+		if (result.source_regions)
+			files.emplace_back(Child(directory, L"source-lift.json"), SourceLiftJson(result, id));
+		if (result.interface_bindings)
+			files.emplace_back(Child(directory, L"call-binding.json"), CallBindingJson(result, id));
 	} catch (const std::exception &) {
 		RemoveDirectoryW(directory.c_str());
 		return Fail(error, "report-json-create");
 	}
-	if (!WriteJson(evidence, evidence_json, error)) {
-		RemoveDirectoryW(directory.c_str());
-		return false;
-	}
-	if (!WriteJson(coverage, coverage_json, error)) {
-		DeleteFileW(evidence.c_str());
-		RemoveDirectoryW(directory.c_str());
-		return false;
-	}
-	if (!ownership.empty() && !WriteJson(ownership, ownership_json, error)) {
-		DeleteFileW(evidence.c_str());
-		DeleteFileW(coverage.c_str());
-		RemoveDirectoryW(directory.c_str());
-		return false;
+	for (auto file = files.begin(); file != files.end(); ++file) {
+		if (!WriteJson(file->first, file->second, error)) {
+			for (auto written = files.begin(); written != file; ++written)
+				DeleteFileW(written->first.c_str());
+			RemoveDirectoryW(directory.c_str());
+			return false;
+		}
 	}
 	result.run_id = std::move(id);
 	result.directory = std::move(directory_utf8);

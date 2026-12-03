@@ -1,0 +1,62 @@
+{
+  "version": "m2.2-native-effects-v4",
+  "register_cases": [
+    {"id": "add8-overflow", "symbol": "M22Add8", "inputs": ["0x112233445566777f", "0x1"], "value": "0x1122334455667780", "flags": {"CF": 0, "PF": 0, "AF": 1, "ZF": 0, "SF": 1, "OF": 1}},
+    {"id": "add8-carry", "symbol": "M22Add8", "inputs": ["0x11223344556677ff", "0x1"], "value": "0x1122334455667700", "flags": {"CF": 1, "PF": 1, "AF": 1, "ZF": 1, "SF": 0, "OF": 0}},
+    {"id": "add16-overflow", "symbol": "M22Add16", "inputs": ["0x1122334455667fff", "0x1"], "value": "0x1122334455668000", "flags": {"CF": 0, "PF": 1, "AF": 1, "ZF": 0, "SF": 1, "OF": 1}},
+    {"id": "add16-carry", "symbol": "M22Add16", "inputs": ["0x112233445566ffff", "0x1"], "value": "0x1122334455660000", "flags": {"CF": 1, "PF": 1, "AF": 1, "ZF": 1, "SF": 0, "OF": 0}},
+    {"id": "add32-clears-high-overflow", "symbol": "M22Add32", "inputs": ["0xfeedface7fffffff", "0x1"], "value": "0x80000000", "flags": {"CF": 0, "PF": 1, "AF": 1, "ZF": 0, "SF": 1, "OF": 1}},
+    {"id": "add32-clears-high-carry", "symbol": "M22Add32", "inputs": ["0xfeedfaceffffffff", "0x1"], "value": "0x0", "flags": {"CF": 1, "PF": 1, "AF": 1, "ZF": 1, "SF": 0, "OF": 0}},
+    {"id": "add64-overflow", "symbol": "M22Add64", "inputs": ["0x7fffffffffffffff", "0x1"], "value": "0x8000000000000000", "flags": {"CF": 0, "PF": 1, "AF": 1, "ZF": 0, "SF": 1, "OF": 1}},
+    {"id": "add64-carry", "symbol": "M22Add64", "inputs": ["0xffffffffffffffff", "0x1"], "value": "0x0", "flags": {"CF": 1, "PF": 1, "AF": 1, "ZF": 1, "SF": 0, "OF": 0}},
+    {"id": "write-al-only", "symbol": "M22WriteLowByte", "inputs": ["0x1122334455667788", "0xaa"], "value": "0x11223344556677aa", "flags": {"CF": 1, "PF": 1, "ZF": 1, "SF": 0, "DF": 0, "OF": 0}},
+    {"id": "write-ah-only", "symbol": "M22WriteHighByte", "inputs": ["0x1122334455667788", "0xaa"], "value": "0x112233445566aa88", "flags": {"CF": 1, "PF": 1, "ZF": 1, "SF": 0, "DF": 0, "OF": 0}},
+    {"id": "write-ax-only", "symbol": "M22WriteWord", "inputs": ["0x1122334455667788", "0xaabb"], "value": "0x112233445566aabb", "flags": {"CF": 1, "PF": 1, "ZF": 1, "SF": 0, "DF": 0, "OF": 0}},
+    {"id": "write-eax-zero-extends", "symbol": "M22WriteDword", "inputs": ["0x1122334455667788", "0xaabbccdd"], "value": "0xaabbccdd", "flags": {"CF": 1, "PF": 1, "ZF": 1, "SF": 0, "DF": 0, "OF": 0}}
+  ],
+  "shift_inputs": [
+    {"width": 8, "input": "0x1122334455667781", "raw_counts": [0, 1, 2, 7, 8, 9, 31, 32, 33]},
+    {"width": 16, "input": "0x1122334455668001", "raw_counts": [0, 1, 2, 15, 16, 17, 31, 32, 33]},
+    {"width": 32, "input": "0x1122334480000001", "raw_counts": [0, 1, 2, 31, 32, 33]},
+    {"width": 64, "input": "0x8000000000000001", "raw_counts": [0, 1, 2, 63, 64, 65]}
+  ],
+  "direction": [0, 1],
+  "divide_cases": [
+    {"id": "divide-with-remainder", "inputs": [17, 5], "quotient": "0x3", "remainder": "0x2"},
+    {"id": "divide-zero", "inputs": [17, 0], "exception_code": "0xc0000094", "fault_symbol": "M22DivideSite"}
+  ],
+  "store_cases": [
+    {"id": "store8", "symbol": "M22Store8", "width": 8, "value": "0xa1", "bytes_after": "00a12233445566778899aabbccddeeff"},
+    {"id": "store16", "symbol": "M22Store16", "width": 16, "value": "0xb2a1", "bytes_after": "00a1b233445566778899aabbccddeeff"},
+    {"id": "store32", "symbol": "M22Store32", "width": 32, "value": "0xd4c3b2a1", "bytes_after": "00a1b2c3d45566778899aabbccddeeff"},
+    {"id": "store64", "symbol": "M22Store64", "width": 64, "value": "0x1020304050607080", "bytes_after": "00807060504030201099aabbccddeeff"}
+  ],
+  "alias_cases": [
+    {"id": "alias8-same", "width": 8, "read_offset": 1, "write_offset": 1, "write": "0xa1", "first_read": "0x11", "next_read": "0xa1", "bytes_after": "00a12233445566778899aabbccddeeff"},
+    {"id": "alias16-same", "width": 16, "read_offset": 1, "write_offset": 1, "write": "0xb2a1", "first_read": "0x2211", "next_read": "0xb2a1", "bytes_after": "00a1b233445566778899aabbccddeeff"},
+    {"id": "alias16-overlap", "width": 16, "read_offset": 1, "write_offset": 2, "write": "0xb2a1", "first_read": "0x2211", "next_read": "0xa111", "bytes_after": "0011a1b2445566778899aabbccddeeff"},
+    {"id": "alias32-same", "width": 32, "read_offset": 1, "write_offset": 1, "write": "0xd4c3b2a1", "first_read": "0x44332211", "next_read": "0xd4c3b2a1", "bytes_after": "00a1b2c3d45566778899aabbccddeeff"},
+    {"id": "alias64-same", "width": 64, "read_offset": 1, "write_offset": 1, "write": "0x1020304050607080", "first_read": "0x8877665544332211", "next_read": "0x1020304050607080", "bytes_after": "00807060504030201099aabbccddeeff"},
+    {"id": "alias64-disjoint", "width": 64, "read_offset": 0, "write_offset": 8, "write": "0x1020304050607080", "first_read": "0x7766554433221100", "next_read": "0x7766554433221100", "bytes_after": "00112233445566778070605040302010"}
+  ],
+  "store_bytes_before": "00112233445566778899aabbccddeeff",
+  "atomic_cases": [
+    {"id": "xadd-carry", "symbol": "M22ExchangeAdd", "before": "0x11223344ffffffff", "operands": ["0x1"], "result": "0xffffffff", "after": "0x1122334400000000", "flags": {"CF": 1, "PF": 1, "AF": 1, "ZF": 1, "SF": 0, "OF": 0}},
+    {"id": "xadd-overflow", "symbol": "M22ExchangeAdd", "before": "0xa1b2c3d47fffffff", "operands": ["0x1"], "result": "0x7fffffff", "after": "0xa1b2c3d480000000", "flags": {"CF": 0, "PF": 1, "AF": 1, "ZF": 0, "SF": 1, "OF": 1}},
+    {"id": "xchg-implicit-lock", "symbol": "M22Exchange", "before": "0x9abcdeff87654321", "operands": ["0x0123456789abcdef"], "result": "0x9abcdeff87654321", "after": "0x0123456789abcdef", "flags": {"CF": 1, "PF": 1, "ZF": 1, "SF": 0, "DF": 0, "OF": 0}},
+    {"id": "cmpxchg-match", "symbol": "M22CompareExchange", "before": "0x9", "operands": ["0x9", "0xf"], "result": "0x9", "after": "0xf", "flags": {"CF": 0, "PF": 1, "AF": 0, "ZF": 1, "SF": 0, "OF": 0}},
+    {"id": "cmpxchg-mismatch", "symbol": "M22CompareExchange", "before": "0x9", "operands": ["0x4", "0xf"], "result": "0x9", "after": "0x9", "flags": {"CF": 1, "PF": 0, "AF": 1, "ZF": 0, "SF": 1, "OF": 0}}
+  ],
+  "page_cases": [
+    {"id": "cmpxchg32-rw-match", "symbol": "M22CompareExchangeDword", "page": "read_write", "before": "0xaabbccdd00000009", "input_rax": "0xfedcba9800000009", "source": "0x765432100000000f", "result": "0xfedcba9800000009", "after": "0xaabbccdd0000000f", "flags": {"CF": 0, "PF": 1, "AF": 0, "ZF": 1, "SF": 0, "OF": 0}},
+    {"id": "cmpxchg32-rw-mismatch", "symbol": "M22CompareExchangeDword", "page": "read_write", "before": "0xaabbccdd00000009", "input_rax": "0xfedcba9800000004", "source": "0x765432100000000f", "result": "0x9", "after": "0xaabbccdd00000009", "flags": {"CF": 1, "PF": 0, "AF": 1, "ZF": 0, "SF": 1, "OF": 0}},
+    {"id": "cmpxchg32-ro-mismatch", "symbol": "M22CompareExchangeDword", "page": "read_only", "before": "0xaabbccdd00000009", "input_rax": "0xfedcba9800000004", "source": "0x765432100000000f", "fault": "write", "after": "0xaabbccdd00000009"},
+    {"id": "cmpxchg64-rw-match", "symbol": "M22CompareExchange", "page": "read_write", "before": "0x1122334455667788", "input_rax": "0x1122334455667788", "source": "0xa1b2c3d4e5f60718", "result": "0x1122334455667788", "after": "0xa1b2c3d4e5f60718", "flags": {"CF": 0, "PF": 1, "AF": 0, "ZF": 1, "SF": 0, "OF": 0}},
+    {"id": "cmpxchg64-rw-mismatch", "symbol": "M22CompareExchange", "page": "read_write", "before": "0x1122334455667788", "input_rax": "0x1122334455667787", "source": "0xa1b2c3d4e5f60718", "result": "0x1122334455667788", "after": "0x1122334455667788", "flags": {"CF": 1, "PF": 1, "AF": 1, "ZF": 0, "SF": 1, "OF": 0}},
+    {"id": "cmpxchg64-ro-mismatch", "symbol": "M22CompareExchange", "page": "read_only", "before": "0x1122334455667788", "input_rax": "0x1122334455667787", "source": "0xa1b2c3d4e5f60718", "fault": "write", "after": "0x1122334455667788"},
+    {"id": "cmov-unselected-readable", "symbol": "M22ConditionalRead", "page": "read_only", "before": "0x1122334455667788", "input_rax": "0xfedcba9876543210", "source": "0", "result": "0xfedcba9876543210", "after": "0x1122334455667788", "flags": {"CF": 0, "PF": 1, "ZF": 1, "SF": 0, "OF": 0}},
+    {"id": "cmov-selected-readable", "symbol": "M22ConditionalRead", "page": "read_only", "before": "0x1122334455667788", "input_rax": "0xfedcba9876543210", "source": "1", "result": "0x1122334455667788", "after": "0x1122334455667788", "flags": {"CF": 0, "PF": 0, "ZF": 0, "SF": 0, "OF": 0}},
+    {"id": "cmov-unselected-inaccessible", "symbol": "M22ConditionalRead", "page": "no_access", "before": "0x1122334455667788", "input_rax": "0xfedcba9876543210", "source": "0", "fault": "read", "fault_zf": 1, "after": "0x1122334455667788"},
+    {"id": "cmov-selected-inaccessible", "symbol": "M22ConditionalRead", "page": "no_access", "before": "0x1122334455667788", "input_rax": "0xfedcba9876543210", "source": "1", "fault": "read", "fault_zf": 0, "after": "0x1122334455667788"}
+  ]
+}

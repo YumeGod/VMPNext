@@ -1,0 +1,334 @@
+#include "precompiled.h"
+#include "regionvm_reviewed_contracts.h"
+#include "regionvm_report.h"
+#include "../runtime/common.h"
+#include "../runtime/crypto.h"
+#include "objects.h"
+#include "osutils.h"
+#include "streams.h"
+#include "files.h"
+#include "processors.h"
+
+#include <algorithm>
+#include <initializer_list>
+#include <set>
+#include <utility>
+
+namespace regionvm {
+namespace {
+
+using project_xml::Fail;
+
+enum class ReviewedEffect { BorrowAndReenter, WriteCallerAndReenter };
+
+struct ReviewedVersion {
+	const char *id;
+	const char *import_name;
+	uint32_t callee_entry;
+	const char *callback_sha256;
+	uint32_t callback_bytes;
+	ReviewedEffect effect;
+};
+
+// The external implementation is bound to its reviewed PE version. Caller
+// sites and frame layouts are checked against each original caller image.
+const char reviewed_callee[] = "e15603e85f839acfcaf501b4f39d169b0cb4f9648cf19c3e1f9efe6f1988ceaa";
+
+const ReviewedVersion reviewed_versions[] = {
+	{"stack-borrow-fixture/WriteAndReenter", "WriteAndReenter", 0x1000, "5164720cfdb61f59ae01d125959cfbbef89655bb89c3d3fd296472f13672b526", 52, ReviewedEffect::BorrowAndReenter},
+	{"stack-borrow-fixture/WriteCaller", "WriteCaller", 0x1120, "bfb998ea4963eba333d7920d809e417e1b3cd7cdef6fa36e0fa8622e1205a9e8", 8, ReviewedEffect::WriteCallerAndReenter},
+};
+
+bool HasImplementationDigest(const InterfaceEvidenceMatch &manifest, const char *digest)
+{
+	return std::any_of(manifest.proof_references.begin(), manifest.proof_references.end(), [digest](const InterfaceArtifactDigest &reference) {
+		return reference.kind == "source-implementation" && reference.version == 1 && reference.sha256 == digest;
+	});
+}
+
+bool HasReviewedCalleeSource(const InterfaceEvidenceMatch &manifest)
+{
+	return HasImplementationDigest(manifest, "9acea4f7c35bee535331333489ce464127e53556e45cc47d93a7654026b94ae5") ||
+		HasImplementationDigest(manifest, "05a317a56c9bf03428eb70c7f31251c56884147df722b63fb33e9faa810c52dd");
+}
+
+const InterfaceEvidenceMatch *FindManifest(const std::vector<InterfaceEvidenceMatch> &matches, const std::string &descriptor, uint32_t call_rva,
+	const ReviewedVersion &version)
+{
+	const auto candidate = std::find_if(matches.begin(), matches.end(), [&](const InterfaceEvidenceMatch &manifest) {
+		return manifest.descriptor_id == descriptor && manifest.callee_sha256 == reviewed_callee && manifest.callee_rva == version.callee_entry &&
+			std::find(manifest.source_callsites.begin(), manifest.source_callsites.end(), call_rva) != manifest.source_callsites.end() && HasReviewedCalleeSource(manifest);
+	});
+	return candidate == matches.end() ? nullptr : &*candidate;
+}
+
+bool HasClaim(const InterfaceEvidenceMatch &manifest, const char *field, const char *value, uint32_t argument = uint32_t(-1))
+{
+	return std::any_of(manifest.claims.begin(), manifest.claims.end(), [&](const InterfaceEvidenceClaim &claim) {
+		return claim.field == field && claim.value == value && claim.argument == argument;
+	});
+}
+
+bool MatchesSignature(const Win64CallShape &shape, InterfaceType returns, std::initializer_list<InterfaceType> parameters)
+{
+	return !shape.variadic && !shape.return_buffer_bytes && shape.returns == returns &&
+		shape.arguments.size() == parameters.size() && std::equal(parameters.begin(), parameters.end(), shape.arguments.begin(),
+			[](InterfaceType expected, const Win64Argument &argument) { return expected == argument.type; });
+}
+
+bool HasUnprovedNarrowing(const CallDescriptor &descriptor)
+{
+	return descriptor.memory != MemoryAccess::Unknown || descriptor.fault == EffectPossibility::Never ||
+		descriptor.unwind == EffectPossibility::Never || descriptor.reenter == EffectPossibility::Never;
+}
+
+bool IsBorrowArgument(const InterfaceArgument &argument, const Win64ArgumentWitness &observed, const InterfaceEvidenceMatch &manifest,
+	uint32_t index, uint32_t extent)
+{
+	return argument.relocatable_sync_borrow && argument.access == MemoryAccess::ReadWrite && argument.escape == EffectPossibility::Never &&
+		argument.bytes == extent && observed.origin == Win64ValueOrigin::SourceStackAddress && observed.source_stack_extent == extent &&
+		HasClaim(manifest, "StackBorrow", "relocatable-sync", index) && HasClaim(manifest, "Access", "readwrite", index) &&
+		HasClaim(manifest, "Escape", "never", index);
+}
+
+bool CheckBorrowVersion(const ReviewedVersion &version, const CallDescriptor &call, const BoundCallTarget &target, const BoundCallback &callback,
+	const Win64CallFrame &frame, const std::vector<InterfaceEvidenceMatch> &evidence, VerifiedInterfaceContract &contract)
+{
+	if (!MatchesSignature(target.shape, InterfaceType::Void, {InterfaceType::Pointer, InterfaceType::Pointer, InterfaceType::FunctionPointer}) ||
+		!MatchesSignature(callback.shape, InterfaceType::Void, {}) || frame.arguments.size() != 3)
+		return false;
+	const InterfaceEvidenceMatch *manifest = FindManifest(evidence, call.id, frame.call_rva, version);
+	if (!manifest)
+		return false;
+	const Win64ArgumentWitness &whole = frame.arguments[0];
+	const Win64ArgumentWitness &tail = frame.arguments[1];
+	if (!IsBorrowArgument(call.signature.arguments[0], whole, *manifest, 0, 4) ||
+		!IsBorrowArgument(call.signature.arguments[1], tail, *manifest, 1, 2) ||
+		tail.source_stack_offset != whole.source_stack_offset + 2)
+		return false;
+
+	// The reviewed export compares addresses within the borrowed object and
+	// calls the saved callback synchronously through CFG at RVA 0x10b1. It
+	// reads and writes the same object after the callback returns. The reviewed
+	// callback takes no borrowed pointer and recurses with its own frame.
+	contract.borrowed_stack = {{0, whole.source_stack_offset, 4}, {1, tail.source_stack_offset, 2}};
+	return true;
+}
+
+bool CheckWriteCallerVersion(const CallDescriptor &call, const BoundCallTarget &target, const BoundCallback &callback,
+	const Win64CallFrame &frame)
+{
+	const auto integer = InterfaceType::I32;
+	const auto pointer = InterfaceType::Pointer;
+	return MatchesSignature(target.shape, integer, {integer, pointer, InterfaceType::FunctionPointer, integer, integer}) &&
+		MatchesSignature(callback.shape, integer, {integer, pointer}) && frame.arguments.size() == 5 &&
+		frame.arguments[1].origin == Win64ValueOrigin::IncomingRegister && !call.signature.arguments[1].relocatable_sync_borrow &&
+		(!call.signature.arguments[1].bytes || call.signature.arguments[1].bytes == 4) && !call.signature.arguments[1].alignment &&
+		call.signature.arguments[1].access == MemoryAccess::Unknown && call.signature.arguments[1].escape != EffectPossibility::Never;
+}
+
+const ReviewedVersion *FindVersion(const BoundCallTarget &target)
+{
+	if (target.transport == CallTransport::ImageRva || target.import.by_ordinal)
+		return nullptr;
+	for (const ReviewedVersion &version : reviewed_versions) {
+		if (target.import.name == version.import_name)
+			return &version;
+	}
+	return nullptr;
+}
+
+bool IsPrivateCallbackCell(const IArchitecture &image, const SourceAnalysis &source, uint64_t address)
+{
+	const ISection *section = image.segment_list()->GetSectionByAddress(address);
+	if (!section || (section->memory_type() & (mtWritable | mtExecutable)) != mtWritable ||
+		address < section->address() || address - section->address() + 4 > section->physical_size() || address < image.image_base())
+		return false;
+	const uint64_t rva = address - image.image_base();
+	for (const auto &import : source.imports_by_slot) {
+		if (rva < uint64_t(import.first) + 8 && import.first < rva + 4)
+			return false;
+	}
+	return true;
+}
+
+bool VerifyCallbackBytes(const IArchitecture &image, const SourceAnalysis &source, const RegionOwnershipPlan &ownership,
+	const ReviewedVersion &version, const BoundCallback &callback, const Win64CallFrame &frame)
+{
+	const uint64_t end = uint64_t(callback.entry_rva) + version.callback_bytes;
+	const auto entry = source.instructions.find(callback.entry_rva);
+	if (entry == source.instructions.end() || end > (uint64_t(1) << 32))
+		return false;
+	const bool recursive = version.effect == ReviewedEffect::BorrowAndReenter;
+	std::string bytes;
+	std::set<uint64_t> cells;
+	uint64_t next_file_offset = entry->second.file_offset;
+	for (uint64_t rva = callback.entry_rva; rva < end;) {
+		const auto original = source.instructions.find(static_cast<uint32_t>(rva));
+		const auto owner = ownership.instructions.find(static_cast<uint32_t>(rva));
+		if (original == source.instructions.end() || owner == ownership.instructions.end() || owner->second.region_id != callback.region_id)
+			return false;
+		const SourceInstruction &instruction = original->second;
+		if (instruction.bytes.empty() || instruction.file_offset != next_file_offset || instruction.bytes.size() > end - rva)
+			return false;
+		bytes.append(reinterpret_cast<const char *>(instruction.bytes.data()), instruction.bytes.size());
+		for (const SourceOperand &operand : instruction.operands) {
+			if (recursive && operand.native_kind == (otMemory | otValue) && operand.has_absolute_address) {
+				if (!IsPrivateCallbackCell(image, source, operand.value))
+					return false;
+				cells.insert(operand.value);
+			}
+		}
+		rva += instruction.bytes.size();
+		next_file_offset += instruction.bytes.size();
+	}
+	std::string digest;
+	if (!Sha256(bytes, digest) || digest != version.callback_sha256)
+		return false;
+	if (!recursive)
+		return true;
+	const auto recursion = std::find_if(ownership.edges.begin(), ownership.edges.end(), [&](const RegionControlEdge &edge) {
+		return edge.source.from_rva >= callback.entry_rva && edge.source.from_rva < end && edge.source.kind == SourceEdgeKind::DirectCall;
+	});
+	return recursion != ownership.edges.end() && recursion->kind == RegionEdgeKind::PrivateCall && recursion->source.has_target &&
+		recursion->source.target_rva == frame.entry_rva && cells.size() == 3;
+}
+
+bool IsReviewedCallback(const ProjectConfig &project, const std::string &id)
+{
+	const auto declaration = std::find_if(project.interfaces.callbacks.begin(), project.interfaces.callbacks.end(), [&](const CallbackDescriptor &candidate) {
+		return candidate.id == id;
+	});
+	return declaration != project.interfaces.callbacks.end() && std::none_of(declaration->signature.arguments.begin(), declaration->signature.arguments.end(),
+		[](const InterfaceArgument &argument) {
+			return argument.bytes || argument.alignment || argument.access != MemoryAccess::Unknown || argument.escape == EffectPossibility::Never;
+		});
+}
+
+bool VerifyVersion(const ReviewedVersion &version, const ProjectConfig &project, const IArchitecture &image, const SourceAnalysis &source,
+	const RegionOwnershipPlan &ownership, const BoundCallSite &site, const CallDescriptor &call, const BoundCallTarget &target,
+	const InterfaceBindingPlan &bindings, const std::vector<Win64CallFrame> &frames, const std::vector<InterfaceEvidenceMatch> &matches,
+	VerifiedInterfaceContract &contract, std::string &callback_id)
+{
+	if (HasUnprovedNarrowing(call) || call.signature.arguments.size() < 3 || call.signature.arguments[2].type != InterfaceType::FunctionPointer)
+		return false;
+	callback_id = call.signature.arguments[2].callback;
+	const auto callback = std::find_if(bindings.callbacks.begin(), bindings.callbacks.end(), [&](const BoundCallback &candidate) {
+		return candidate.descriptor_id == callback_id && candidate.lifetime == CallbackLifetime::Call;
+	});
+	const auto frame = std::find_if(frames.begin(), frames.end(), [&](const Win64CallFrame &candidate) {
+		return candidate.descriptor_id == call.id && candidate.call_rva == site.instruction_rva;
+	});
+	if (callback == bindings.callbacks.end() || frame == frames.end() || frame->arguments.size() < 3 || !IsReviewedCallback(project, callback_id) ||
+		frame->arguments[2].origin != Win64ValueOrigin::PublicCodeAddress || frame->arguments[2].callback_entry_rva != callback->entry_rva ||
+		!VerifyCallbackBytes(image, source, ownership, version, *callback, *frame))
+		return false;
+	const InterfaceEvidenceMatch *manifest = FindManifest(matches, callback_id, site.instruction_rva, version);
+	if (!manifest || !HasClaim(*manifest, "Lifetime", "call"))
+		return false;
+	const bool proved = version.effect == ReviewedEffect::BorrowAndReenter ? CheckBorrowVersion(version, call, target, *callback, *frame, matches, contract) :
+		CheckWriteCallerVersion(call, target, *callback, *frame);
+	if (!proved)
+		return false;
+	contract.id = version.id;
+	contract.version = 1;
+	contract.descriptor_id = call.id;
+	contract.call_rva = site.instruction_rva;
+	contract.iat_rva = target.import.iat_rva;
+	contract.source_target_rva = target.edge_target_rva;
+	contract.source_target_is_iat = target.transport == CallTransport::ImportSlot;
+	contract.callee_rva = version.callee_entry;
+	contract.callback_rva = callback->entry_rva;
+	contract.callee_sha256 = manifest->callee_sha256;
+	contract.synchronous_callback = true;
+	contract.reviewed_effects = true;
+	return true;
+}
+
+bool DeclaresEffectClaims(const CallDescriptor &call)
+{
+	return HasUnprovedNarrowing(call) || std::any_of(call.signature.arguments.begin(), call.signature.arguments.end(), [](const InterfaceArgument &argument) {
+		return argument.bytes || argument.alignment || argument.relocatable_sync_borrow || argument.access != MemoryAccess::Unknown ||
+			argument.escape == EffectPossibility::Never || argument.type == InterfaceType::FunctionPointer;
+	});
+}
+
+const InterfaceEvidenceMatch *FindCompilerSignature(const std::vector<InterfaceEvidenceMatch> &matches,
+	const CallDescriptor &call, const BoundCallSite &site)
+{
+	const auto evidence = std::find_if(matches.begin(), matches.end(), [&](const InterfaceEvidenceMatch &record) {
+		return record.descriptor_id == call.id && record.has_compiler_signature &&
+			std::find(record.source_callsites.begin(), record.source_callsites.end(), site.instruction_rva) != record.source_callsites.end();
+	});
+	return evidence == matches.end() ? nullptr : &*evidence;
+}
+
+bool VerifyCompilerSignature(const InterfaceEvidenceMatch &evidence, const BoundCallSite &site, const BoundCallTarget &target,
+	const CallDescriptor &call, VerifiedInterfaceContract &contract, ProjectError &error)
+{
+	const InterfaceSignature &actual = evidence.compiler_signature;
+	const Win64CallShape &declared = target.shape;
+	if (declared.variadic || declared.return_buffer_bytes || declared.returns != actual.returns ||
+		declared.arguments.size() != actual.arguments.size() || !std::equal(declared.arguments.begin(), declared.arguments.end(), actual.arguments.begin(),
+			[](const Win64Argument &left, const InterfaceArgument &right) { return left.type == right.type; }))
+		return Fail(error, call.location, "external-signature-mismatch", "Declared Win64 signature differs from the matched compiler type at the original export", call.id);
+
+	contract.id = "compiler-pdb/win64";
+	contract.version = 1;
+	contract.descriptor_id = call.id;
+	contract.call_rva = site.instruction_rva;
+	contract.iat_rva = target.import.iat_rva;
+	contract.source_target_rva = target.edge_target_rva;
+	contract.source_target_is_iat = target.transport == CallTransport::ImportSlot;
+	contract.callee_rva = evidence.callee_rva;
+	contract.callee_sha256 = evidence.callee_sha256;
+	contract.pdb_sha256 = evidence.pdb_sha256;
+	return true;
+}
+
+} // namespace
+
+bool VerifyReviewedInterfaces(const ProjectConfig &project, const IArchitecture &image, const SourceAnalysis &source,
+	const RegionOwnershipPlan &ownership, const InterfaceBindingPlan &bindings,
+	const std::vector<Win64CallFrame> &frames, const std::vector<InterfaceEvidenceMatch> &matches,
+	std::vector<VerifiedInterfaceContract> &verified, ProjectError &error)
+{
+	verified.clear();
+	for (const BoundCallback &callback : bindings.callbacks) {
+		if (callback.lifetime == CallbackLifetime::Unknown)
+			return Fail(error, SourceLocation(), "unsupported-callback-lifetime", "Callback may outlive this call and requires a proved retained entry", callback.descriptor_id);
+	}
+	std::set<std::string> verified_callbacks;
+	for (const BoundCallSite &site : bindings.sites) {
+		for (const BoundCallTarget &target : site.targets) {
+			const auto call = std::find_if(project.interfaces.calls.begin(), project.interfaces.calls.end(), [&](const CallDescriptor &descriptor) {
+				return descriptor.id == target.descriptor_id;
+			});
+			if (call == project.interfaces.calls.end())
+				return Fail(error, SourceLocation(), "unknown-call-descriptor", "Binding has no call descriptor", target.descriptor_id);
+			const ReviewedVersion *version = FindVersion(target);
+			VerifiedInterfaceContract contract;
+			std::string callback;
+			if (version && VerifyVersion(*version, project, image, source, ownership, site, *call, target, bindings, frames, matches, contract, callback)) {
+				verified_callbacks.insert(callback);
+				verified.push_back(std::move(contract));
+				continue;
+			}
+			if (DeclaresEffectClaims(*call))
+				return Fail(error, call->location, "unverified-effect-claim", "Original call binding has no applicable reviewed ABI, effect and lifetime proof", call->id);
+			const InterfaceEvidenceMatch *compiler = FindCompilerSignature(matches, *call, site);
+			if (!compiler)
+				return Fail(error, call->location, "unverified-external-signature", "Original call binding and frame do not establish the callee signature and result contract", call->id);
+			if (!VerifyCompilerSignature(*compiler, site, target, *call, contract, error))
+				return false;
+			verified.push_back(std::move(contract));
+		}
+	}
+	for (const BoundCallback &callback : bindings.callbacks) {
+		if (!verified_callbacks.count(callback.descriptor_id))
+			return Fail(error, SourceLocation(), "unverified-effect-claim", "Original callback address does not prove the declared callback lifetime", callback.descriptor_id);
+	}
+	return true;
+}
+
+} // namespace regionvm

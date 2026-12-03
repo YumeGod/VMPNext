@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Test" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <Configuration Condition="'$(Configuration)' == ''">Debug</Configuration>
+    <Platform Condition="'$(Platform)' == ''">x64</Platform>
+    <PythonExe Condition="'$(PythonExe)' == ''">python</PythonExe>
+    <RepositoryRoot>$(MSBuildThisFileDirectory)..\..\..\</RepositoryRoot>
+    <RegionVMFixtureOutput Condition="'$(RegionVMFixtureOutput)' == ''">$(RepositoryRoot)tmp\regionvm\reference-debug</RegionVMFixtureOutput>
+    <RegionVMSolver Condition="'$(RegionVMSolver)' == ''">$(RepositoryRoot).deps\regionvm-z3-5.3.3\z3-5.3.3-x64-win\bin\z3.exe</RegionVMSolver>
+    <FixtureRunner>$(RepositoryRoot)tests\regionvm\fixtures\source-ownership\run_fixture.py</FixtureRunner>
+    <ReferenceCompare>$(RepositoryRoot)tests\regionvm\replay\verify_native.py</ReferenceCompare>
+    <ControlCompare>$(RepositoryRoot)tests\regionvm\replay\verify_control.py</ControlCompare>
+    <RepeatMoveCompare>$(RepositoryRoot)tests\regionvm\replay\verify_repeat_move.py</RepeatMoveCompare>
+    <AbiCompare>$(RepositoryRoot)tests\regionvm\replay\verify_reviewed_abi.py</AbiCompare>
+    <ReferenceExecutable>$(RepositoryRoot)bin\64\Debug\regionvm-source-replay.exe</ReferenceExecutable>
+    <NativeManifest>$(RegionVMFixtureOutput)\native-effects\native-effects-manifest.json</NativeManifest>
+    <OwnershipManifest>$(RegionVMFixtureOutput)\source-ownership\source-ownership-manifest.json</OwnershipManifest>
+    <OwnershipImage>$(RegionVMFixtureOutput)\source-ownership\source-ownership.dll</OwnershipImage>
+    <ProofCompare>$(RepositoryRoot)tests\regionvm\replay\verify_obligations.py</ProofCompare>
+    <NativeBuildCommand>&quot;$(PythonExe)&quot; &quot;$(FixtureRunner)&quot; --suite all --output &quot;$(RegionVMFixtureOutput)&quot; &amp;&amp; &quot;$(PythonExe)&quot; &quot;$(RepeatMoveCompare)&quot; --build --output &quot;$(RegionVMFixtureOutput)\repeat-move&quot;</NativeBuildCommand>
+    <CompareCommand>&quot;$(PythonExe)&quot; &quot;$(ReferenceCompare)&quot; --replay &quot;$(ReferenceExecutable)&quot; --manifest &quot;$(NativeManifest)&quot; --output &quot;$(RegionVMFixtureOutput)\reference&quot;</CompareCommand>
+  </PropertyGroup>
+
+  <Target Name="CheckProfile">
+    <Error Condition="'$(Configuration)|$(Platform)' != 'Debug|x64'" Text="RegionVM reference fixtures require Debug x64." />
+  </Target>
+  <Target Name="Build" DependsOnTargets="CheckProfile">
+    <MSBuild Projects="$(RepositoryRoot)vcproj\regionvm-source-replay.vcxproj" Targets="Build"
+             Properties="Configuration=Debug;Platform=x64" />
+    <Exec Condition="'$(RegionVMVsDevCmd)' == ''"
+          Command="$(NativeBuildCommand)"
+          WorkingDirectory="$(RepositoryRoot)" />
+    <Exec Condition="'$(RegionVMVsDevCmd)' != ''"
+          Command="call &quot;$(RegionVMVsDevCmd)&quot; -no_logo -arch=x64 -host_arch=x64 &amp;&amp; $(NativeBuildCommand)"
+          WorkingDirectory="$(RepositoryRoot)" />
+  </Target>
+  <Target Name="Replay" DependsOnTargets="CheckProfile">
+    <Exec Command="$(CompareCommand)" WorkingDirectory="$(RepositoryRoot)" />
+    <Exec Command="&quot;$(PythonExe)&quot; &quot;$(ControlCompare)&quot; --replay &quot;$(ReferenceExecutable)&quot; --ownership &quot;$(OwnershipManifest)&quot; --output &quot;$(RegionVMFixtureOutput)\reference&quot;"
+          WorkingDirectory="$(RepositoryRoot)" />
+    <Exec Command="&quot;$(PythonExe)&quot; &quot;$(RepeatMoveCompare)&quot; --replay &quot;$(ReferenceExecutable)&quot; --output &quot;$(RegionVMFixtureOutput)\repeat-move&quot;"
+          WorkingDirectory="$(RepositoryRoot)" />
+    <Exec Command="&quot;$(PythonExe)&quot; &quot;$(AbiCompare)&quot; --replay &quot;$(ReferenceExecutable)&quot; --manifest &quot;$(RegionVMFixtureOutput)\stack-borrow\stack-borrow-manifest.json&quot; --projects &quot;$(RegionVMFixtureOutput)\stack-borrow\projects&quot; --output &quot;$(RegionVMFixtureOutput)\abi-reference&quot;"
+          WorkingDirectory="$(RepositoryRoot)" />
+  </Target>
+  <Target Name="ReplayMutations" DependsOnTargets="Replay">
+    <Exec Command="$(CompareCommand) --mutation initial-output-byte --expect-counterexample" WorkingDirectory="$(RepositoryRoot)" />
+    <Exec Command="$(CompareCommand) --mutation defined-af --expect-counterexample" WorkingDirectory="$(RepositoryRoot)" />
+  </Target>
+  <Target Name="Proof" DependsOnTargets="Replay">
+    <Error Condition="!Exists('$(RegionVMSolver)')" Text="Set RegionVMSolver to the z3.exe from tools/regionvm/dependencies.lock.json." />
+    <Exec Command="&quot;$(ReferenceExecutable)&quot; --describe-returns &quot;$(OwnershipImage)&quot; M2Entry M2Alternate M2PrivateHelper &gt; &quot;$(RegionVMFixtureOutput)\reference\private-returns.txt&quot;"
+          WorkingDirectory="$(RepositoryRoot)" />
+    <Exec Command="&quot;$(PythonExe)&quot; &quot;$(ProofCompare)&quot; --solver &quot;$(RegionVMSolver)&quot; --ownership &quot;$(OwnershipManifest)&quot; --effects &quot;$(NativeManifest)&quot; --control &quot;$(RegionVMFixtureOutput)\reference\private-returns.txt&quot; --trace &quot;$(RegionVMFixtureOutput)\reference\reference-trace.log&quot; --output &quot;$(RegionVMFixtureOutput)\proof&quot;"
+          WorkingDirectory="$(RepositoryRoot)" />
+  </Target>
+  <Target Name="Test" DependsOnTargets="Build;ReplayMutations">
+    <CallTarget Targets="Proof" Condition="Exists('$(RegionVMSolver)')" />
+    <MakeDir Directories="$(RegionVMFixtureOutput)\proof" Condition="!Exists('$(RegionVMSolver)')" />
+    <WriteLinesToFile File="$(RegionVMFixtureOutput)\proof\proof.json" Overwrite="true"
+                      Lines="{ &quot;status&quot;: &quot;not_run&quot;, &quot;reason&quot;: &quot;pinned-solver-unavailable&quot; }"
+                      Condition="!Exists('$(RegionVMSolver)')" />
+    <Message Importance="high" Text="RegionVM replay evidence $(RegionVMFixtureOutput)" />
+  </Target>
+</Project>

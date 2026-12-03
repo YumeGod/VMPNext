@@ -1,0 +1,12 @@
+LIBRARY "stack-borrow-fixture"
+EXPORTS
+    WriteAndReenter
+    WriteCaller
+    WriteBorrowWithFifth
+    RememberBorrow
+    RecallBorrow
+    ClearBorrow
+    RememberCallback
+    InvokeRemembered
+    ClearCallback
+    WriteThenRead

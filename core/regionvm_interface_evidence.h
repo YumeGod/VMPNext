@@ -1,0 +1,41 @@
+#ifndef REGIONVM_INTERFACE_EVIDENCE_H
+#define REGIONVM_INTERFACE_EVIDENCE_H
+
+#include "regionvm_abi_win64.h"
+
+namespace regionvm {
+
+struct InterfaceArtifactDigest {
+	std::string kind;
+	std::string sha256;
+	std::string resolved_path;
+	uint32_t version = 0;
+};
+
+struct InterfaceEvidenceClaim {
+	std::string field;
+	std::string value;
+	uint32_t argument = uint32_t(-1);
+};
+
+struct InterfaceEvidenceMatch {
+	std::string descriptor_id;
+	std::string manifest_sha256;
+	std::string callee_sha256;
+	uint32_t callee_rva = 0;
+	bool has_compiler_signature = false;
+	InterfaceSignature compiler_signature;
+	std::string pdb_sha256;
+	std::vector<uint32_t> source_callsites;
+	std::vector<InterfaceEvidenceClaim> claims;
+	std::vector<InterfaceArtifactDigest> proof_references;
+	std::vector<InterfaceArtifactDigest> fixture_references;
+};
+
+bool MatchInterfaceEvidence(const ProjectConfig &project, const std::string &project_directory,
+	const SourceAnalysis &source, const InterfaceBindingPlan &bindings, const std::vector<Win64CallFrame> &frames,
+	std::vector<InterfaceEvidenceMatch> &matches, ProjectError &error);
+
+} // namespace regionvm
+
+#endif

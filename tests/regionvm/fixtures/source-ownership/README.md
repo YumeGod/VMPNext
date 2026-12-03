@@ -8,6 +8,8 @@
 python .\tests\regionvm\fixtures\source-ownership\run_fixture.py --output <new-evidence-directory>
 ```
 
+传入 `--suite all` 可在同一新目录执行源码归属、原生效果和外调夹具。命令可选 `--console .\bin\64\Debug\VMProtectCon.exe` 复验对应的普通 CLI 报告。
+
 实际使用 `ml64`、`cl /Od /MTd /Z7 /guard:cf` 及 `link /DLL /MACHINE:X64 /DYNAMICBASE /GUARD:CF`。`projects/` 保存九个原始 `.vmp` 输入，构建时核对项目与独立合同，并复制到各自 DLL 和 MAP 的旁边。输出还包含 DLL、原 MAP、PDB、逐命令日志、`dumpbin` 的汇编与元数据，以及 `source-ownership-manifest.json`。清单带 SHA-256、实际工具版本、元数据表项字节、逐 RVA 指令和可复核的文件偏移。
 
 传入 `--console` 后会在同一次运行中验证普通 Debug x64 CLI。还可通过 `--manifest` 重用已经生成的 DLL、MAP 和项目，将复验写入新的输出目录。

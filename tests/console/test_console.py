@@ -89,7 +89,7 @@ class ConsoleTests(unittest.TestCase):
         )
         output_path = self.cwd / "protected.exe"
         sentinel = b"previously published output\x00\xff"
-        reason = b"[backend-not-ready]" if sys.platform == "win32" else b"[unsupported-regionvm-host]"
+        reason = b"[missing-external-call-descriptor]" if sys.platform == "win32" else b"[unsupported-regionvm-host]"
         output_path.write_bytes(sentinel)
         old_mtime = output_path.stat().st_mtime_ns
         for args in ((project_path.name, output_path.name),
@@ -97,6 +97,8 @@ class ConsoleTests(unittest.TestCase):
             with self.subTest(args=args):
                 output = self.run_regionvm_console(*args, expected=1)
                 self.assertIn(reason, output)
+                if sys.platform == "win32":
+                    self.assertIn(b"RVA=0x1033", output)
                 self.assertNotIn(b"Compiled", output)
                 self.assertEqual(output_path.read_bytes(), sentinel)
                 self.assertEqual(output_path.stat().st_mtime_ns, old_mtime)
@@ -258,7 +260,7 @@ class ConsoleTests(unittest.TestCase):
             encoding="utf-8",
         )
         output = self.run_regionvm_console(project.name, "new.exe", expected=1)
-        reason = b"[backend-not-ready]" if sys.platform == "win32" else b"[unsupported-regionvm-host]"
+        reason = b"[missing-external-call-descriptor]" if sys.platform == "win32" else b"[unsupported-regionvm-host]"
         self.assertIn(reason, output)
         self.assertFalse((self.cwd / "new.exe").exists())
 
@@ -282,11 +284,12 @@ class ConsoleTests(unittest.TestCase):
         input_path = self.cwd / "app.exe"
         shutil.copyfile(fixtures / "win64-app-msvc-amd64", input_path)
         project = self.cwd / "order.vmp"
+        entry_rva = 0x4C80
         seed = "0123456789abcdef" * 4
         project.write_text(
             '<Document Version="2"><Protection InputFileName="app.exe" VMCodeSectionName=".rvm" '
             'VMBackend="regionvm" RegionVMSeed="' + seed + '">'
-            '<Regions><Region Id="order"><Member RVA="0x1000"/></Region></Regions>'
+            f'<Regions><Region Id="order"><Member RVA="{entry_rva:#x}"/></Region></Regions>'
             '</Protection><Script><![CDATA[error("embedded source ran")]]></Script></Document>',
             encoding="utf-8",
         )
@@ -328,14 +331,27 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(source["run_id"], run.name)
             self.assertTrue(source["accepted"])
             self.assertEqual(source["input_sha256"], evidence["input_sha256"])
-            entry = next(row for row in source["instructions"] if row["rva"] == 0x1000)
+            entry = next(row for row in source["instructions"] if row["rva"] == entry_rva)
             source_bytes = bytes.fromhex(entry["bytes"])
             offset = entry["file_offset"]
             self.assertEqual(entry["region_id"], "order")
             self.assertEqual(source_bytes, input_path.read_bytes()[offset:offset + len(source_bytes)])
+            self.assertEqual(len(entry["operands"]), 3)
+            lift = json.loads((run / evidence["source_lift_file"]).read_text(encoding="utf-8"))
+            self.assertEqual(lift["run_id"], run.name)
+            self.assertTrue(lift["complete"])
+            self.assertEqual(lift["owned_instruction_count"], lift["lifted_instruction_count"])
+            lifted_entry = next(block for region in lift["regions"] for block in region["blocks"] if block["rva"] == entry_rva)
+            self.assertIsInstance(lifted_entry["input"]["rflags_rest"], int)
+            self.assertIsInstance(lifted_entry["output"]["rflags_rest"], int)
+            binding = json.loads((run / evidence["call_binding_file"]).read_text(encoding="utf-8"))
+            self.assertEqual(binding["run_id"], run.name)
+            self.assertTrue(binding["targets_matched"])
+            self.assertEqual(binding["calls"], [])
+            self.assertIsNone(binding["callee_signatures_verified"])
             self.assertEqual(coverage["denominator"]["frozen"], 1)
             self.assertIsNone(coverage["denominator"]["verified"])
-            self.assertEqual(coverage["records"][0]["source_rva"], 0x1000)
+            self.assertEqual(coverage["records"][0]["source_rva"], entry_rva)
 
     @unittest.skipUnless(sys.platform == "win32", "RegionVM staged publishing requires Windows")
     def test_regionvm_frozen_settings_and_report_failure_preserve_output(self):
