@@ -20,6 +20,8 @@ struct ProjectError {
 	std::string reason;
 	std::string detail;
 	std::string selector;
+	std::string project_sha256;
+	bool regionvm_request = false;
 };
 
 struct Selector {

@@ -50,6 +50,7 @@ private:
 	void close();
 	void ShowError();
 	static Core *core_;
+	Core &owner_;
 	lua_State *state_;
 	std::string text_;
 	bool need_compile_;

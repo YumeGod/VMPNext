@@ -1,5 +1,7 @@
 """Exercise the built console through its public command line."""
 
+import hashlib
+import json
 import shutil
 import subprocess
 import sys
@@ -24,13 +26,18 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(result.returncode, expected, output)
         return output
 
+    def run_regionvm_console(self, *args, expected, report_root=None):
+        if report_root is None:
+            report_root = self.cwd / "regionvm-reports"
+        return self.run_console(*args, "-rvm-report", str(report_root), expected=expected)
+
     def test_usage(self):
         output = self.run_console(expected=1)
-        for option in (b"-pf", b"-sf", b"-lf", b"-bd", b"-wm", b"-we"):
+        for option in (b"-pf", b"-sf", b"-lf", b"-bd", b"-wm", b"-we", b"-rvm-report"):
             self.assertIn(option, output)
 
     def test_missing_option_arguments(self):
-        for option in ("-pf", "-sf", "-wm", "-lf", "-bd"):
+        for option in ("-pf", "-sf", "-wm", "-lf", "-bd", "-rvm-report"):
             with self.subTest(option=option):
                 output = self.run_console("input.exe", option, expected=1)
                 self.assertIn(option.encode(), output)
@@ -63,8 +70,9 @@ class ConsoleTests(unittest.TestCase):
         )
         output = self.run_console(input_name, "output.exe", "-pf", project_name,
                                   "-sf", "check.lua", "-lf", "licenses.xml",
-                                  "-bd", "2024-02-29", "-we", expected=0)
+                                  "-bd", "2024-02-29", "-we", "-rvm-report", "legacy-report", expected=0)
         self.assertIn(b"checked project managers", output)
+        self.assertFalse((self.cwd / "legacy-report").exists())
         with (self.cwd / "output.exe").open("rb") as output:
             self.assertEqual(output.read(2), b"MZ")
 
@@ -87,13 +95,13 @@ class ConsoleTests(unittest.TestCase):
         for args in ((project_path.name, output_path.name),
                      (input_path.name, output_path.name, "-pf", project_path.name)):
             with self.subTest(args=args):
-                output = self.run_console(*args, expected=1)
+                output = self.run_regionvm_console(*args, expected=1)
                 self.assertIn(reason, output)
                 self.assertNotIn(b"Compiled", output)
                 self.assertEqual(output_path.read_bytes(), sentinel)
                 self.assertEqual(output_path.stat().st_mtime_ns, old_mtime)
         output_path.unlink()
-        output = self.run_console(project_path.name, output_path.name, expected=1)
+        output = self.run_regionvm_console(project_path.name, output_path.name, expected=1)
         self.assertIn(reason, output)
         self.assertFalse(output_path.exists())
 
@@ -120,7 +128,18 @@ class ConsoleTests(unittest.TestCase):
                     '</Protection><Script><![CDATA[\n'
                     'function OnBeforeCompilation()\n'
                     '  local core = vmprotect.core()\n'
-                    '  assert(core:outputFileName():match("%.tmp$"))\n'
+                    '  local stage = core:outputFileName()\n'
+                    '  assert(stage:match("%.tmp$"))\n'
+                    '  local function directory(path)\n'
+                    '    return vmprotect.extractFilePath(path):lower():gsub("/", string.char(92))\n'
+                    '  end\n'
+                    '  local project_directory = directory(core:projectFileName())\n'
+                    '  assert(directory(stage):sub(-#project_directory) == project_directory)\n'
+                    '  local staged_file = assert(io.open(stage, "rb"))\n'
+                    '  staged_file:close()\n'
+                    '  local official = assert(io.open("protected.exe", "rb"))\n'
+                    '  assert(official:read("*a") == "existing protected program")\n'
+                    '  official:close()\n'
                     '  assert(core:outputFile())\n'
                     '  local functions = core:outputArchitecture():functions()\n'
                     '  local member = assert(functions:itemByAddress(0x140001000))\n'
@@ -128,7 +147,7 @@ class ConsoleTests(unittest.TestCase):
                     '  print("observed staged RegionVM member")\n' + mutation + '\nend\n'
                     ']]></Script></Document>', encoding="utf-8",
                 )
-                output = self.run_console(project.name, output_path.name, expected=1)
+                output = self.run_regionvm_console(project.name, output_path.name, expected=1)
                 self.assertIn(b"observed staged RegionVM member", output)
                 self.assertIn(reason, output)
                 self.assertEqual(output_path.read_bytes(), sentinel)
@@ -147,12 +166,19 @@ class ConsoleTests(unittest.TestCase):
              '<Procedure Address="0x140001000" CompilationType="0"/></Procedures>' + region,
              b"[region-selection-conflict]"),
         )
-        for source, children, reason in cases:
+        for index, (source, children, reason) in enumerate(cases):
             with self.subTest(source=source, reason=reason):
                 project.write_text('<Document><Protection InputFileName="' + source + '" VMBackend="regionvm">'
                                    + children + '</Protection></Document>', encoding="utf-8")
-                output = self.run_console(project.name, "new.exe", expected=1)
+                report_root = self.cwd / f"selection-report-{index}"
+                output = self.run_regionvm_console(project.name, "new.exe", expected=1, report_root=report_root)
                 self.assertIn(reason, output)
+                if sys.platform == "win32":
+                    report = next(report_root.glob("*/evidence.json"))
+                    evidence = json.loads(report.read_text(encoding="utf-8"))
+                    self.assertEqual(evidence["input_sha256"], hashlib.sha256((self.cwd / source).read_bytes()).hexdigest())
+                    self.assertEqual(evidence["project_sha256"], hashlib.sha256(project.read_bytes()).hexdigest())
+                    self.assertIsNone(evidence["output_sha256"])
                 self.assertFalse((self.cwd / "new.exe").exists())
                 self.assertEqual(list(self.cwd.glob(".~regionvm-*")), [])
 
@@ -165,7 +191,7 @@ class ConsoleTests(unittest.TestCase):
             '<Document><Protection Broken=><Regions><Region Id="order">'
             '<Member RVA="0x1000"/></Region></Regions></Protection></Document>', encoding="utf-8",
         )
-        output = self.run_console(input_path.name, "new.exe", expected=1)
+        output = self.run_regionvm_console(input_path.name, "new.exe", expected=1)
         self.assertIn(b"[invalid-project-xml]", output)
         self.assertIn(b"app.exe.vmp", output)
         self.assertFalse((self.cwd / "new.exe").exists())
@@ -191,12 +217,12 @@ class ConsoleTests(unittest.TestCase):
         for project_xml, reason in cases:
             with self.subTest(project_xml=project_xml):
                 project.write_text(project_xml, encoding="utf-8")
-                output = self.run_console("app.exe", "new.exe", expected=1)
+                output = self.run_regionvm_console("app.exe", "new.exe", expected=1)
                 self.assertIn(b"[" + reason + b"]", output)
                 self.assertFalse((self.cwd / "new.exe").exists())
 
         project.write_text(strict, encoding="utf-16")
-        output = self.run_console("app.exe", "new.exe", expected=1)
+        output = self.run_regionvm_console("app.exe", "new.exe", expected=1)
         self.assertIn(b"[invalid-project-xml]", output)
         self.assertFalse((self.cwd / "new.exe").exists())
 
@@ -218,7 +244,7 @@ class ConsoleTests(unittest.TestCase):
         for markup in invalid:
             with self.subTest(markup=markup):
                 project.write_text(start + markup + end, encoding="utf-8")
-                output = self.run_console(project.name, "new.exe", expected=1)
+                output = self.run_regionvm_console(project.name, "new.exe", expected=1)
                 self.assertIn(b"[invalid-project-xml]", output)
                 self.assertFalse((self.cwd / "new.exe").exists())
 
@@ -231,7 +257,7 @@ class ConsoleTests(unittest.TestCase):
             '</RegionVMInterfaces><Documentation><![CDATA[&unknown; &]]></Documentation>' + end,
             encoding="utf-8",
         )
-        output = self.run_console(project.name, "new.exe", expected=1)
+        output = self.run_regionvm_console(project.name, "new.exe", expected=1)
         reason = b"[backend-not-ready]" if sys.platform == "win32" else b"[unsupported-regionvm-host]"
         self.assertIn(reason, output)
         self.assertFalse((self.cwd / "new.exe").exists())
@@ -249,6 +275,104 @@ class ConsoleTests(unittest.TestCase):
         )
         self.run_console("legacy.vmp", "legacy.exe", expected=0)
         self.assertEqual((self.cwd / "legacy.exe").read_bytes()[:2], b"MZ")
+
+    @unittest.skipUnless(sys.platform == "win32", "RegionVM evidence publication requires Windows")
+    def test_regionvm_external_script_report_records_actual_hooks_and_inputs(self):
+        fixtures = Path(__file__).resolve().parents[1] / "fixtures"
+        input_path = self.cwd / "app.exe"
+        shutil.copyfile(fixtures / "seh-x64", input_path)
+        project = self.cwd / "order.vmp"
+        seed = "0123456789abcdef" * 4
+        project.write_text(
+            '<Document Version="2"><Protection InputFileName="app.exe" VMCodeSectionName=".rvm" '
+            'VMBackend="regionvm" RegionVMSeed="' + seed + '">'
+            '<Regions><Region Id="order"><Member RVA="0x1000"/></Region></Regions>'
+            '</Protection><Script><![CDATA[error("embedded source ran")]]></Script></Document>',
+            encoding="utf-8",
+        )
+        script = self.cwd / "override.lua"
+        script.write_text(
+            'print("external-top")\nfunction OnBeforeCompilation()\n'
+            '  assert(vmprotect.core():outputFileName():match("%.tmp$"))\n'
+            '  print("external-before")\nend\n', encoding="utf-8",
+        )
+        report_root = self.cwd / "evidence"
+        invocations = ((project.name, "out.exe"), (input_path.name, "out.exe", "-pf", project.name))
+        for args in invocations:
+            output = self.run_regionvm_console(*args, "-sf", script.name, "-we", expected=1, report_root=report_root)
+            self.assertIn(b"[backend-not-ready]", output)
+            self.assertLess(output.index(b"external-top"), output.index(b"external-before"))
+            self.assertNotIn(b"embedded source ran", output)
+            self.assertFalse((self.cwd / "out.exe").exists())
+        directories = list(report_root.iterdir())
+        self.assertEqual(len(directories), 2)
+        for run in directories:
+            raw = (run / "evidence.json").read_text(encoding="utf-8")
+            self.assertNotIn(seed, raw)
+            evidence = json.loads(raw)
+            coverage = json.loads((run / "coverage.json").read_text(encoding="utf-8"))
+            self.assertEqual(evidence["run_id"], run.name)
+            self.assertEqual(evidence["run_id"], coverage["run_id"])
+            self.assertEqual(evidence["schema_version"], 1)
+            self.assertEqual(evidence["scope"], "build")
+            self.assertNotEqual(evidence["schema_kind"], coverage["schema_kind"])
+            self.assertEqual(evidence["status"], "unsupported")
+            self.assertEqual(evidence["reason"], "backend-not-ready")
+            self.assertEqual(evidence["input_sha256"], hashlib.sha256(input_path.read_bytes()).hexdigest())
+            self.assertEqual(evidence["project_sha256"], hashlib.sha256(project.read_bytes()).hexdigest())
+            self.assertEqual(evidence["script_sha256"], hashlib.sha256(script.read_bytes()).hexdigest())
+            self.assertRegex(evidence["configuration_sha256"], r"^[0-9a-f]{64}$")
+            self.assertIsNone(evidence["output_sha256"])
+            self.assertEqual(evidence["observed_hooks"], ["top-level", "OnBeforeCompilation"])
+            self.assertEqual(coverage["denominator"]["frozen"], 1)
+            self.assertIsNone(coverage["denominator"]["verified"])
+            self.assertEqual(coverage["records"][0]["source_rva"], 0x1000)
+
+    @unittest.skipUnless(sys.platform == "win32", "RegionVM staged publishing requires Windows")
+    def test_regionvm_frozen_settings_and_report_failure_preserve_output(self):
+        fixtures = Path(__file__).resolve().parents[1] / "fixtures"
+        shutil.copyfile(fixtures / "seh-x64", self.cwd / "app.exe")
+        project = self.cwd / "order.vmp"
+        old_output = self.cwd / "protected.exe"
+        old_output.write_bytes(b"unchanged despite hook failure")
+        project.write_text(
+            '<Document><Protection InputFileName="app.exe" VMBackend="regionvm">'
+            '<Regions><Region Id="order"><Member RVA="0x1000"/></Region></Regions>'
+            '</Protection><Script><![CDATA[function OnBeforeCompilation()\n'
+            '  vmprotect.core():setOutputFileName("wrong.exe")\nend]]></Script></Document>',
+            encoding="utf-8",
+        )
+        output = self.run_regionvm_console(project.name, old_output.name, expected=1)
+        self.assertIn(b"[frozen-regionvm-config]", output)
+        report = next((self.cwd / "regionvm-reports").glob("*/evidence.json"))
+        self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["reason"], "frozen-regionvm-config")
+        self.assertFalse((self.cwd / "wrong.exe").exists())
+        self.assertEqual(old_output.read_bytes(), b"unchanged despite hook failure")
+        self.assertEqual(list(self.cwd.glob(".~regionvm-*")), [])
+
+        unavailable_root = self.cwd / "not-a-directory"
+        unavailable_root.write_bytes(b"preserve this report path")
+        output = self.run_regionvm_console(project.name, old_output.name, expected=1, report_root=unavailable_root)
+        self.assertIn(b"[regionvm-report-write-failed]", output)
+        self.assertEqual(unavailable_root.read_bytes(), b"preserve this report path")
+        self.assertEqual(old_output.read_bytes(), b"unchanged despite hook failure")
+
+    @unittest.skipUnless(sys.platform == "win32", "RegionVM evidence publication requires Windows")
+    def test_regionvm_configuration_failure_reports_only_observed_inputs(self):
+        project = self.cwd / "order.vmp"
+        project.write_bytes(b'<Document><Protection VMBackend="regionvm" RegionVMProfile="bootstrap"/></Document>')
+        output = self.run_regionvm_console(project.name, "new.exe", expected=1)
+        self.assertIn(b"[invalid-regionvm-profile]", output)
+        report = next((self.cwd / "regionvm-reports").iterdir())
+        evidence = json.loads((report / "evidence.json").read_text(encoding="utf-8"))
+        coverage = json.loads((report / "coverage.json").read_text(encoding="utf-8"))
+        self.assertEqual(evidence["project_sha256"], hashlib.sha256(project.read_bytes()).hexdigest())
+        self.assertIsNone(evidence["input_sha256"])
+        self.assertIsNone(evidence["script_sha256"])
+        self.assertIsNone(evidence["output_sha256"])
+        self.assertIsNone(coverage["requested_profile"])
+        self.assertIsNone(coverage["denominator"]["requested"])
+        self.assertFalse((self.cwd / "new.exe").exists())
 
 
 if __name__ == "__main__":

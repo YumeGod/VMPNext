@@ -1,5 +1,6 @@
 #include "objects.h"
 #include "files.h"
+#include "core.h"
 #include "lang.h"
 #include "script.h"
 #include "regionvm_product.h"
@@ -20,6 +21,38 @@ private:
 };
 
 } // namespace
+
+StagedOutputView::StagedOutputView(Core &core, IFile &image, const std::string &path) : core_(core)
+{
+	core_.regionvm_staged_path_ = path;
+	core_.output_file_ = &image;
+	core_.output_architecture_ = nullptr;
+}
+
+StagedOutputView::~StagedOutputView()
+{
+	DetachOutput();
+	core_.regionvm_staged_path_.clear();
+}
+
+void StagedOutputView::DetachOutput()
+{
+	core_.output_file_ = nullptr;
+	core_.output_architecture_ = nullptr;
+}
+
+#ifdef _WIN32
+bool FinalizeStagedOutput(RegionVMTransaction &transaction, const std::function<void()> &close_writer,
+	const std::function<void()> &final_hook, const RegionVMTransaction::Validator &verify, std::string &error)
+{
+	close_writer();
+	if (!transaction.Seal(error))
+		return false;
+	if (final_hook)
+		final_hook();
+	return transaction.Publish(verify, error);
+}
+#endif
 
 bool RunProjectScript(IArchitecture &input, Script &script, BuildContext &build)
 {

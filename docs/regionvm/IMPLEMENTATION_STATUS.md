@@ -10,9 +10,10 @@
 | M0.2 旧产品基线 | Completed | Debug x64 同一原生 PE、四种公开业务、23 个用例。注册配置 N/V/U/M 均逐例验证；未注册拒绝、未知超时、未执行分别留档。六份旧后端 PE 的实际构造和普通 CLI 产物散列一致。 |
 | M0.3 独立协议 | Blocked | M0.2 基线提交 `b947275`。公开样本、实验臂、校准和统计规则已登记；尚无独立分析者清单、隐藏样本承诺、独立判分端和用于选主 B 的独立实测。[协议草案](VALIDATION_PROTOCOL.json) |
 | M1.1 项目配置往返 | Completed | 提交 `d72b81e`。Debug x64 已核验 Core 往返、模板、重复打开、接口表、错误输入及正常 CLI 三种入口。运行目录和适用范围见下文。 |
-| M1.2 请求锁定与分派 | Completed | Windows Debug 已实测来源合并、SDK 锁定、严格分派及暂存事务，三种 legacy 模式各通过 23 个业务用例。 |
-| M1.3 CLI 与 Lua | In Progress | 两个存活 Core 的 Lua 身份、嵌套异常、报告写入及冻结边界正在集成验证。 |
-| M2.1–M2.3 源语义 | Pending | 依赖 M1。所有权、提升、外调与回调绑定待验证。 |
+| M1.2 请求锁定与分派 | Completed | 提交 `672ad83`。Windows Debug 已实测来源合并、SDK 锁定、严格分派及暂存事务，三种 legacy 模式各通过 23 个业务用例。 |
+| M1.3 CLI 与 Lua | Completed | 两个存活 Core 交替执行及嵌套异常、真实 CLI 暂存视图、最终钩子交接与构建报告均已按本阶段验证。正常生成的 RegionVM PE 仍由 M5 验收。 |
+| M2.1 入口与所有权 | In Progress | 已核对独立 Win64 夹具及原字节。前端归属与正常入口结果待测。 |
+| M2.2–M2.3 源语义 | Pending | 依赖 M2.1。指令／效果提升、外调与回调绑定待验证。 |
 | M3.1–M3.2 语义验证 | Pending | 依赖 M2。原生差分、参考执行器和实例化证明待验证。 |
 | M4.1–M4.3 区域生成 | Pending | 依赖 M3。联合表示和四项机制均待实现及验证。 |
 | M5.1–M5.2 PE 与公开入口 | Pending | 依赖 M4。最终 PE 的代码、权限、展开和真实入口执行待验证。 |
@@ -43,6 +44,8 @@
 ## 当前配置与 Debug x64 基线
 
 后续工程使用用户指定的 Debug x64 配置。正式构建入口的 `-Configuration Debug` 将 Core、Console 和 Test 都指向相同的配置，并选择 `debug/lib/ffi.lib`。脚本在执行 Debug 测试前把本地 `core/VMProtectLicense.ini` 放到实际 CLI 旁，默认部署目录为 `bin/win-x64-debug`。许可内容和横幅中的身份字段不写入报告。
+
+用户明确指定 Debug 后，早期构建入口验证中还执行过一次省略 `-Configuration` 的兼容性命令，实际选中了 Release。该条运行在 M0.1 记录中标为 `historical_release_compatibility`。本页的 Debug 验收数字均来自显式传入 `-Configuration Debug` 的运行。
 
 ```powershell
 .\build.bat -Configuration Debug -Target Core
@@ -112,6 +115,16 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 主仓库 Debug Test 和 Console 分别耗时 122.953 秒和 0.799 秒，均退出 0。Core 88 项、runtime 23 项、CLI 12 项，包括实际工程往返后的顺序无关性检查。单独保留的选择与事务 GTest 为 13/13。部署 CLI 为 22,562,304 字节，SHA-256 为 `091082045aa666c09dce28b13bb6303aa36c5f5bd0bca01afb37745be4c8a046`。同一 CLI 在 24 项严格入口检查中全部按预期拒绝，其中 23 个已有 PE 的哈希和写入时间不变，逐个仍能输出 `shipping 131`。另一个原先不存在的目标仍不存在。各次调用均未留下暂存文件。
 
 同一 Debug CLI 使用注册配置，从 M0 冻结的原生输入分别生成 Virtualization、Ultra、Mutation，各产物 23/23 项实跑通过。实物及资源数据在 `tmp/regionvm/m12-debug-final-legacy/`，工程证据和三份关联报告在 `tmp/regionvm/m12-debug-final/`。六项事务单测直接验证校验句柄、发布文件身份、替换前的旧文件、目标占用和换件拒绝。它们未运行 RegionVM 机器码；正常 RegionVM PE 的发布、全部写入故障与跨进程矩阵在 M5/M6 验收。独立保护强度仍为 `not_run`。
+
+## M1.3 Lua 绑定与构建报告
+
+`core/script.*` 为每个 Script 绑定其所属 Core。顶层脚本、回调以及 Lua 状态关闭时临时安装该绑定，退出后恢复先前的对象。旧基线的两个活 Core 用例出现过打印和嵌套回调路由到错误 Core 的行为。现已验证交替调用、内层抛错后外层继续、顶层脚本出错后的恢复和 legacy 钩子顺序。[Lua 用例](../../tests/core/regionvm_lua_tests.cc)
+
+正常 CLI 支持 `-rvm-report <目录>`。默认目录在当前用户 LocalAppData 下，每次运行创建新目录。Core 在报告中关联实际读取的项目、输入与生效脚本，两个编译侧 JSON 含 `scope=build`。其中一次实测在 Lua 顶层覆盖测试目录中的原始 PE、VMP 和脚本，结果仍对应读取时的三份摘要。畸形工程在解析出声明之前失败时，未知分母和 profile 保留为 null。对不可写的报告根，CLI 返回错误，旧 EXE 仍可执行。[报告实现](../../core/regionvm_report.cc) · [CLI 验收用例](../../tests/console/test_console.py)
+
+主仓库正式 Debug Test、Console 退出码均为 0，耗时分别为 128.445 秒和 0.776 秒。核心 97 项、runtime 23 项、CLI 15 项。另用同次 Core 测试产物保留 Lua 和报告套件的 9/9 GTest XML。部署 CLI 为 22,703,104 字节，SHA-256 为 `d5d5da37b7a339b044244b89ff885f6b0e81aedfce6d68ffbad51216f0a8a04e`。在两种 CLI 工程入口验证内嵌及外置脚本、独立报告和旧输出。严格 CLI 的 `OnBeforeCompilation` 能观察同目录暂存件，正式目标保持原样。以真实良性 PE 驱动同一末端事务函数，验证写流关闭后 `outputFile()==nil`、最终钩子同步写入可被验证句柄读到，以及钩子抛错时清理暂存并保全原文件。
+
+复核数据位于 `tmp/regionvm/m13-debug-main/` 和 `tmp/regionvm/m13-debug-main-public/`。此阶段的严格后端在发射前返回 `backend-not-ready`；完整 RegionVM 产品走过所有写盘钩子、最终校验和实际发布仍待 M5/M6。发布前验证过暂存文件与完成正式改名是两个阶段，后续须同时核验具名目标和发布结果。
 
 ## 产品与强度结论
 

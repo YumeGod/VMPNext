@@ -17,6 +17,7 @@ struct ProjectConfig {
 	Backend backend = Backend::Legacy;
 	bool random_seed = true;
 	std::array<uint8_t, 32> seed = {};
+	std::string source_sha256;
 	std::vector<Region> regions;
 	bool has_interfaces = false;
 	InterfaceTable interfaces;

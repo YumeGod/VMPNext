@@ -1,0 +1,278 @@
+#include "../../core/regionvm_report.h"
+
+#ifdef _WIN32
+
+#include "../../core/osutils.h"
+#include "../../core/streams.h"
+
+#include <aclapi.h>
+#include <shlobj.h>
+
+namespace {
+
+using namespace regionvm;
+
+const char abc_digest[] = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+const char binary_digest[] = "59b271ae1bbcb1d31d41929817f4b16fb439eb4f31520b5ad1d5ce98920a7138";
+
+class ScratchDirectory {
+public:
+	ScratchDirectory()
+	{
+		WCHAR temp[MAX_PATH];
+		WCHAR reserved[MAX_PATH];
+		const DWORD length = GetTempPathW(MAX_PATH, temp);
+		if (length && length < MAX_PATH && GetTempFileNameW(temp, L"RVR", 0, reserved) &&
+			DeleteFileW(reserved) && CreateDirectoryW(reserved, nullptr))
+			root_ = os::ToUTF8(reserved);
+	}
+	~ScratchDirectory()
+	{
+		for (const auto &directory : runs_) {
+			DeleteFileW(os::FromUTF8(os::CombinePaths(directory.c_str(), "evidence.json")).c_str());
+			DeleteFileW(os::FromUTF8(os::CombinePaths(directory.c_str(), "coverage.json")).c_str());
+			RemoveDirectoryW(os::FromUTF8(directory).c_str());
+		}
+		for (const auto &file : files_)
+			DeleteFileW(os::FromUTF8(file).c_str());
+		for (const auto &directory : children_)
+			RemoveDirectoryW(os::FromUTF8(directory).c_str());
+		if (!root_.empty())
+			RemoveDirectoryW(os::FromUTF8(root_).c_str());
+	}
+	const std::string &root() const { return root_; }
+	void AddRun(const BuildResult &result) { runs_.push_back(result.directory); }
+	void AddFile(const std::string &file) { files_.push_back(file); }
+	void AddChild(const std::string &name) { children_.push_back(name); }
+
+private:
+	std::string root_;
+	std::vector<std::string> runs_;
+	std::vector<std::string> files_;
+	std::vector<std::string> children_;
+};
+
+bool ReadText(const std::string &directory, const char *name, std::string &contents)
+{
+	FileStream file;
+	if (!file.Open(os::CombinePaths(directory.c_str(), name).c_str(), fmOpenRead | fmShareDenyNone))
+		return false;
+	contents = file.ReadAll();
+	return true;
+}
+
+class BrokenRead : public MemoryStream {
+public:
+	size_t Read(void *, size_t) override { throw std::runtime_error("Read failed"); }
+};
+
+TEST(RegionVMReportTest, ComputesSha256OfExactBytesAndRestoresStreamOffset)
+{
+	std::string hash;
+	ASSERT_TRUE(Sha256(std::string(), hash));
+	EXPECT_EQ("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", hash);
+	ASSERT_TRUE(Sha256(std::string("abc"), hash));
+	EXPECT_EQ(abc_digest, hash);
+	const char bytes[] = { 'a', '\0', 'b' };
+	ASSERT_TRUE(Sha256(std::string(bytes, sizeof(bytes)), hash));
+	EXPECT_EQ(binary_digest, hash);
+
+	MemoryStream input;
+	ASSERT_EQ(sizeof(bytes), input.Write(bytes, sizeof(bytes)));
+	ASSERT_EQ(1u, input.Seek(1, soBeginning));
+	ASSERT_TRUE(Sha256(input, hash));
+	EXPECT_EQ(binary_digest, hash);
+	EXPECT_EQ(1u, input.Tell());
+
+	BrokenRead broken;
+	ASSERT_EQ(sizeof(bytes), broken.Write(bytes, sizeof(bytes)));
+	ASSERT_EQ(2u, broken.Seek(2, soBeginning));
+	EXPECT_FALSE(Sha256(broken, hash));
+	EXPECT_EQ(binary_digest, hash);
+	EXPECT_EQ(2u, broken.Tell());
+}
+
+TEST(RegionVMReportTest, HashesBorrowedHandleAndRestoresOffset)
+{
+	ScratchDirectory scratch;
+	ASSERT_FALSE(scratch.root().empty());
+	const std::string name = os::CombinePaths(scratch.root().c_str(), "probe-input");
+	scratch.AddFile(name);
+	const HANDLE file = CreateFileW(os::FromUTF8(name).c_str(), GENERIC_READ | GENERIC_WRITE,
+		0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+	ASSERT_NE(INVALID_HANDLE_VALUE, file);
+	DWORD written = 0;
+	EXPECT_TRUE(WriteFile(file, "abc", 3, &written, nullptr));
+	EXPECT_EQ(3u, written);
+	LARGE_INTEGER offset{};
+	offset.QuadPart = 1;
+	EXPECT_TRUE(SetFilePointerEx(file, offset, nullptr, FILE_BEGIN));
+	std::string hash;
+	EXPECT_TRUE(Sha256(file, hash));
+	EXPECT_EQ(abc_digest, hash);
+	LARGE_INTEGER zero{};
+	LARGE_INTEGER current{};
+	EXPECT_TRUE(SetFilePointerEx(file, zero, &current, FILE_CURRENT));
+	EXPECT_EQ(1, current.QuadPart);
+	EXPECT_TRUE(CloseHandle(file));
+	EXPECT_FALSE(Sha256(INVALID_HANDLE_VALUE, hash));
+}
+
+bool IsPrivateRunDirectory(const std::string &directory)
+{
+	PACL acl = nullptr;
+	PSECURITY_DESCRIPTOR descriptor = nullptr;
+	std::wstring path = os::FromUTF8(directory);
+	const auto status = GetNamedSecurityInfoW(&path[0], SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+		nullptr, nullptr, &acl, nullptr, &descriptor);
+	if (status != ERROR_SUCCESS)
+		return false;
+	SECURITY_DESCRIPTOR_CONTROL control{};
+	DWORD revision = 0;
+	ACCESS_ALLOWED_ACE *entry = nullptr;
+	const bool private_acl = acl && acl->AceCount == 1 && GetSecurityDescriptorControl(descriptor, &control, &revision) &&
+		(control & SE_DACL_PROTECTED) && GetAce(acl, 0, reinterpret_cast<void **>(&entry)) &&
+		entry->Header.AceType == ACCESS_ALLOWED_ACE_TYPE;
+	HANDLE token = nullptr;
+	bool user_matches = false;
+	if (private_acl && OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+		DWORD needed = 0;
+		GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
+		std::vector<uint8_t> user(needed);
+		if (needed && GetTokenInformation(token, TokenUser, user.data(), needed, &needed))
+			user_matches = EqualSid(reinterpret_cast<TOKEN_USER *>(user.data())->User.Sid, &entry->SidStart) != FALSE;
+		CloseHandle(token);
+	}
+	LocalFree(descriptor);
+	return user_matches;
+}
+
+TEST(RegionVMReportTest, RecordsSeparatePrivateRunsAndEscapesUtf8Json)
+{
+	ScratchDirectory scratch;
+	ASSERT_FALSE(scratch.root().empty());
+	const std::string nested = os::CombinePaths(scratch.root().c_str(), "report-\xe9\x9b\xaa");
+	scratch.AddChild(nested);
+	BuildResult first;
+	first.requested = true;
+	first.declarations_captured = true;
+	first.requested_regions = 1;
+	first.stage = "freeze";
+	first.status = "failed";
+	first.reason = "backend-not-ready";
+	first.detail = "quote \" and slash \\ and line\n\xe9\x9b\xaa";
+	first.project_sha256 = binary_digest;
+	first.input_sha256 = abc_digest;
+	first.observed_hooks = { "project", "OnBeforeCompilation" };
+	ReportMember member;
+	member.region_id = "shipping";
+	member.input_selector = "MapAddress=shipping_charge";
+	member.member = "shipping_charge";
+	member.resolved = true;
+	member.frozen = true;
+	member.source_rva = 4096;
+	first.members.push_back(member);
+	BuildResult second = first;
+	second.reason = "region-selection-conflict";
+	second.diagnostic_selector = "RVA=0x1000";
+	second.members[0].frozen = false;
+	std::string error;
+	ASSERT_TRUE(WriteBuildResult(first, nested, error)) << error;
+	scratch.AddRun(first);
+	ASSERT_TRUE(WriteBuildResult(second, nested, error)) << error;
+	scratch.AddRun(second);
+	EXPECT_EQ(32u, first.run_id.size());
+	EXPECT_EQ(std::string::npos, first.run_id.find_first_not_of("0123456789abcdef"));
+	EXPECT_NE(first.run_id, second.run_id);
+	EXPECT_NE(first.directory, second.directory);
+	EXPECT_TRUE(IsPrivateRunDirectory(first.directory));
+	EXPECT_TRUE(IsPrivateRunDirectory(second.directory));
+
+	std::string evidence;
+	std::string coverage;
+	std::string other;
+	ASSERT_TRUE(ReadText(first.directory, "evidence.json", evidence));
+	ASSERT_TRUE(ReadText(first.directory, "coverage.json", coverage));
+	ASSERT_TRUE(ReadText(second.directory, "evidence.json", other));
+	EXPECT_NE(std::string::npos, evidence.find(first.run_id));
+	EXPECT_NE(std::string::npos, coverage.find(first.run_id));
+	EXPECT_NE(std::string::npos, evidence.find("\"scope\": \"build\""));
+	EXPECT_NE(std::string::npos, evidence.find("\"schema_kind\": \"regionvm-build-result\""));
+	EXPECT_NE(std::string::npos, coverage.find("\"scope\": \"build\""));
+	EXPECT_NE(std::string::npos, coverage.find("\"schema_kind\": \"regionvm-build-request-coverage\""));
+	EXPECT_NE(std::string::npos, evidence.find(std::string("\"project_sha256\": \"") + binary_digest + "\""));
+	EXPECT_NE(std::string::npos, evidence.find(abc_digest));
+	EXPECT_NE(std::string::npos, evidence.find("\"output_sha256\": null"));
+	EXPECT_NE(std::string::npos, evidence.find("quote \\\" and slash \\\\ and line\\u000a\xe9\x9b\xaa"));
+	EXPECT_NE(std::string::npos, evidence.find("[\"project\", \"OnBeforeCompilation\"]"));
+	EXPECT_NE(std::string::npos, coverage.find("\"source_rva\": 4096"));
+	EXPECT_NE(std::string::npos, coverage.find("\"frozen\": 1, \"linked\": null, \"verified\": null"));
+	EXPECT_NE(std::string::npos, other.find("region-selection-conflict"));
+	EXPECT_EQ(std::string::npos, evidence.find(second.run_id));
+}
+
+TEST(RegionVMReportTest, RejectsInvalidRootAndDataWithoutPublishingRunId)
+{
+	ScratchDirectory scratch;
+	ASSERT_FALSE(scratch.root().empty());
+	const std::string file = os::CombinePaths(scratch.root().c_str(), "existing-file");
+	scratch.AddFile(file);
+	const HANDLE existing = CreateFileW(os::FromUTF8(file).c_str(), GENERIC_WRITE,
+		0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+	ASSERT_NE(INVALID_HANDLE_VALUE, existing) << GetLastError();
+	DWORD written = 0;
+	EXPECT_TRUE(WriteFile(existing, "abc", 3, &written, nullptr));
+	EXPECT_EQ(3u, written);
+	EXPECT_TRUE(CloseHandle(existing));
+	BuildResult result;
+	result.requested = true;
+	result.status = "failed";
+	std::string error;
+	EXPECT_FALSE(WriteBuildResult(result, file, error));
+	EXPECT_EQ("report-root-not-directory", error);
+	EXPECT_TRUE(result.run_id.empty());
+	EXPECT_TRUE(result.directory.empty());
+	std::string contents;
+	ASSERT_TRUE(ReadText(scratch.root(), "existing-file", contents));
+	EXPECT_EQ("abc", contents);
+	result.detail = "\xff";
+	EXPECT_FALSE(WriteBuildResult(result, scratch.root(), error));
+	EXPECT_EQ("report-invalid-data", error);
+	EXPECT_TRUE(result.run_id.empty());
+}
+
+TEST(RegionVMReportTest, UsesLocalAppDataForTheDefaultRoot)
+{
+	ScratchDirectory scratch;
+	BuildResult result;
+	result.requested = true;
+	result.stage = "freeze";
+	result.status = "failed";
+	result.reason = "backend-not-ready";
+	std::string error;
+	ASSERT_TRUE(WriteBuildResult(result, "", error)) << error;
+	scratch.AddRun(result);
+	WCHAR local[MAX_PATH];
+	ASSERT_TRUE(SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, local)));
+	const std::string root = os::ToUTF8(local) + "\\VMProtect\\RegionVM\\builds\\";
+	EXPECT_EQ(root + result.run_id, result.directory);
+	EXPECT_TRUE(IsPrivateRunDirectory(result.directory));
+	std::string coverage;
+	ASSERT_TRUE(ReadText(result.directory, "coverage.json", coverage));
+	EXPECT_NE(std::string::npos, coverage.find("\"requested_profile\": null"));
+	EXPECT_NE(std::string::npos, coverage.find("\"requested_regions\": null"));
+	EXPECT_NE(std::string::npos, coverage.find("\"requested\": null, \"parsed\": null, \"resolved\": null, \"frozen\": null"));
+
+	BuildResult empty = result;
+	empty.declarations_captured = true;
+	ASSERT_TRUE(WriteBuildResult(empty, scratch.root(), error)) << error;
+	scratch.AddRun(empty);
+	ASSERT_TRUE(ReadText(empty.directory, "coverage.json", coverage));
+	EXPECT_NE(std::string::npos, coverage.find("\"requested_profile\": \"max\""));
+	EXPECT_NE(std::string::npos, coverage.find("\"requested_regions\": 0"));
+	EXPECT_NE(std::string::npos, coverage.find("\"requested\": 0, \"parsed\": 0, \"resolved\": 0, \"frozen\": 0"));
+}
+
+} // namespace
+
+#endif

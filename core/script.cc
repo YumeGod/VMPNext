@@ -8759,11 +8759,39 @@ int WatermarkBinder::set_blocked(lua_State *state)
 
 Core *Script::core_ = NULL;
 
-Script::Script(Core *owner)
-	: state_(NULL), need_compile_(true) 
-{
-	core_ = owner;
+namespace {
+
+class ScopedCoreBinding {
+public:
+	ScopedCoreBinding(Core *&binding, Core &owner)
+		: binding_(binding), previous_(binding)
+	{
+		binding_ = &owner;
+	}
+	~ScopedCoreBinding() { binding_ = previous_; }
+
+	ScopedCoreBinding(const ScopedCoreBinding &) = delete;
+	ScopedCoreBinding &operator=(const ScopedCoreBinding &) = delete;
+
+private:
+	Core *&binding_;
+	Core *previous_;
 };
+
+std::string LuaErrorMessage(lua_State *state)
+{
+	const char *message = lua_tostring(state, -1);
+	std::string text = message ? message : "Lua raised a non-string error";
+	std::replace(text.begin(), text.end(), '\r', ' ');
+	return text;
+}
+
+} // namespace
+
+Script::Script(Core *owner)
+	: owner_(*owner), state_(NULL), need_compile_(true)
+{
+}
 
 Script::~Script()
 {
@@ -8773,8 +8801,10 @@ Script::~Script()
 void Script::close()
 {
 	if (state_) {
-		lua_close(state_);
+		const ScopedCoreBinding binding(core_, owner_);
+		lua_State *closing = state_;
 		state_ = NULL;
+		lua_close(closing);
 	}
 }
 
@@ -8796,7 +8826,12 @@ bool Script::Compile()
 	if (!need_compile_)
 		return true;
 
+	const ScopedCoreBinding binding(core_, owner_);
 	state_ = luaL_newstate();
+	if (!state_) {
+		owner_.Notify(mtError, this, "Unable to create a Lua state");
+		return false;
+	}
 	luaL_openlibs(state_);
 
 	Uint64Binder::Register(state_);
@@ -8810,13 +8845,14 @@ bool Script::Compile()
 	CoreBinder::Register(state_);
 	FFILibraryBinder::Register(state_);
 
-	if (luaL_dostring(state_, text_.c_str()) != LUA_OK) {
-		std::string txt = lua_tostring(state_, -1);
-		for (size_t i = 0; i < txt.size(); i++) {
-			if (txt[i] == '\r')
-				txt[i] = ' ';
-		}
-		core_->Notify(mtError, this, txt);
+	int status = luaL_loadbuffer(state_, text_.data(), text_.size(), text_.c_str());
+	if (status == LUA_OK) {
+		owner_.ObserveRegionVMScript("top-level");
+		status = lua_pcall(state_, 0, LUA_MULTRET, 0);
+	}
+	if (status != LUA_OK) {
+		owner_.Notify(mtError, this, LuaErrorMessage(state_));
+		lua_pop(state_, 1);
 		return false;
 	}
 	return true;
@@ -8826,7 +8862,7 @@ void Script::set_need_compile(bool need_compile)
 { 
 	if (need_compile_ != need_compile) {
 		need_compile_ = need_compile;
-		core_->Notify(mtChanged, this);
+		owner_.Notify(mtChanged, this);
 	}
 }
 
@@ -8857,19 +8893,18 @@ void Script::DoBeforePackFile()
 
 void Script::ExecuteFunction(const std::string &func_name)
 {
-	if (!need_compile_)
+	if (!state_ || !need_compile_)
 		return;
 
+	const ScopedCoreBinding binding(core_, owner_);
 	int top = lua_gettop(state_);
 	lua_getglobal(state_, func_name.c_str());
 	if (lua_isfunction(state_, -1)) {
+		owner_.ObserveRegionVMScript(func_name);
 		if (lua_pcall(state_, 0, 0, 0) != LUA_OK) {
-			std::string txt = lua_tostring(state_, -1);
-			for (size_t i = 0; i < txt.size(); i++) {
-				if (txt[i] == '\r')
-					txt[i] = ' ';
-			}
-			throw std::runtime_error("Script error: " + txt);
+			const std::string text = LuaErrorMessage(state_);
+			lua_settop(state_, top);
+			throw std::runtime_error("Script error: " + text);
 		}
 	}
 	lua_settop(state_, top);

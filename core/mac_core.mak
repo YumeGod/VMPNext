@@ -20,6 +20,7 @@ SOURCES := \
 	regionvm_interfaces.cc \
 	regionvm_product.cc \
 	regionvm_project_xml.cc \
+	regionvm_report.cc \
 	regionvm_selection.cc \
 	script.cc \
 	streams.cc) \

@@ -42,6 +42,9 @@
     <ClCompile Include="..\core\regionvm_project_xml.cc">
       <Filter>src</Filter>
     </ClCompile>
+    <ClCompile Include="..\core\regionvm_report.cc">
+      <Filter>src</Filter>
+    </ClCompile>
     <ClCompile Include="..\core\regionvm_selection.cc">
       <Filter>src</Filter>
     </ClCompile>
@@ -123,6 +126,9 @@
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="..\core\regionvm_project_xml.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="..\core\regionvm_report.h">
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="..\core\regionvm_selection.h">

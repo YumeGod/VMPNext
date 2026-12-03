@@ -63,6 +63,9 @@ class Folder;
 namespace regionvm {
 struct ProjectConfig;
 struct SelectionPlan;
+struct BuildResult;
+struct ProjectError;
+class StagedOutputView;
 }
 class BigNumber;
 class ProjectTemplate;
@@ -472,6 +475,9 @@ public:
 	bool SaveAs(const std::string &file_name);
 	void Close();
 	bool Compile();
+	const regionvm::BuildResult &regionvm_result() const;
+	void SetRegionVMReportRoot(const std::string &path);
+	bool WriteRegionVMReport();
 
 	uint32_t options() const { return options_; }
 	std::string vm_section_name() const { return vm_section_name_; }
@@ -516,6 +522,9 @@ public:
 	void LoadFromTemplate(const ProjectTemplate &pt);
 	void SaveToTemplate(ProjectTemplate &pt);
 private:
+	friend class Script;
+	friend class regionvm::StagedOutputView;
+	bool CompileProject();
 	HANDLE BeginCompileTransaction();
 	void EndCompileTransaction(HANDLE locked_file, bool commit);
 	bool CompileRegionVM(CompileOptions &options);
@@ -525,6 +534,10 @@ private:
 	void LoadDefaultFunctions();
 	bool SaveProject(const std::string &source_project, const regionvm::ProjectConfig &config);
 	std::string default_output_file_name() const;
+	void NotifyProjectError(const std::string &path, const regionvm::ProjectError &error);
+	void SetRegionVMFailure(const std::string &reason, const std::string &detail);
+	void ObserveRegionVMScript(const std::string &hook);
+	void RequireMutableRegionVMProject();
 
 	std::string project_file_name_;
 	bool modified_;
@@ -550,6 +563,11 @@ private:
 	std::unique_ptr<regionvm::ProjectConfig> regionvm_config_;
 	std::unique_ptr<regionvm::SelectionPlan> regionvm_selection_;
 	std::string regionvm_staged_path_;
+	std::unique_ptr<regionvm::BuildResult> regionvm_result_;
+	std::string regionvm_report_root_;
+	bool regionvm_report_enabled_ = false;
+	bool regionvm_report_attempted_ = false;
+	bool regionvm_collecting_hooks_ = false;
 
 	// no copy ctr or assignment op
 	Core(const Core &);

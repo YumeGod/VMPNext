@@ -55,6 +55,7 @@
     <ClCompile Include="..\core\regionvm_interfaces.cc" />
     <ClCompile Include="..\core\regionvm_product.cc" />
     <ClCompile Include="..\core\regionvm_project_xml.cc" />
+    <ClCompile Include="..\core\regionvm_report.cc" />
     <ClCompile Include="..\core\regionvm_selection.cc" />
     <ClCompile Include="..\core\regionvm_transaction.cc" />
     <ClCompile Include="..\core\script.cc" />
@@ -87,6 +88,7 @@
     <ClInclude Include="..\core\regionvm_interfaces.h" />
     <ClInclude Include="..\core\regionvm_product.h" />
     <ClInclude Include="..\core\regionvm_project_xml.h" />
+    <ClInclude Include="..\core\regionvm_report.h" />
     <ClInclude Include="..\core\regionvm_selection.h" />
     <ClInclude Include="..\core\regionvm_transaction.h" />
     <ClInclude Include="..\core\script.h" />

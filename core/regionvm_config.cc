@@ -2,6 +2,7 @@
 #include "inifile.h"
 #include "osutils.h"
 #include "regionvm_config.h"
+#include "regionvm_report.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -397,6 +398,10 @@ ProjectFormat ReadProject(const std::string &path, ProjectLookup lookup, TiXmlDo
 		return ProjectFormat::Error;
 	}
 
+	std::string project_sha256;
+#ifdef _WIN32
+	const bool project_hashed = Sha256(text, project_sha256);
+#endif
 	NormalizeNewlines(text);
 	const auto parse_document = [&document, &text](TiXmlEncoding encoding) {
 		document.Clear();
@@ -408,6 +413,9 @@ ProjectFormat ReadProject(const std::string &path, ProjectLookup lookup, TiXmlDo
 	Declarations declarations;
 	InspectDeclarations(document, root, declarations);
 	const ProjectMarkup markup = (declarations.found || lookup != ProjectLookup::Input) ? InspectMarkup(text) : ProjectMarkup();
+	error.regionvm_request = declarations.found || (!well_formed && markup.has_regionvm);
+	if (error.regionvm_request)
+		error.project_sha256 = project_sha256;
 	if ((declarations.found || markup.has_regionvm) && markup.invalid_reference != std::string::npos) {
 		Fail(error, TextLocation(text, markup.invalid_reference), "invalid-project-xml", "Expected a predefined XML entity or a valid character reference");
 		return ProjectFormat::Error;
@@ -432,6 +440,15 @@ ProjectFormat ReadProject(const std::string &path, ProjectLookup lookup, TiXmlDo
 		ProjectConfig candidate;
 		if (declarations.found && !ParseConfig(*root, candidate, error))
 			return ProjectFormat::Error;
+		if (candidate.backend == Backend::RegionVM) {
+#ifdef _WIN32
+			if (!project_hashed) {
+				Fail(error, *root, "regionvm-project-digest-failed", "Unable to hash the XML bytes read by the project loader");
+				return ProjectFormat::Error;
+			}
+#endif
+			candidate.source_sha256 = project_sha256;
+		}
 		config = candidate;
 		if (const TiXmlElement *protection = root->FirstChildElement("Protection"))
 			protection->QueryStringAttribute("InputFileName", &input_name);
@@ -450,6 +467,7 @@ ProjectFormat ReadProject(const std::string &path, ProjectLookup lookup, TiXmlDo
 	IniFile ini(absolute_path.c_str());
 	const bool is_ini = !ini.ReadSection("ProjectInfo").empty();
 	if (is_ini && HasIniRegionConfig(ini)) {
+		error.regionvm_request = true;
 		SourceLocation location;
 		location.path = "[ProjectInfo]";
 		Fail(error, location, "regionvm-requires-xml", "RegionVM declarations require an XML project");

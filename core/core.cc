@@ -15,6 +15,7 @@
 #include "regionvm_config.h"
 #include "regionvm_selection.h"
 #include "regionvm_product.h"
+#include "regionvm_report.h"
 #include "regionvm_transaction.h"
 
 #ifdef __APPLE__
@@ -434,7 +435,7 @@ std::string WatermarkManager::CreateValue() const
 Core::Core(ILog *log /*=NULL*/)
 	: IObject(), log_(log), input_file_(NULL), output_file_(NULL), watermark_(NULL), output_architecture_(NULL),
 	options_(0), vm_options_(0), regionvm_config_(new regionvm::ProjectConfig),
-	regionvm_selection_(new regionvm::SelectionPlan)
+	regionvm_selection_(new regionvm::SelectionPlan), regionvm_result_(new regionvm::BuildResult)
 {
 	licensing_manager_ = new LicensingManager(this);
 	file_manager_ = new FileManager(this);
@@ -493,6 +494,43 @@ static std::string ProjectErrorMessage(const std::string &file_name, const regio
 	return message + ": " + error.detail;
 }
 
+void Core::SetRegionVMFailure(const std::string &reason, const std::string &detail)
+{
+	if (!regionvm_result_->requested)
+		return;
+	regionvm_result_->status = (reason.compare(0, 12, "unsupported-") == 0 || reason == "backend-not-ready") ?
+		"unsupported" : "error";
+	regionvm_result_->reason = reason;
+	regionvm_result_->detail = detail;
+}
+
+void Core::NotifyProjectError(const std::string &path, const regionvm::ProjectError &error)
+{
+	regionvm_result_->requested |= error.regionvm_request;
+	if (regionvm_result_->requested) {
+		SetRegionVMFailure(error.reason, error.detail);
+		regionvm_result_->diagnostic_selector = error.selector;
+		if (!error.project_sha256.empty())
+			regionvm_result_->project_sha256 = error.project_sha256;
+	}
+	Notify(mtError, NULL, ProjectErrorMessage(path, error));
+}
+
+static void RecordSelectionRequest(const regionvm::SelectionRequest &request, regionvm::BuildResult &result)
+{
+	result.declarations_captured = true;
+	result.requested_regions = request.regions.size();
+	for (const regionvm::Region &region : request.regions) {
+		for (const regionvm::Selector &selector : region.members) {
+			regionvm::ReportMember member;
+			member.region_id = region.id;
+			member.input_selector = selector.raw;
+			member.member = selector.map_address;
+			result.members.push_back(std::move(member));
+		}
+	}
+}
+
 std::string Core::default_output_file_name() const
 {
 	std::string res = input_file_name_;
@@ -515,6 +553,9 @@ bool Core::Open(const std::string &file_name, const std::string &user_project_fi
 	size_t i;
 
 	Close();
+	*regionvm_result_ = BuildResult();
+	regionvm_result_->stage = "configuration";
+	regionvm_report_attempted_ = false;
 	std::unique_ptr<Core, void (*)(Core *)> close_failed(this, [](Core *core) { core->Close(); });
 	ProjectConfig config;
 	TiXmlDocument document;
@@ -539,13 +580,18 @@ bool Core::Open(const std::string &file_name, const std::string &user_project_fi
 			document, config, project_input, project_error);
 	}
 	if (project_format == ProjectFormat::Error) {
-		Notify(mtError, NULL, ProjectErrorMessage(project_file_name_, project_error));
+		NotifyProjectError(project_file_name_, project_error);
 		return false;
 	}
 	const bool is_regionvm = config.backend == Backend::RegionVM;
 	SelectionRequest request;
-	if (is_regionvm)
+	if (is_regionvm) {
 		request = CaptureSelectionRequest(config, document);
+		regionvm_result_->requested = true;
+		regionvm_result_->stage = "selection";
+		regionvm_result_->project_sha256 = config.source_sha256;
+		RecordSelectionRequest(request, *regionvm_result_);
+	}
 	SelectionPlan selection;
 
 #ifdef __APPLE__
@@ -591,7 +637,7 @@ bool Core::Open(const std::string &file_name, const std::string &user_project_fi
 				if (is_regionvm && !request.regions.empty() &&
 					(status == osUnsupportedCPU || status == osUnsupportedSubsystem)) {
 					ResolveSelections(NULL, request, selection, project_error);
-					Notify(mtError, NULL, ProjectErrorMessage(project_file_name_, project_error));
+					NotifyProjectError(project_file_name_, project_error);
 					return false;
 				}
 				switch (status) {
@@ -616,7 +662,7 @@ bool Core::Open(const std::string &file_name, const std::string &user_project_fi
 		if (!input_file_) {
 			if (is_regionvm && !request.regions.empty()) {
 				ResolveSelections(NULL, request, selection, project_error);
-				Notify(mtError, NULL, ProjectErrorMessage(project_file_name_, project_error));
+				NotifyProjectError(project_file_name_, project_error);
 				return false;
 			}
 			Notify(mtError, NULL, string_format(language[lsFileHasUnknownFormat].c_str(), exe_file_name.c_str())); 
@@ -628,10 +674,17 @@ bool Core::Open(const std::string &file_name, const std::string &user_project_fi
 	}
 
 	if (is_regionvm) {
+#ifdef _WIN32
+		if (input_file_ && !regionvm::Sha256(*input_file_->stream(), regionvm_result_->input_sha256)) {
+			SetRegionVMFailure("regionvm-input-digest-failed", "Unable to hash the captured source image");
+			Notify(mtError, NULL, "[regionvm-input-digest-failed] " + regionvm_result_->detail);
+			return false;
+		}
+#endif
 		if (request.regions.empty()) {
 			selection.procedures = std::move(request.procedures);
 		} else if (!ResolveSelections(input_file_, request, selection, project_error)) {
-			Notify(mtError, NULL, ProjectErrorMessage(project_file_name_, project_error));
+			NotifyProjectError(project_file_name_, project_error);
 			return false;
 		}
 	}
@@ -649,8 +702,13 @@ bool Core::Open(const std::string &file_name, const std::string &user_project_fi
 		std::vector<Folder *> project_folders;
 		LoadFromXML(project_file_name_.c_str(), document, is_regionvm, is_regionvm ? &project_folders : nullptr);
 		if (is_regionvm && !selection.members.empty() && !MaterializeSelections(*input_file_, selection, project_error, project_folders)) {
-			Notify(mtError, NULL, ProjectErrorMessage(project_file_name_, project_error));
+			NotifyProjectError(project_file_name_, project_error);
 			return false;
+		}
+		for (size_t index = 0; index < selection.members.size(); ++index) {
+			ReportMember &record = regionvm_result_->members.at(index);
+			record.resolved = true;
+			record.source_rva = selection.members[index].rva;
 		}
 	} else if (project_format == ProjectFormat::Ini) {
 		if (!LoadFromIni(project_file_name_.c_str())) {
@@ -682,6 +740,8 @@ bool Core::Open(const std::string &file_name, const std::string &user_project_fi
 
 	*regionvm_config_ = std::move(config);
 	*regionvm_selection_ = std::move(selection);
+	if (is_regionvm)
+		regionvm_result_->status = "resolved";
 	close_failed.release();
 	return true;
 }
@@ -1163,6 +1223,8 @@ void Core::LoadFromTemplate(const ProjectTemplate &pt)
 
 bool Core::SaveAs(const std::string &file_name)
 {
+	if (project_file_name_ != file_name)
+		RequireMutableRegionVMProject();
 	const bool is_regionvm = regionvm_config_->backend == regionvm::Backend::RegionVM;
 	std::string old_directory = project_path();
 	std::string new_directory = os::ExtractFilePath(file_name.c_str());
@@ -1783,10 +1845,136 @@ std::string Core::script_output_file_name() const
 	return regionvm_staged_path_.empty() ? absolute_output_file_name() : regionvm_staged_path_;
 }
 
+const regionvm::BuildResult &Core::regionvm_result() const
+{
+	return *regionvm_result_;
+}
+
+void Core::SetRegionVMReportRoot(const std::string &path)
+{
+	regionvm_report_enabled_ = true;
+	regionvm_report_root_ = path;
+}
+
+bool Core::WriteRegionVMReport()
+{
+	if (!regionvm_report_enabled_ || !regionvm_result_->requested)
+		return true;
+	if (regionvm_report_attempted_)
+		return !regionvm_result_->run_id.empty();
+	regionvm_report_attempted_ = true;
+	std::string error;
+	if (!regionvm::WriteBuildResult(*regionvm_result_, regionvm_report_root_, error)) {
+		SetRegionVMFailure("regionvm-report-write-failed", error);
+		Notify(mtError, NULL, "[regionvm-report-write-failed] " + error);
+		return false;
+	}
+	Notify(mtInformation, NULL, "[regionvm-run] " + regionvm_result_->run_id);
+	return true;
+}
+
+void Core::ObserveRegionVMScript(const std::string &hook)
+{
+	if (regionvm_collecting_hooks_)
+		regionvm_result_->observed_hooks.push_back(hook);
+}
+
+void Core::RequireMutableRegionVMProject()
+{
+	if (!regionvm_staged_path_.empty()) {
+		SetRegionVMFailure("frozen-regionvm-config", "Project settings are frozen for this RegionVM build");
+		throw std::runtime_error("[frozen-regionvm-config] " + regionvm_result_->detail);
+	}
+}
+
 bool Core::Compile()
+{
+	if (regionvm_config_->backend == regionvm::Backend::Legacy)
+		return CompileProject();
+
+	regionvm::BuildResult &report = *regionvm_result_;
+	report.status.clear();
+	report.reason.clear();
+	report.detail.clear();
+	report.diagnostic_selector.clear();
+	report.run_id.clear();
+	report.directory.clear();
+	report.input_sha256.clear();
+	report.configuration_sha256.clear();
+	report.script_sha256.clear();
+	report.output_sha256.clear();
+	report.observed_hooks.clear();
+	for (regionvm::ReportMember &member : report.members)
+		member.frozen = false;
+	regionvm_report_attempted_ = false;
+	regionvm_collecting_hooks_ = true;
+	std::unique_ptr<Core, void (*)(Core *)> stop_tracking(this, [](Core *core) {
+		core->regionvm_collecting_hooks_ = false;
+	});
+	report.stage = "input";
+	try {
+#ifdef _WIN32
+		const std::string effective_script = script_->need_compile() ? script_->text() : std::string();
+		if ((input_file_ && !regionvm::Sha256(*input_file_->stream(), report.input_sha256)) ||
+			!regionvm::Sha256(effective_script, report.script_sha256)) {
+			SetRegionVMFailure("regionvm-input-digest-failed", "Unable to hash the source image or effective script");
+			Notify(mtError, NULL, "[regionvm-input-digest-failed] " + report.detail);
+			WriteRegionVMReport();
+			return false;
+		}
+#endif
+		const bool compiled = CompileProject();
+		if (!compiled && report.reason.empty())
+			SetRegionVMFailure("regionvm-build-failed", "Compilation did not produce a validated image");
+		const bool report_written = WriteRegionVMReport();
+		return compiled && report_written;
+	} catch (const std::runtime_error &error) {
+		const std::string detail = error.what();
+		if (report.reason.empty()) {
+			if (detail.find("[frozen-regionvm-config]") != std::string::npos)
+				SetRegionVMFailure("frozen-regionvm-config", "A build hook tried to change frozen project settings");
+			else if (report.stage == "project-script" || report.stage == "before-compilation" || report.stage == "after-compilation")
+				SetRegionVMFailure("regionvm-script-error", "A RegionVM script or build hook failed");
+			else
+				SetRegionVMFailure("regionvm-build-failed", "RegionVM compilation was interrupted");
+		}
+		WriteRegionVMReport();
+		throw;
+	}
+}
+
+#ifdef _WIN32
+static bool HashRegionVMConfiguration(const regionvm::ProjectConfig &config, const regionvm::SelectionPlan &selection,
+	const CompileOptions &options, std::string &digest)
+{
+	TiXmlElement document("Protection");
+	regionvm::SaveProjectConfig(document, config);
+	document.SetAttribute("Options", std::to_string(options.flags));
+	document.SetAttribute("VMOptions", std::to_string(options.vm_flags));
+	document.SetAttribute("VMCodeSectionName", options.section_name);
+	document.SetAttribute("ScriptEnabled", options.script->need_compile() ? "true" : "false");
+	for (const regionvm::SelectedMember &member : selection.members) {
+		TiXmlElement *resolved = new TiXmlElement("ResolvedMember");
+		document.LinkEndChild(resolved);
+		resolved->SetAttribute("Region", member.region_id);
+		resolved->SetAttribute("RVA", regionvm::project_xml::FormatRva(member.rva));
+		resolved->SetAttribute("Options", std::to_string(member.procedure_options));
+		resolved->SetAttribute("SDKCompilationType", std::to_string(member.sdk_type));
+		resolved->SetAttribute("SDKLockToKey", member.sdk_lock_to_key ? "true" : "false");
+	}
+	TiXmlPrinter printer;
+	printer.SetStreamPrinting();
+	document.Accept(&printer);
+	return regionvm::Sha256(printer.Str(), digest);
+}
+#endif
+
+bool Core::CompileProject()
 {
 	const bool is_regionvm = regionvm_config_->backend == regionvm::Backend::RegionVM;
 	if (is_regionvm && regionvm_selection_->members.empty()) {
+		regionvm_result_->stage = "selection";
+		SetRegionVMFailure("empty-region-selection", language[lsRegionVMEmptySelection]);
 		Notify(mtError, NULL, "[empty-region-selection] " + language[lsRegionVMEmptySelection]);
 		return false;
 	}
@@ -1811,13 +1999,16 @@ bool Core::Compile()
 	output_architecture_ = NULL;
 	regionvm::BuildContext regionvm_build(*regionvm_selection_);
 	if (is_regionvm) {
+		regionvm_result_->stage = "project-script";
 		if (!input_file_ || input_file_->count() != 1) {
 			Notify(mtError, NULL, "[unsupported-regionvm-input] RegionVM requires a native user-mode AMD64 PE32+ input");
 			return false;
 		}
 		if (!regionvm::RunProjectScript(*input_file_->item(0), *script_, regionvm_build)) {
 			if (!regionvm_build.error.reason.empty())
-				Notify(mtError, NULL, ProjectErrorMessage(project_file_name_, regionvm_build.error));
+				NotifyProjectError(project_file_name_, regionvm_build.error);
+			else
+				SetRegionVMFailure("regionvm-script-error", "The project script failed before the output was staged");
 			return false;
 		}
 	} else if (!script_->Compile()) {
@@ -1877,6 +2068,14 @@ bool Core::Compile()
 		options.file_manager = file_manager_;
 
 	if (is_regionvm) {
+		regionvm_result_->stage = "configuration";
+#ifdef _WIN32
+		if (!HashRegionVMConfiguration(*regionvm_config_, *regionvm_selection_, options, regionvm_result_->configuration_sha256)) {
+			SetRegionVMFailure("regionvm-configuration-digest-failed", "Unable to hash the effective RegionVM configuration");
+			Notify(mtError, NULL, "[regionvm-configuration-digest-failed] " + regionvm_result_->detail);
+			return false;
+		}
+#endif
 		options.regionvm_build = &regionvm_build;
 		return CompileRegionVM(options);
 	}
@@ -1948,6 +2147,8 @@ public:
 bool Core::CompileRegionVM(CompileOptions &options)
 {
 #ifdef _WIN32
+	regionvm::BuildResult &report = *regionvm_result_;
+	report.stage = "staging";
 	regionvm::RegionVMTransaction transaction;
 	std::string error;
 	if (!transaction.Begin(absolute_output_file_name(), error)) {
@@ -1965,28 +2166,38 @@ bool Core::CompileRegionVM(CompileOptions &options)
 	StagedOutputStream *staged_writer = stream.get();
 	const PEFile *input = static_cast<const PEFile *>(input_file_);
 	std::unique_ptr<PEFile> stage(input->Clone(transaction.staged_path().c_str(), std::move(stream)));
-	std::unique_ptr<Core, void (*)(Core *)> clear_stage(this, [](Core *core) {
-		core->output_architecture_ = NULL;
-		core->output_file_ = NULL;
-		core->regionvm_staged_path_.clear();
-	});
-	output_file_ = stage.get();
-	regionvm_staged_path_ = transaction.staged_path();
+	regionvm::StagedOutputView view(*this, *stage, transaction.staged_path());
 	stage->set_log(log_);
 	if (log_)
 		log_->StartProgress(string_format("%s...", language[lsCompiling].c_str()), 1);
 
 	regionvm::BuildContext &build = *options.regionvm_build;
+	report.stage = "before-compilation";
 	const bool compiled = stage->Compile(options);
+	if (report.reason == "frozen-regionvm-config") {
+		Notify(mtError, NULL, "[frozen-regionvm-config] " + report.detail);
+		return false;
+	}
+	if (!build.frozen_members.empty()) {
+		report.stage = "backend";
+		for (size_t index = 0; index < build.frozen_members.size(); ++index) {
+			regionvm::ReportMember &member = report.members.at(index);
+			member.frozen = true;
+			if (!build.frozen_members[index].name.empty())
+				member.member = build.frozen_members[index].name;
+		}
+	}
 	if (log_) {
 		log_->EndProgress();
 		log_->set_arch_name("");
 	}
 	if (!compiled) {
-		if (build.error.reason == "backend-not-ready")
+		if (build.error.reason == "backend-not-ready") {
+			SetRegionVMFailure(build.error.reason, build.error.detail);
 			Notify(mtError, NULL, "[backend-not-ready] " + build.error.detail);
-		else if (!build.error.reason.empty())
-			Notify(mtError, NULL, ProjectErrorMessage(project_file_name_, build.error));
+		} else if (!build.error.reason.empty()) {
+			NotifyProjectError(project_file_name_, build.error);
+		}
 		return false;
 	}
 	if (!build.verify_staged_image) {
@@ -1994,20 +2205,34 @@ bool Core::CompileRegionVM(CompileOptions &options)
 		return false;
 	}
 
-	staged_writer->Close();
-	output_file_ = NULL;
-	output_architecture_ = NULL;
-	stage.reset();
-	if (!transaction.Seal(error)) {
-		Notify(mtError, NULL, "[regionvm-staging-failed] " + error);
+	const auto close_writer = [&]() {
+		report.stage = "staging";
+		staged_writer->Close();
+		view.DetachOutput();
+		stage.reset();
+	};
+	const auto final_hook = [&]() {
+		report.stage = "after-compilation";
+		if (options.script)
+			options.script->DoAfterCompilation();
+		report.stage = "verification";
+	};
+	const auto verify_and_report = [&](HANDLE file, std::string &verification_error) {
+		if (!build.verify_staged_image(file, verification_error))
+			return false;
+		if (!regionvm::Sha256(file, report.output_sha256)) {
+			verification_error = "regionvm-output-digest-failed";
+			return false;
+		}
+		report.status = "verified";
+		return WriteRegionVMReport();
+	};
+	if (!regionvm::FinalizeStagedOutput(transaction, close_writer, final_hook, verify_and_report, error)) {
+		Notify(mtError, NULL, (report.stage == "staging" ? "[regionvm-staging-failed] " : "[regionvm-publish-failed] ") + error);
 		return false;
 	}
-	if (options.script)
-		options.script->DoAfterCompilation();
-	if (!transaction.Publish(build.verify_staged_image, error)) {
-		Notify(mtError, NULL, "[regionvm-publish-failed] " + error);
-		return false;
-	}
+	report.stage = "publication";
+	report.status = "published";
 	if (options.watermark)
 		options.watermark->inc_use_count();
 	return true;
@@ -2064,6 +2289,7 @@ void Core::EndCompileTransaction(HANDLE locked_file, bool commit)
 void Core::set_options(uint32_t options) 
 { 
 	if (options_ != options) {
+		RequireMutableRegionVMProject();
 		options_ = options;
 		Notify(mtChanged, this);
 	}
@@ -2082,6 +2308,7 @@ void Core::exclude_option(ProjectOption option)
 void Core::set_vm_section_name(const std::string &vm_section_name)
 { 
 	if (vm_section_name_ != vm_section_name) {
+		RequireMutableRegionVMProject();
 		vm_section_name_ = vm_section_name;
 		Notify(mtChanged, this);
 	}
@@ -2090,6 +2317,7 @@ void Core::set_vm_section_name(const std::string &vm_section_name)
 void Core::set_watermark_name(const std::string &watermark_name)
 { 
 	if (watermark_name_ != watermark_name) {
+		RequireMutableRegionVMProject();
 		watermark_name_ = watermark_name;
 		Notify(mtChanged, this);
 	}
@@ -2098,6 +2326,7 @@ void Core::set_watermark_name(const std::string &watermark_name)
 void Core::set_output_file_name(const std::string &output_file_name)
 {
 	if (output_file_name_ != output_file_name) {
+		RequireMutableRegionVMProject();
 		output_file_name_ = output_file_name.empty() ? default_output_file_name() : output_file_name;
 		Notify(mtChanged, this);
 	}
@@ -2106,6 +2335,7 @@ void Core::set_output_file_name(const std::string &output_file_name)
 void Core::set_message(size_t type, const std::string &message)
 {
 	if (messages_[type] != message) {
+		RequireMutableRegionVMProject();
 		messages_[type] = message;
 		Notify(mtChanged, this);
 	}
@@ -2114,6 +2344,7 @@ void Core::set_message(size_t type, const std::string &message)
 void Core::set_hwid(const std::string &hwid)
 {
 	if (hwid_ != hwid) {
+		RequireMutableRegionVMProject();
 		hwid_ = hwid;
 		Notify(mtChanged, this);
 	}
@@ -2122,6 +2353,7 @@ void Core::set_hwid(const std::string &hwid)
 void Core::set_license_data_file_name(const std::string &license_data_file_name)
 {
 	if (license_data_file_name_ != license_data_file_name) {
+		RequireMutableRegionVMProject();
 		license_data_file_name_ = license_data_file_name.empty() ? default_license_data_file_name() : license_data_file_name;
 		Notify(mtChanged, this);
 		licensing_manager_->Open(os::CombinePaths(project_path().c_str(), license_data_file_name_.c_str()));
@@ -2131,6 +2363,7 @@ void Core::set_license_data_file_name(const std::string &license_data_file_name)
 void Core::set_activation_server(const std::string &activation_server)
 {
 	if (licensing_manager_->activation_server() != activation_server) {
+		RequireMutableRegionVMProject();
 		licensing_manager_->set_activation_server(activation_server);
 		Notify(mtChanged, this);
 	}
@@ -2143,6 +2376,13 @@ std::string Core::project_path() const
 
 void Core::Notify(MessageType type, IObject *sender, const std::string &message)
 {
+	if (type == mtError && regionvm_result_->requested && regionvm_result_->reason.empty()) {
+		const size_t end = message.find(']');
+		if (!message.empty() && message[0] == '[' && end != std::string::npos)
+			SetRegionVMFailure(message.substr(1, end - 1), message.substr(end + 1));
+		else
+			SetRegionVMFailure("regionvm-operation-failed", "The current RegionVM operation did not complete");
+	}
 	if (sender) {
 		Watermark *watermark = dynamic_cast<Watermark *>(sender);
 		if (watermark) {
