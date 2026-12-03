@@ -19,9 +19,17 @@ struct InterfaceEvidenceClaim {
 	uint32_t argument = uint32_t(-1);
 };
 
+struct SRetBufferCopy {
+	uint32_t rva = 0;
+	int64_t source_stack_offset = 0;
+	uint32_t destination_offset = 0;
+	uint32_t bytes = 0;
+};
+
 struct SRetCalleeEvidence {
 	std::vector<uint32_t> return_rvas;
 	std::vector<uint32_t> buffer_write_rvas;
+	std::vector<SRetBufferCopy> buffer_copies;
 	uint32_t unproved_rva = 0;
 	bool same_return_pointer = false;
 	bool confined_buffer_effects = false;

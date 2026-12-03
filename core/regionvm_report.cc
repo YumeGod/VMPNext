@@ -914,6 +914,11 @@ std::string CallBindingJson(const BuildResult &result, const std::string &id)
 				AppendRvas(text, match.sret.return_rvas);
 				text += ",\"buffer_write_rvas\":";
 				AppendRvas(text, match.sret.buffer_write_rvas);
+				text += ",\"buffer_copies\":";
+				AppendArray(text, match.sret.buffer_copies, [](std::string &entry, const SRetBufferCopy &copy) {
+					entry += "{\"rva\":" + std::to_string(copy.rva) + ",\"source_stack_offset\":" + std::to_string(copy.source_stack_offset) +
+						",\"destination_offset\":" + std::to_string(copy.destination_offset) + ",\"bytes\":" + std::to_string(copy.bytes) + "}";
+				});
 				text += '}';
 			}
 			const auto artifact = [](std::string &entry, const InterfaceArtifactDigest &digest) {
