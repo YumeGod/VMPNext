@@ -1,5 +1,6 @@
 #include "precompiled.h"
 #include "regionvm_frontend.h"
+#include "regionvm_call_binding.h"
 #include "regionvm_report.h"
 #include "regionvm_selection.h"
 #include "../runtime/common.h"
@@ -303,6 +304,17 @@ void ReadExports(const ImageView &image, SourceAnalysis &analysis)
 	}
 }
 
+SourceExceptionHandler ExceptionHandlerFor(const SourceFunctionRange &range, uint8_t version, uint8_t flags)
+{
+	SourceExceptionHandler handler;
+	handler.function_begin_rva = range.begin_rva;
+	handler.function_end_rva = range.end_rva;
+	handler.unwind_rva = range.unwind_rva;
+	handler.unwind_version = version;
+	handler.unwind_flags = flags;
+	return handler;
+}
+
 void ReadUnwind(const ImageView &image, SourceAnalysis &analysis)
 {
 	const Directory directory = image.GetDirectory(3);
@@ -324,24 +336,34 @@ void ReadUnwind(const ImageView &image, SourceAnalysis &analysis)
 		const uint64_t info = image.Offset(range.unwind_rva, 4);
 		const uint8_t version = image.Byte(info) & 7;
 		const uint8_t flags = image.Byte(info) >> 3;
-		const bool supported = (version == 1 || version == 2) && !(flags & ~7) && !((flags & 4) && (flags & 3));
+		const unsigned language = UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER;
+		const bool supported = (version == 1 || version == 2) && !(flags & ~(UNW_FLAG_CHAININFO | language)) &&
+			!((flags & UNW_FLAG_CHAININFO) && (flags & language));
 		if (supported)
 			range.unwind_flags = flags;
 		analysis.function_ranges.push_back(range);
 		AddRvaRoot(image, analysis, range.begin_rva, SourceRootKind::UnwindFunction, false, range.record_rva, {}, true);
 		if (!supported) {
 			RecordDiagnostic(analysis, range.begin_rva, "unsupported-unwind-metadata", "Unknown x64 unwind version or flag combination");
+			analysis.exception_handlers.push_back(ExceptionHandlerFor(range, version, flags));
 			continue;
 		}
 		const uint32_t unwind_codes = image.Byte(info + 2);
 		const uint32_t info_size = 4 + ((unwind_codes + 1) & ~1u) * 2;
-		const uint32_t tail = (flags & 4) ? 12 : (flags & 3) ? 4 : 0;
+		const uint32_t tail = (flags & UNW_FLAG_CHAININFO) ? 12 : (flags & language) ? 4 : 0;
 		image.Offset(range.unwind_rva, info_size + tail);
-		if (tail) {
+		if (flags & UNW_FLAG_CHAININFO) {
 			const uint32_t target = image.Dword(info + info_size);
-			Require(image.IsCode(target), "Unwind handler or chained function does not point to code");
-			AddRvaRoot(image, analysis, target, (flags & 4) ? SourceRootKind::UnwindChained : SourceRootKind::UnwindHandler,
-				(flags & 3) != 0, range.unwind_rva + info_size);
+			Require(image.IsCode(target), "Chained unwind function does not point to code");
+			analysis.function_ranges.back().chained_unwind_rva = image.Dword(info + info_size + 8);
+			AddRvaRoot(image, analysis, target, SourceRootKind::UnwindChained, false, range.unwind_rva + info_size);
+		} else if (flags & language) {
+			auto handler = ExceptionHandlerFor(range, version, flags);
+			handler.language_handler_rva = image.Dword(info + info_size);
+			handler.handler_data_rva = range.unwind_rva + info_size + 4;
+			if (image.IsCode(handler.language_handler_rva))
+				AddRvaRoot(image, analysis, handler.language_handler_rva, SourceRootKind::UnwindHandler, true, range.unwind_rva + info_size);
+			analysis.exception_handlers.push_back(std::move(handler));
 		}
 	}
 }
@@ -928,6 +950,116 @@ private:
 	std::set<uint32_t> attempted_;
 };
 
+bool ReadCExceptionScopes(const ImageView &image, SourceExceptionHandler &handler, uint32_t next_unwind_rva)
+{
+	const uint32_t data_rva = handler.handler_data_rva;
+	if (handler.unwind_version != 1 || (data_rva & 3) || !image.IsReadOnly(data_rva))
+		return false;
+	const auto backing = image.Backing(data_rva);
+	uint64_t available = backing.available;
+	if (next_unwind_rva)
+		available = next_unwind_rva >= data_rva ? std::min<uint64_t>(available, next_unwind_rva - data_rva) : 0;
+	if (available < 4)
+		return false;
+	const auto count = image.Dword(backing.offset);
+	constexpr uint32_t row_size = 16;
+	if (count > (available - 4) / row_size)
+		return false;
+
+	// C scope rows preserve the original dispatch order. A zero jump target
+	// identifies a termination handler. A filter value of one is a catch-all.
+	std::vector<SourceExceptionScope> scopes;
+	for (uint32_t index = 0; index < count; ++index) {
+		const uint64_t offset = 4 + uint64_t(index) * row_size;
+		const uint64_t row = backing.offset + offset;
+		SourceExceptionScope scope;
+		scope.record_rva = data_rva + static_cast<uint32_t>(offset);
+		scope.begin_rva = image.Dword(row);
+		scope.end_rva = image.Dword(row + 4);
+		const uint32_t filter_or_finally = image.Dword(row + 8);
+		const uint32_t jump_target = image.Dword(row + 12);
+		if (scope.begin_rva < handler.function_begin_rva || scope.begin_rva >= scope.end_rva ||
+			scope.end_rva > handler.function_end_rva || !image.IsCode(scope.begin_rva) || !image.IsCode(scope.end_rva - 1))
+			return false;
+		if (jump_target) {
+			if (!(handler.unwind_flags & UNW_FLAG_EHANDLER) || jump_target < handler.function_begin_rva ||
+				jump_target >= handler.function_end_rva || !image.IsCode(jump_target))
+				return false;
+			scope.handler_rva = jump_target;
+			if (filter_or_finally == 1) {
+				scope.kind = SourceExceptionScopeKind::CatchAll;
+			} else {
+				if (!image.IsCode(filter_or_finally))
+					return false;
+				scope.filter_rva = filter_or_finally;
+			}
+		} else {
+			if (!(handler.unwind_flags & UNW_FLAG_UHANDLER) || !image.IsCode(filter_or_finally))
+				return false;
+			scope.kind = SourceExceptionScopeKind::Finally;
+			scope.handler_rva = filter_or_finally;
+		}
+		scopes.push_back(scope);
+	}
+	handler.scopes = std::move(scopes);
+	return true;
+}
+
+void ReadExceptionScopes(const ImageView &image, SourceAnalysis &analysis)
+{
+	std::map<uint32_t, const SourceImport *> jumps;
+	for (const auto &edge : analysis.edges) {
+		if (edge.kind != SourceEdgeKind::ImportJump || !edge.has_target)
+			continue;
+		const auto &instruction = analysis.instructions.at(edge.from_rva);
+		const auto &bytes = instruction.bytes;
+		if (bytes.size() == 6 && bytes[0] == 0xff && bytes[1] == 0x25 && !instruction.operands[0].has_relocation)
+			jumps.emplace(edge.from_rva, &analysis.imports_by_slot.at(edge.target_rva));
+	}
+	std::map<uint32_t, const SourceFunctionRange *> unwind_records;
+	for (const auto &range : analysis.function_ranges)
+		unwind_records.emplace(range.unwind_rva, &range);
+	std::set<uint32_t> exception_unwind_rvas;
+	for (auto &handler : analysis.exception_handlers) {
+		exception_unwind_rvas.insert(handler.unwind_rva);
+		if (!handler.handler_data_rva)
+			continue;
+		const auto jump = jumps.find(handler.language_handler_rva);
+		if (jump != jumps.end()) {
+			const auto &import = *jump->second;
+			handler.import_slot_rva = import.iat_rva;
+			handler.library = import.library;
+			handler.name = import.name;
+			const auto module = NormalizeImportModule(import.library);
+			if (!import.by_ordinal && import.name == "__C_specific_handler" &&
+				(module == "vcruntime140" || module == "vcruntime140d")) {
+				const auto next = unwind_records.upper_bound(handler.unwind_rva);
+				handler.scopes_known = ReadCExceptionScopes(image, handler, next != unwind_records.end() ? next->first : 0);
+			}
+		}
+		if (!handler.scopes_known)
+			RecordDiagnostic(analysis, handler.function_begin_rva, "unmodeled-source-exception-metadata",
+				"The original language handler or scope table is outside the confirmed MSVC C format",
+				handler.language_handler_rva, handler.language_handler_rva != 0);
+	}
+	for (const auto &range : analysis.function_ranges) {
+		if (range.unwind_flags != UNW_FLAG_CHAININFO)
+			continue;
+		const auto *parent = &range;
+		std::set<uint32_t> visited;
+		while (parent && parent->unwind_flags == UNW_FLAG_CHAININFO && visited.insert(parent->unwind_rva).second) {
+			const auto link = unwind_records.find(parent->chained_unwind_rva);
+			parent = link == unwind_records.end() ? nullptr : link->second;
+		}
+		if (!parent || parent->unwind_flags == UNW_FLAG_CHAININFO || exception_unwind_rvas.count(parent->unwind_rva)) {
+			const uint8_t version = image.Byte(image.Offset(range.unwind_rva, 1)) & 7;
+			analysis.exception_handlers.push_back(ExceptionHandlerFor(range, version, range.unwind_flags));
+			RecordDiagnostic(analysis, range.begin_rva, "unmodeled-source-exception-metadata",
+				"The original chained unwind record has no confirmed local exception scopes");
+		}
+	}
+}
+
 bool Register(const IntelOperand &operand, OperandSize size, uint8_t number)
 {
 	return operand.type == otRegistr && operand.size == size && operand.registr == number;
@@ -1179,6 +1311,7 @@ bool AnalyzeSourceImage(IArchitecture &source, const SourceImageSnapshot &snapsh
 		ControlReader decoder(image, snapshot.bytes, *file, facts);
 		decoder.EnqueueRoots();
 		decoder.ReadQueued();
+		ReadExceptionScopes(image, facts);
 		decoder.ReadCompleteTargetSets(slots);
 	} catch (const SourceFormatError &failure) {
 		analysis = std::move(facts);

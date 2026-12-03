@@ -79,6 +79,35 @@ struct SourceFunctionRange {
 	uint32_t unwind_rva = 0;
 	uint32_t record_rva = 0;
 	uint8_t unwind_flags = 0xff;
+	uint32_t chained_unwind_rva = 0;
+};
+
+enum class SourceExceptionScopeKind { Filter, CatchAll, Finally };
+
+struct SourceExceptionScope {
+	uint32_t begin_rva = 0;
+	uint32_t end_rva = 0;
+	uint32_t record_rva = 0;
+	uint32_t filter_rva = 0;
+	uint32_t handler_rva = 0;
+	SourceExceptionScopeKind kind = SourceExceptionScopeKind::Filter;
+};
+
+// Original unwind metadata only. Reading a scope does not establish its effect
+// or admit its native exception transfers as normal source control flow.
+struct SourceExceptionHandler {
+	uint32_t function_begin_rva = 0;
+	uint32_t function_end_rva = 0;
+	uint32_t unwind_rva = 0;
+	uint8_t unwind_version = 0;
+	uint8_t unwind_flags = 0;
+	uint32_t language_handler_rva = 0;
+	uint32_t handler_data_rva = 0;
+	uint32_t import_slot_rva = 0;
+	std::string library;
+	std::string name;
+	bool scopes_known = false;
+	std::vector<SourceExceptionScope> scopes;
 };
 
 struct SourceTargetSet {
@@ -129,6 +158,7 @@ struct SourceAnalysis {
 	std::vector<SourceControlEdge> edges;
 	std::vector<SourceTargetSet> complete_target_sets;
 	std::vector<SourceFunctionRange> function_ranges;
+	std::vector<SourceExceptionHandler> exception_handlers;
 	std::map<uint32_t, SourceImport> imports_by_slot;
 	std::vector<SourceDiagnostic> diagnostics;
 };

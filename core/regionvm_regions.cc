@@ -82,6 +82,7 @@ private:
 	bool Fail(const std::string &reason, const std::string &detail, uint32_t rva,
 		const SelectedMember *member = nullptr, const uint32_t *conflict = nullptr);
 	bool CheckMemberEntry(const SelectedMember &member);
+	bool CheckExceptionPath(const SelectedMember &member, const SourceInstruction &instruction);
 	bool CheckTargetSet(uint32_t dispatch_rva, const EdgeList &edges, const SelectedMember &member);
 	bool ClaimFrom(const SelectedMember &member, uint32_t entry_rva);
 	bool AddExplicitEntries();
@@ -155,6 +156,26 @@ bool OwnershipBuilder::CheckMemberEntry(const SelectedMember &member)
 	return true;
 }
 
+bool OwnershipBuilder::CheckExceptionPath(const SelectedMember &member, const SourceInstruction &instruction)
+{
+	const uint32_t rva = instruction.rva;
+	const uint64_t end = uint64_t(rva) + instruction.bytes.size();
+	for (const auto &handler : source_.exception_handlers) {
+		if (!handler.scopes_known && rva < handler.function_end_rva && end > handler.function_begin_rva)
+			return Fail("unmodeled-source-exception-metadata", "The selected path reaches a Win64 function with unmodeled exception metadata",
+				rva, &member, &handler.unwind_rva);
+		for (const auto &scope : handler.scopes) {
+			if (rva == scope.filter_rva || rva == scope.handler_rva)
+				return Fail("unmodeled-source-exception-transfer", "The selected path reaches an original MSVC C filter or handler entry",
+					rva, &member, &scope.record_rva);
+			if (rva < scope.end_rva && end > scope.begin_rva)
+				return Fail("unmodeled-source-exception-transfer", "The selected instruction is covered by an original MSVC C exception scope",
+					rva, &member, &scope.record_rva);
+		}
+	}
+	return true;
+}
+
 bool OwnershipBuilder::CheckTargetSet(uint32_t dispatch_rva, const EdgeList &edges, const SelectedMember &member)
 {
 	const auto proof = target_sets_.find(dispatch_rva);
@@ -207,6 +228,8 @@ bool OwnershipBuilder::ClaimFrom(const SelectedMember &member, uint32_t entry_rv
 				"A selected control path does not reach an original instruction boundary", rva, &member,
 				containing ? &containing->rva : nullptr);
 		}
+		if (!CheckExceptionPath(member, source_.instructions.at(rva)))
+			return false;
 
 		OwnedSourceInstruction &claim = plan_.instructions[rva];
 		if (!claim.region_id.empty() && claim.region_id != member.region_id) {

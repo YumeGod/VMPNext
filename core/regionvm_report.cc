@@ -426,6 +426,27 @@ std::string SourceOwnershipJson(const BuildResult &result, const std::string &id
 			",\"unwind_rva\":" + std::to_string(range.unwind_rva) + ",\"record_rva\":" + std::to_string(range.record_rva) +
 			",\"unwind_flags\":" + (range.unwind_flags != 0xff ? std::to_string(range.unwind_flags) : "null") + "}";
 	});
+	if (!source.exception_handlers.empty()) {
+		json += ",\n  \"exception_handlers\":";
+		AppendArray(json, source.exception_handlers, [](std::string &text, const SourceExceptionHandler &handler) {
+			const auto optional_rva = [](uint32_t rva) { return rva ? std::to_string(rva) : "null"; };
+			text += "{\"function_begin_rva\":" + std::to_string(handler.function_begin_rva) + ",\"function_end_rva\":" +
+				std::to_string(handler.function_end_rva) + ",\"unwind_rva\":" + std::to_string(handler.unwind_rva) +
+				",\"unwind_version\":" + std::to_string(handler.unwind_version) + ",\"unwind_flags\":" + std::to_string(handler.unwind_flags) +
+				",\"language_handler_rva\":" + optional_rva(handler.language_handler_rva) +
+				",\"handler_data_rva\":" + optional_rva(handler.handler_data_rva) + ",\"import_slot_rva\":" + optional_rva(handler.import_slot_rva) +
+				",\"library\":" + SourceText(handler.library) + ",\"name\":" + SourceText(handler.name) +
+				",\"scopes_known\":" + (handler.scopes_known ? "true" : "false") + ",\"scopes\":";
+			AppendArray(text, handler.scopes, [&](std::string &row, const SourceExceptionScope &scope) {
+				const char *kind = scope.kind == SourceExceptionScopeKind::Finally ? "finally" :
+					(scope.kind == SourceExceptionScopeKind::CatchAll ? "catch-all" : "filter");
+				row += "{\"kind\":" + JsonString(kind) + ",\"begin_rva\":" + std::to_string(scope.begin_rva) +
+					",\"end_rva\":" + std::to_string(scope.end_rva) + ",\"record_rva\":" + std::to_string(scope.record_rva) +
+					",\"filter_rva\":" + optional_rva(scope.filter_rva) + ",\"handler_rva\":" + std::to_string(scope.handler_rva) + "}";
+			});
+			text += '}';
+		});
+	}
 	json += ",\n  \"imports\":";
 	AppendArray(json, source.imports_by_slot, [](std::string &text, const std::pair<const uint32_t, SourceImport> &item) {
 		const SourceImport &import = item.second;

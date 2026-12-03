@@ -186,7 +186,7 @@
     {
       "capability_id": "exception-recovery",
       "stage": "M2–M6",
-      "state": "Pending",
+      "state": "In Progress",
       "required_forms": [
         "Admitted synchronous faults, native unwinding across generated frames and a verified compiler language handler"
       ],
@@ -201,9 +201,10 @@
       "required_negative_cases": [
         "C06-R"
       ],
-      "implementation": [],
+      "implementation": ["core/regionvm_frontend.cc", "core/regionvm_regions.cc", "core/regionvm_report.cc"],
       "positive_tests": [],
       "negative_tests": [],
+      "source_analysis_evidence": ["tmp/regionvm/original-c-eh-scope-debug-01/results/result.json"],
       "product_evidence": []
     },
     {
