@@ -1,14 +1,14 @@
-#include "../runtime/common.h"
-#include "../runtime/crypto.h"
-#include "../core/objects.h"
-#include "../core/osutils.h"
-#include "../core/streams.h"
-#include "../core/core.h"
-#include "../core/files.h"
-#include "../core/processors.h"
-#include "../core/macfile.h"
-#include "../core/mac_runtime32.dylib.inc"
-#include "../core/mac_runtime64.dylib.inc"
+#include "../../runtime/common.h"
+#include "../../runtime/crypto.h"
+#include "../../core/objects.h"
+#include "../../core/osutils.h"
+#include "../../core/streams.h"
+#include "../../core/core.h"
+#include "../../core/files.h"
+#include "../../core/processors.h"
+#include "../../core/macfile.h"
+#include "../../core/mac_runtime32.dylib.inc"
+#include "../../core/mac_runtime64.dylib.inc"
 
 TEST(MacFileTest, TestOpen1)
 {
@@ -382,8 +382,8 @@ static bool execFile(const std::string &fileName, DWORD &exitCode)
 
 /* 
 // exc.cpp:
-//  clang++ -std=c++11 -arch x86_64 -o exc-osx-x64 exc.cpp ../bin/libVMProtectSDK.dylib -I ../sdk
-//  clang++ -std=c++11 -arch i386 -o exc-osx-x86 exc.cpp ../bin/libVMProtectSDK.dylib -I ../sdk 
+//  clang++ -std=c++11 -arch x86_64 -o exc-osx-x64 exc.cpp ../../bin/libVMProtectSDK.dylib -I ../../sdk
+//  clang++ -std=c++11 -arch i386 -o exc-osx-x86 exc.cpp ../../bin/libVMProtectSDK.dylib -I ../../sdk
 #include <stdio.h>
 #include "VMProtectSDK.h"
 

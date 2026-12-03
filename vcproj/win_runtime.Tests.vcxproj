@@ -186,10 +186,10 @@
     <ClCompile Include="..\runtime\file_manager.cc" />
     <ClCompile Include="..\runtime\registry_manager.cc" />
     <ClCompile Include="..\runtime\utils.cc" />
-    <ClCompile Include="..\win_runtime.Tests\core_tests.cc" />
-    <ClCompile Include="..\win_runtime.Tests\crypto_tests.cc" />
-    <ClCompile Include="..\win_runtime.Tests\main.cc" />
-    <ClCompile Include="..\win_runtime.Tests\precompiled.cc" />
+    <ClCompile Include="..\tests\runtime\core_tests.cc" />
+    <ClCompile Include="..\tests\runtime\crypto_tests.cc" />
+    <ClCompile Include="..\tests\runtime\main.cc" />
+    <ClCompile Include="..\tests\runtime\precompiled.cc" />
     <ClCompile Include="..\runtime\core.cc" />
     <ClCompile Include="..\runtime\crypto.cc" />
     <ClCompile Include="..\runtime\hook_manager.cc" />
@@ -203,7 +203,7 @@
     <ClInclude Include="..\runtime\file_manager.h" />
     <ClInclude Include="..\runtime\registry_manager.h" />
     <ClInclude Include="..\runtime\utils.h" />
-    <ClInclude Include="..\win_runtime.Tests\precompiled.h" />
+    <ClInclude Include="..\tests\runtime\precompiled.h" />
     <ClInclude Include="..\runtime\core.h" />
     <ClInclude Include="..\runtime\crypto.h" />
     <ClInclude Include="..\runtime\hook_manager.h" />

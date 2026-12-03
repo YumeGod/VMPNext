@@ -36,7 +36,7 @@ PCH_DIR       := $(TMP_DIR)
 
 INCFLAGS      += $(shell pkg-config --cflags libffi)
 
-include ../mac_common.mak
+include ../build/make/mac_common.mak
 
 clean: 
 	-$(DEL_FILE) $(abspath $(OBJECTS)) $(addsuffix .d,$(abspath $(OBJECTS)))

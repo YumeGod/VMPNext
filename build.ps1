@@ -49,7 +49,7 @@ if ($Target -eq 'Core') { return }
 $binDirectory = Join-Path $PSScriptRoot 'bin\64\Release'
 if ($Target -eq 'Test') {
     Invoke-BuildTool 'python' @(
-        (Join-Path $PSScriptRoot 'unit-tests\run_tests.py'),
+        (Join-Path $PSScriptRoot 'tests\run_tests.py'),
         (Join-Path $binDirectory 'VMProtectCon.exe'),
         (Join-Path $binDirectory 'unit-tests.exe'),
         (Join-Path $binDirectory 'win_runtime.Tests.exe')

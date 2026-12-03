@@ -14,5 +14,5 @@ PCH_DIR       := $(TMP_DIR)
 
 INCFLAGS      += $(shell pkg-config --cflags libffi)
 
-include ../mac_common.mak
-include ../gnu_simple.mak
+include ../build/make/mac_common.mak
+include ../build/make/gnu_simple.mak

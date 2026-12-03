@@ -14,8 +14,8 @@ def main():
     parser.add_argument("core_tests", type=Path)
     parser.add_argument("runtime_tests", type=Path)
     args = parser.parse_args()
-    root = Path(__file__).resolve().parents[1]
-    console_suite = root / "VMProtectCon.Tests" / "test_console.py"
+    tests_dir = Path(__file__).resolve().parent
+    console_suite = tests_dir / "console" / "test_console.py"
     suites = [
         [args.core_tests.resolve(strict=True)],
         [args.runtime_tests.resolve(strict=True)],
@@ -23,7 +23,7 @@ def main():
     ]
     first_error = 0
     with tempfile.TemporaryDirectory(prefix="vmprotect-tests-") as directory:
-        shutil.copytree(root / "test-binaries", Path(directory) / "test-binaries")
+        shutil.copytree(tests_dir / "fixtures", Path(directory) / "test-binaries")
         for command in suites:
             result = subprocess.run(command, cwd=directory)
             if result.returncode and not first_error:

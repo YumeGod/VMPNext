@@ -69,7 +69,7 @@ PCH_DIR              := $(TMP_DIR_CORE_INVAR)
 
 PCH_C                := $(TMP_DIR_CORE_INVAR_C)/precompiled_c.h.gch
 
-include ../../mac_common.mak
+include ../../build/make/mac_common.mak
 
 $(PCH_C): precompiled_c.c precompiled_c.h $(filter-out %.d,$(MAKEFILE_LIST)) $(TMP_DIR_CORE_INVAR_C)/.sentinel
 	$(CC) $(DEPFLAGS) $(CFLAGS) $(INCFLAGS) -x c-header -c precompiled_c.c -o $(PCH_C)

@@ -45,14 +45,14 @@
   <ItemGroup>
     <ClCompile Include="..\third-party\lzma\LzmaDecode.cc">
     </ClCompile>
-    <ClCompile Include="..\unit-tests\core_tests.cc" />
-    <ClCompile Include="..\unit-tests\elffile_tests.cc" />
-    <ClCompile Include="..\unit-tests\files_tests.cc" />
-    <ClCompile Include="..\unit-tests\il_tests.cc" />
-    <ClCompile Include="..\unit-tests\intel_tests.cc" />
-    <ClCompile Include="..\unit-tests\macfile_tests.cc" />
-    <ClCompile Include="..\unit-tests\pefile_tests.cc" />
-    <ClCompile Include="..\unit-tests\precompiled.cc">
+    <ClCompile Include="..\tests\core\core_tests.cc" />
+    <ClCompile Include="..\tests\core\elffile_tests.cc" />
+    <ClCompile Include="..\tests\core\files_tests.cc" />
+    <ClCompile Include="..\tests\core\il_tests.cc" />
+    <ClCompile Include="..\tests\core\intel_tests.cc" />
+    <ClCompile Include="..\tests\core\macfile_tests.cc" />
+    <ClCompile Include="..\tests\core\pefile_tests.cc" />
+    <ClCompile Include="..\tests\core\precompiled.cc">
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">Create</PrecompiledHeader>
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">Create</PrecompiledHeader>
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Checked|Win32'">Create</PrecompiledHeader>
@@ -64,13 +64,13 @@
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Driver|x64'">Create</PrecompiledHeader>
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Driver10|x64'">Create</PrecompiledHeader>
     </ClCompile>
-    <ClCompile Include="..\unit-tests\test1.cc" />
+    <ClCompile Include="..\tests\core\test1.cc" />
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="..\unit-tests\precompiled.h" />
-    <ClInclude Include="..\unit-tests\testfile.h" />
-    <ClInclude Include="..\unit-tests\testfileil.h" />
-    <ClInclude Include="..\unit-tests\testfileintel.h" />
+    <ClInclude Include="..\tests\core\precompiled.h" />
+    <ClInclude Include="..\tests\core\testfile.h" />
+    <ClInclude Include="..\tests\core\testfileil.h" />
+    <ClInclude Include="..\tests\core\testfileintel.h" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="VMProtectSDK.vcxproj">
@@ -259,7 +259,7 @@
       <WarningLevel>Level3</WarningLevel>
       <Optimization>Disabled</Optimization>
       <PreprocessorDefinitions>_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\..\unit-tests;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\..\tests\core;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
     </ClCompile>
     <Link>
@@ -274,7 +274,7 @@
       <WarningLevel>Level3</WarningLevel>
       <Optimization>Disabled</Optimization>
       <PreprocessorDefinitions>_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\..\unit-tests;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\..\tests\core;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
     </ClCompile>
     <Link>
@@ -290,7 +290,7 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <PreprocessorDefinitions>_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\..\unit-tests;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\..\tests\core;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -316,7 +316,7 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <PreprocessorDefinitions>_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\..\unit-tests;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\..\tests\core;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -342,7 +342,7 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <PreprocessorDefinitions>_CONSOLE;WIN_DRIVER;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\..\unit-tests;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\..\tests\core;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -368,7 +368,7 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <PreprocessorDefinitions>_CONSOLE;WIN_DRIVER;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\..\unit-tests;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\..\tests\core;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -394,7 +394,7 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <PreprocessorDefinitions>_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\..\unit-tests;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\..\tests\core;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -420,7 +420,7 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <PreprocessorDefinitions>_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\..\unit-tests;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\..\tests\core;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -456,9 +456,10 @@
       </IgnoreSpecificDefaultLibraries>
     </Link>
     <PostBuildEvent>
-      <Command>cd $(MSBuildProjectDirectory)\..\
-copy bin\64\Release\VMProtectSDK64.dll $(OutDir)
-$(TargetPath)</Command>
+      <Command>copy /Y "$(MSBuildProjectDirectory)\..\bin\64\Release\VMProtectSDK64.dll" "$(TargetDir)VMProtectSDK64.dll" || exit /b 1
+xcopy /I /Y /Q "$(MSBuildProjectDirectory)\..\tests\fixtures\*" "$(IntDir)test-binaries" || exit /b 1
+cd /d "$(IntDir)" || exit /b 1
+"$(TargetPath)"</Command>
     </PostBuildEvent>
     <PostBuildEvent>
       <Message>
@@ -482,9 +483,10 @@ $(TargetPath)</Command>
       </IgnoreSpecificDefaultLibraries>
     </Link>
     <PostBuildEvent>
-      <Command>cd $(MSBuildProjectDirectory)\..\
-copy bin\64\Release\VMProtectSDK64.dll $(OutDir)
-$(TargetPath)</Command>
+      <Command>copy /Y "$(MSBuildProjectDirectory)\..\bin\64\Release\VMProtectSDK64.dll" "$(TargetDir)VMProtectSDK64.dll" || exit /b 1
+xcopy /I /Y /Q "$(MSBuildProjectDirectory)\..\tests\fixtures\*" "$(IntDir)test-binaries" || exit /b 1
+cd /d "$(IntDir)" || exit /b 1
+"$(TargetPath)"</Command>
     </PostBuildEvent>
     <PostBuildEvent>
       <Message>

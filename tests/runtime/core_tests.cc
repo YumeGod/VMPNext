@@ -1,14 +1,14 @@
-#include "../runtime/common.h"
-#include "../runtime/objects.h"
-#include "../runtime/crypto.h"
-#include "../runtime/licensing_manager.h"
-#include "../runtime/string_manager.h"
-#include "../runtime/hwid.h"
-#include "../runtime/hook_manager.h"
-#include "../runtime/core.h"
+#include "../../runtime/common.h"
+#include "../../runtime/objects.h"
+#include "../../runtime/crypto.h"
+#include "../../runtime/licensing_manager.h"
+#include "../../runtime/string_manager.h"
+#include "../../runtime/hwid.h"
+#include "../../runtime/hook_manager.h"
+#include "../../runtime/core.h"
 #ifndef VMP_GNU
-#include "../runtime/registry_manager.h"
-#include "../runtime/file_manager.h"
+#include "../../runtime/registry_manager.h"
+#include "../../runtime/file_manager.h"
 #endif
 
 /**
@@ -349,7 +349,7 @@ TEST(HardwareIDTests, Compare)
 /**
  * RegistryManagerTests
  */
-#include "../runtime/registry_manager.h"
+#include "../../runtime/registry_manager.h"
 
 TEST(RegistryManagerTests, UnicodeString)
 {

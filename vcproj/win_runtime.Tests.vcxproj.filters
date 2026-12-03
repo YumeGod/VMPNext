@@ -22,16 +22,16 @@
     <ClCompile Include="..\runtime\string_manager.cc">
       <Filter>Original</Filter>
     </ClCompile>
-    <ClCompile Include="..\win_runtime.Tests\crypto_tests.cc" />
-    <ClCompile Include="..\win_runtime.Tests\core_tests.cc" />
+    <ClCompile Include="..\tests\runtime\crypto_tests.cc" />
+    <ClCompile Include="..\tests\runtime\core_tests.cc" />
     <ClCompile Include="..\runtime\file_manager.cc">
       <Filter>Original</Filter>
     </ClCompile>
     <ClCompile Include="..\runtime\core.cc">
       <Filter>Original</Filter>
     </ClCompile>
-    <ClCompile Include="..\win_runtime.Tests\precompiled.cc" />
-    <ClCompile Include="..\win_runtime.Tests\main.cc" />
+    <ClCompile Include="..\tests\runtime\precompiled.cc" />
+    <ClCompile Include="..\tests\runtime\main.cc" />
     <ClCompile Include="..\runtime\registry_manager.cc">
       <Filter>Original</Filter>
     </ClCompile>
@@ -40,7 +40,7 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="..\win_runtime.Tests\precompiled.h" />
+    <ClInclude Include="..\tests\runtime\precompiled.h" />
     <ClInclude Include="..\runtime\core.h">
       <Filter>Original</Filter>
     </ClInclude>

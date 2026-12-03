@@ -9,5 +9,5 @@ LFLAGS        := -install_name @rpath/$(TARGET) -dynamiclib
 LIBS          := -F/Library/Frameworks -L/Library/Frameworks
 OBJCOMP       :=
 
-include ../mac_common.mak
-include ../gnu_simple.mak
+include ../build/make/mac_common.mak
+include ../build/make/gnu_simple.mak

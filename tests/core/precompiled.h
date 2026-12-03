@@ -2,7 +2,7 @@
 #ifndef UT_PCH
 #define UT_PCH
 
-#include "../core/precompiled.h"
+#include "../../core/precompiled.h"
 
 #ifdef WIN
 #include <windows.h>

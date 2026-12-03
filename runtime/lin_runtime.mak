@@ -15,7 +15,7 @@ OBJECTS       := $(addprefix $(TMP_DIR)/, $(SOURCES:.cc=.o))
 
 INCFLAGS      += $(shell pkg-config --cflags libcurl)
 
-include ../lin_common.mak
+include ../build/make/lin_common.mak
 
 clean:
 	-$(DEL_FILE) $(LIB_TARGET)

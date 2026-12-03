@@ -13,7 +13,7 @@ DYLIBS        := ../bin/libVMProtectSDK$(ARCH_DIR).dylib
 OBJCOMP       :=
 OBJECTS       := $(addprefix $(TMP_DIR)/, $(SOURCES:.cc=.o))
 
-include ../mac_common.mak
+include ../build/make/mac_common.mak
 
 clean:
 	-$(DEL_FILE) $(LIB_TARGET)

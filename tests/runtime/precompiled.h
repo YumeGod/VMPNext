@@ -2,7 +2,7 @@
 #ifndef WRUT_PCH
 #define WRUT_PCH
 
-#include "../runtime/precompiled.h"
+#include "../../runtime/precompiled.h"
 
 #include "gtest/gtest.h"
 #include "gmock/gmock.h"

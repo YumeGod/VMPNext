@@ -36,8 +36,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "UnitTestProject", "runtime\
 EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "Solution Items", "Solution Items", "{FDDCB2F1-F738-41CC-8205-84CE5825324F}"
 	ProjectSection(SolutionItems) = preProject
-		NetX64.testsettings = NetX64.testsettings
-		NetX86.testsettings = NetX86.testsettings
+		tests\managed\NetX64.testsettings = tests\managed\NetX64.testsettings
+		tests\managed\NetX86.testsettings = tests\managed\NetX86.testsettings
 	EndProjectSection
 EndProject
 Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "VMProtect.Netcore", "runtime\VMProtect.Runtime\VMProtect.Netcore.csproj", "{67211B54-9FD8-4EFB-A4B4-D3BB61AC3B3C}"

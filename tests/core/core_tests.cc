@@ -1,11 +1,11 @@
-#include "../runtime/common.h"
-#include "../runtime/crypto.h"
-#include "../core/objects.h"
-#include "../core/osutils.h"
-#include "../core/streams.h"
-#include "../core/files.h"
-#include "../core/processors.h"
-#include "../core/core.h"
+#include "../../runtime/common.h"
+#include "../../runtime/crypto.h"
+#include "../../core/objects.h"
+#include "../../core/osutils.h"
+#include "../../core/streams.h"
+#include "../../core/files.h"
+#include "../../core/processors.h"
+#include "../../core/core.h"
 
 TEST(CoreTest, OpenAndCompile)
 {

@@ -1,14 +1,14 @@
-#include "../runtime/common.h"
-#include "../runtime/crypto.h"
-#include "../core/objects.h"
-#include "../core/osutils.h"
-#include "../core/streams.h"
-#include "../core/core.h"
-#include "../core/files.h"
-#include "../core/processors.h"
-#include "../core/elffile.h"
-#include "../core/lin_runtime32.so.inc"
-#include "../core/lin_runtime64.so.inc"
+#include "../../runtime/common.h"
+#include "../../runtime/crypto.h"
+#include "../../core/objects.h"
+#include "../../core/osutils.h"
+#include "../../core/streams.h"
+#include "../../core/core.h"
+#include "../../core/files.h"
+#include "../../core/processors.h"
+#include "../../core/elffile.h"
+#include "../../core/lin_runtime32.so.inc"
+#include "../../core/lin_runtime64.so.inc"
 
 #ifdef ELFFileTest_TestOpen1
 TEST(ELFFileTest, TestOpen1)
@@ -265,8 +265,8 @@ static bool execFile(const std::string &fileName, DWORD &exitCode)
 
 /* 
 // exc.cpp:
-//  clang++ -std=c++11 -target x86_64-linux-gnu -o exc-linux-x64 exc.cpp -L../bin -lVMProtectSDK64 -I ../sdk
-//  clang++ -std=c++11 -target i386-linux-gnu -o exc-linux-x86 exc.cpp -L../bin -lVMProtectSDK32 -I ../sdk 
+//  clang++ -std=c++11 -target x86_64-linux-gnu -o exc-linux-x64 exc.cpp -L../../bin -lVMProtectSDK64 -I ../../sdk
+//  clang++ -std=c++11 -target i386-linux-gnu -o exc-linux-x86 exc.cpp -L../../bin -lVMProtectSDK32 -I ../../sdk
 #include <stdio.h>
 #include "VMProtectSDK.h"
 

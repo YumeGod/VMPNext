@@ -11,7 +11,7 @@ OBJCOMP       :=
 INCFLAGS      := -I ../third-party/gmock/include/ -I ../third-party/gtest/include/ -I ../third-party/gmock/ -I ../third-party/gtest/
 OBJECTS       := $(addprefix $(TMP_DIR)/, $(SOURCES:.cc=.o))
 
-include ../lin_common.mak
+include ../build/make/lin_common.mak
 
 clean: 
 	-$(DEL_FILE) $(abspath $(OBJECTS)) $(addsuffix .d,$(abspath $(OBJECTS)))

@@ -36,7 +36,7 @@ PCH_DIR       := $(TMP_DIR)
 
 INCFLAGS      += $(shell pkg-config --cflags libffi libcrypto)
 
-include ../lin_common.mak
+include ../build/make/lin_common.mak
 
 clean: 
 	-$(DEL_FILE) $(abspath $(OBJECTS)) $(addsuffix .d,$(abspath $(OBJECTS)))

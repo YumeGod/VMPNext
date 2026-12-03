@@ -44,7 +44,7 @@ class ConsoleTests(unittest.TestCase):
                 self.assertIn(b"missing.xml", output)
 
     def test_compile_project_to_named_output(self):
-        fixtures = Path(__file__).resolve().parents[1] / "test-binaries"
+        fixtures = Path(__file__).resolve().parents[1] / "fixtures"
         input_name = "win32-app-test1-i386"
         project_name = input_name + ".vmp"
         for name in (input_name, project_name):

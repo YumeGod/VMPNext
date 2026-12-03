@@ -9,5 +9,5 @@ LFLAGS        := -shared -fPIC -Wl,-soname,$(TARGET)
 LIBS          := 
 OBJCOMP       :=
 
-include ../lin_common.mak
-include ../gnu_simple.mak
+include ../build/make/lin_common.mak
+include ../build/make/gnu_simple.mak

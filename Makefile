@@ -40,10 +40,10 @@ gtest:
 	$(MAKE) -C third-party -f $(PLATFORM)_google$(BITS).Tests.mak all
 
 unit-tests: core gtest sdk
-	$(MAKE) -C unit-tests -f $(PLATFORM)_unit-tests$(BITS).mak all
+	$(MAKE) -C tests/core -f $(PLATFORM)_unit-tests$(BITS).mak all
 
 runtime-tests: gtest sdk
-	$(MAKE) -C win_runtime.Tests -f $(PLATFORM)_runtime$(BITS).Tests.mak all
+	$(MAKE) -C tests/runtime -f $(PLATFORM)_runtime$(BITS).Tests.mak all
 
 test: console unit-tests runtime-tests
-	$(PYTHON) unit-tests/run_tests.py "$(BIN_DIR)/vmprotect_con" "$(BIN_DIR)/unit.Tests" "$(BIN_DIR)/runtime.Tests"
+	$(PYTHON) tests/run_tests.py "$(BIN_DIR)/vmprotect_con" "$(BIN_DIR)/unit.Tests" "$(BIN_DIR)/runtime.Tests"

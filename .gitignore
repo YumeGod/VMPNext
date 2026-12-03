@@ -1,9 +1,10 @@
 /.deps/
-/bin/
+bin/
 /tmp/
-/.vs/
+.vs/
 *.vcxproj.user
 /core/lang_*.tmp
 obj/
+TestResults/
 __pycache__/
 *.pyc

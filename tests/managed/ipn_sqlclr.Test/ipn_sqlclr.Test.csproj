@@ -65,7 +65,7 @@
     <Compile Include="VmpLicenseKeyTest.cs" />
   </ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="..\..\utils\ipn_sqlclr\ipn_sqlclr.sqlproj">
+    <ProjectReference Include="..\..\..\utils\ipn_sqlclr\ipn_sqlclr.sqlproj">
       <Project>{046364af-635b-4f62-9c8c-d3866b8f622f}</Project>
       <Name>ipn_sqlclr</Name>
     </ProjectReference>
