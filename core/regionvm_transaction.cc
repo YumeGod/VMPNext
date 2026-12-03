@@ -101,6 +101,7 @@ struct TargetState {
 	bool exists = false;
 	FILE_ID_INFO identity{};
 	LARGE_INTEGER write_time{};
+	LARGE_INTEGER change_time{};
 	LARGE_INTEGER size{};
 };
 
@@ -132,6 +133,7 @@ bool InspectTarget(const std::wstring &path, TargetState &target, std::string &e
 	}
 	target.exists = true;
 	target.write_time = basic.LastWriteTime;
+	target.change_time = basic.ChangeTime;
 	target.size = standard.EndOfFile;
 	return true;
 }
@@ -140,7 +142,7 @@ bool SameTarget(const TargetState &original, const TargetState &current)
 {
 	return original.exists == current.exists && (!original.exists ||
 		(SameFile(original.identity, current.identity) && original.size.QuadPart == current.size.QuadPart &&
-			original.write_time.QuadPart == current.write_time.QuadPart));
+			original.write_time.QuadPart == current.write_time.QuadPart && original.change_time.QuadPart == current.change_time.QuadPart));
 }
 
 std::wstring LockName(const std::wstring &leaf)

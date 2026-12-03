@@ -6,6 +6,8 @@
 
 #include <atomic>
 #include <cstring>
+#include <iostream>
+#include <shellapi.h>
 #include "gtest/gtest.h"
 
 namespace {
@@ -13,6 +15,96 @@ namespace {
 using regionvm::RegionVMTransaction;
 
 const DWORD share_all = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+constexpr DWORD worker_timeout_ms = 30000;
+
+struct CloseWorkerHandle {
+	void operator()(void *handle) const
+	{
+		if (handle != INVALID_HANDLE_VALUE)
+			CloseHandle(handle);
+	}
+};
+
+using WorkerHandle = std::unique_ptr<void, CloseWorkerHandle>;
+
+std::wstring WorkerOption(const std::wstring &prefix)
+{
+	int count = 0;
+	auto arguments = CommandLineToArgvW(GetCommandLineW(), &count);
+	std::wstring value;
+	for (int index = 0; arguments && index < count; ++index) {
+		const std::wstring item(arguments[index]);
+		if (!item.compare(0, prefix.size(), prefix)) {
+			value = item.substr(prefix.size());
+			break;
+		}
+	}
+	if (arguments)
+		LocalFree(arguments);
+	return value;
+}
+
+class TransactionWorker {
+public:
+	~TransactionWorker()
+	{
+		if (release_)
+			SetEvent(release_.get());
+		if (process_ && WaitForSingleObject(process_.get(), worker_timeout_ms) == WAIT_TIMEOUT) {
+			TerminateProcess(process_.get(), 1);
+			WaitForSingleObject(process_.get(), worker_timeout_ms);
+		}
+	}
+
+	void Start(const std::wstring &target, const std::wstring &mode)
+	{
+		wchar_t module[MAX_PATH + 1]{};
+		const DWORD size = GetModuleFileNameW(nullptr, module, MAX_PATH + 1);
+		ASSERT_GT(size, 0u);
+		ASSERT_LT(size, static_cast<DWORD>(MAX_PATH));
+		static std::atomic<unsigned int> sequence(0);
+		const std::wstring event = L"Local\\RegionVMTransaction-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+			std::to_wstring(++sequence);
+		ready_.reset(CreateEventW(nullptr, TRUE, FALSE, (event + L"-ready").c_str()));
+		release_.reset(CreateEventW(nullptr, TRUE, FALSE, (event + L"-release").c_str()));
+		ASSERT_TRUE(ready_ && release_);
+		std::wstring command = std::wstring(L"\"") + module +
+			L"\" --gtest_also_run_disabled_tests --gtest_filter=RegionVMTransactionWorker.DISABLED_WriteFixture " +
+			L"--transaction-test-mode=" + mode + L" \"--transaction-test-target=" + target + L"\" --transaction-test-events=" + event;
+		STARTUPINFOW startup{};
+		startup.cb = sizeof(startup);
+		PROCESS_INFORMATION child{};
+		ASSERT_TRUE(CreateProcessW(module, &command[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &child)) << GetLastError();
+		CloseHandle(child.hThread);
+		process_.reset(child.hProcess);
+		pid_ = child.dwProcessId;
+	}
+
+	void WaitForStaging() const
+	{
+		ASSERT_NE(nullptr, process_.get());
+		const HANDLE events[] = {ready_.get(), process_.get()};
+		ASSERT_EQ(WAIT_OBJECT_0, WaitForMultipleObjects(2, events, FALSE, worker_timeout_ms)) << pid_;
+	}
+
+	void Release() const { ASSERT_TRUE(SetEvent(release_.get())); }
+	DWORD pid() const { return pid_; }
+
+	void ExpectSuccess() const
+	{
+		ASSERT_NE(nullptr, process_.get());
+		ASSERT_EQ(WAIT_OBJECT_0, WaitForSingleObject(process_.get(), worker_timeout_ms)) << pid_;
+		DWORD result = 0;
+		ASSERT_TRUE(GetExitCodeProcess(process_.get(), &result));
+		EXPECT_EQ(0u, result) << pid_;
+	}
+
+private:
+	WorkerHandle ready_;
+	WorkerHandle release_;
+	WorkerHandle process_;
+	DWORD pid_ = 0;
+};
 
 class RegionVMTransactionTest : public testing::Test {
 protected:
@@ -45,8 +137,8 @@ protected:
 		EXPECT_TRUE(RemoveDirectoryW(directory_.c_str()));
 	}
 
-	std::wstring Path(const wchar_t *name = L"result.exe") const { return directory_ + L'\\' + name; }
-	std::string Target(const wchar_t *name = L"result.exe") const { return os::ToUTF8(Path(name)); }
+	std::wstring Path(const wchar_t *name = L"result.txt") const { return directory_ + L'\\' + name; }
+	std::string Target(const wchar_t *name = L"result.txt") const { return os::ToUTF8(Path(name)); }
 
 	void Create(const std::wstring &path, const char *bytes)
 	{
@@ -83,9 +175,9 @@ protected:
 		return std::string(bytes, count);
 	}
 
-	std::string ReadTarget() const
+	std::string ReadTarget(const wchar_t *name = L"result.txt") const
 	{
-		const HANDLE file = CreateFileW(Path().c_str(), GENERIC_READ, share_all, nullptr, OPEN_EXISTING, 0, nullptr);
+		const HANDLE file = CreateFileW(Path(name).c_str(), GENERIC_READ, share_all, nullptr, OPEN_EXISTING, 0, nullptr);
 		EXPECT_NE(INVALID_HANDLE_VALUE, file);
 		if (file == INVALID_HANDLE_VALUE)
 			return std::string();
@@ -96,10 +188,63 @@ protected:
 
 	static bool Exists(const std::wstring &path) { return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
 
+	void ExpectNoTransactionFiles() const
+	{
+		WIN32_FIND_DATAW entry{};
+		const HANDLE files = FindFirstFileW(Path(L".~regionvm-*").c_str(), &entry);
+		if (files != INVALID_HANDLE_VALUE)
+			FindClose(files);
+		EXPECT_EQ(INVALID_HANDLE_VALUE, files);
+	}
+
 private:
 	std::wstring directory_;
 	bool created_ = false;
 };
+
+TEST(RegionVMTransactionWorker, DISABLED_WriteFixture)
+{
+	const auto mode = WorkerOption(L"--transaction-test-mode=");
+	ASSERT_FALSE(mode.empty());
+	const auto path = WorkerOption(L"--transaction-test-target=");
+	const auto events = WorkerOption(L"--transaction-test-events=");
+	ASSERT_FALSE(path.empty());
+	ASSERT_FALSE(events.empty());
+	RegionVMTransaction transaction;
+	std::string error;
+	if (mode == L"conflict") {
+		EXPECT_FALSE(transaction.Begin(os::ToUTF8(path), error));
+		EXPECT_EQ(0u, error.find("transaction-target-conflict")) << error;
+		EXPECT_TRUE(transaction.staged_path().empty());
+		return;
+	}
+	ASSERT_TRUE(mode == L"hold" || mode == L"hold-other" || mode == L"retry" || mode == L"cancel");
+	ASSERT_TRUE(transaction.Begin(os::ToUTF8(path), error)) << error;
+	const std::string payload = mode == L"retry" ? "retry bytes" : mode == L"hold-other" ? "other bytes" : "child bytes";
+	{
+		const HANDLE duplicate = transaction.DuplicateWriter(error);
+		ASSERT_NE(INVALID_HANDLE_VALUE, duplicate) << error;
+		WorkerHandle writer(duplicate);
+		DWORD written = 0;
+		ASSERT_TRUE(WriteFile(writer.get(), payload.data(), static_cast<DWORD>(payload.size()), &written, nullptr));
+		ASSERT_EQ(payload.size(), written);
+	}
+	ASSERT_TRUE(transaction.Seal(error)) << error;
+	if (mode != L"retry") {
+		WorkerHandle ready(OpenEventW(EVENT_MODIFY_STATE, FALSE, (events + L"-ready").c_str()));
+		WorkerHandle release(OpenEventW(SYNCHRONIZE, FALSE, (events + L"-release").c_str()));
+		ASSERT_TRUE(ready && release);
+		ASSERT_TRUE(SetEvent(ready.get()));
+		ASSERT_EQ(WAIT_OBJECT_0, WaitForSingleObject(release.get(), worker_timeout_ms));
+		if (mode == L"cancel")
+			return;
+	}
+	EXPECT_TRUE(transaction.Publish([&](HANDLE reader, std::string &) {
+		char bytes[64]{};
+		DWORD count = 0;
+		return ReadFile(reader, bytes, sizeof(bytes), &count, nullptr) && std::string(bytes, count) == payload;
+	}, error)) << error;
+}
 
 TEST_F(RegionVMTransactionTest, PublishesExactVerifiedFileForNewTarget)
 {
@@ -188,10 +333,10 @@ TEST_F(RegionVMTransactionTest, LocksCanonicalTargetAndPreservesLateArrivals)
 	std::string error;
 	ASSERT_TRUE(first.Begin(Target(), error)) << error;
 	RegionVMTransaction conflict;
-	EXPECT_FALSE(conflict.Begin(Target(L".\\RESULT.EXE"), error));
+	EXPECT_FALSE(conflict.Begin(Target(L".\\RESULT.TXT"), error));
 	EXPECT_NE(std::string::npos, error.find("transaction-target-conflict")) << error;
 	RegionVMTransaction independent;
-	ASSERT_TRUE(independent.Begin(Target(L"separate.exe"), error)) << error;
+	ASSERT_TRUE(independent.Begin(Target(L"separate.txt"), error)) << error;
 	Stage(first, "draft");
 	Create(Path(), "late");
 	EXPECT_FALSE(first.Publish([&](HANDLE reader, std::string &) { return Read(reader) == "draft"; }, error));
@@ -235,6 +380,162 @@ TEST_F(RegionVMTransactionTest, RefusesVerificationWhileDuplicateWriterIsOpen)
 	EXPECT_TRUE(CloseHandle(writer));
 	ASSERT_TRUE(transaction.Publish([&](HANDLE reader, std::string &) { return Read(reader) == "draft"; }, error)) << error;
 	EXPECT_EQ("draft", ReadTarget());
+}
+
+TEST_F(RegionVMTransactionTest, VerificationFailureLeavesNewTargetAbsentAndRequiresRevalidation)
+{
+	RegionVMTransaction transaction;
+	std::string error;
+	ASSERT_TRUE(transaction.Begin(Target(), error)) << error;
+	Stage(transaction, "draft bytes");
+	unsigned verifications = 0;
+	const auto verify = [&](HANDLE reader, std::string &message) {
+		EXPECT_FALSE(Exists(Path()));
+		EXPECT_EQ("draft bytes", Read(reader));
+		if (++verifications == 1) {
+			message = "fixture-validation-failed";
+			return false;
+		}
+		return true;
+	};
+	EXPECT_FALSE(transaction.Publish(verify, error));
+	EXPECT_EQ("fixture-validation-failed", error);
+	EXPECT_FALSE(Exists(Path()));
+	ASSERT_TRUE(transaction.Publish(verify, error)) << error;
+	EXPECT_EQ(2u, verifications);
+	EXPECT_EQ("draft bytes", ReadTarget());
+	ExpectNoTransactionFiles();
+}
+
+TEST_F(RegionVMTransactionTest, TwoProcessesSerializeAliasedTargetsWithAndWithoutOldBytes)
+{
+	for (const bool existing : {false, true}) {
+		const wchar_t *name = existing ? L"replace.txt" : L"publish.txt";
+		const auto target = Path(name);
+		const auto alias = Path(existing ? L".\\REPLACE.TXT" : L".\\PUBLISH.TXT");
+		if (existing)
+			Create(target, "old bytes");
+		TransactionWorker first;
+		first.Start(target, L"hold");
+		first.WaitForStaging();
+		TransactionWorker conflict;
+		conflict.Start(alias, L"conflict");
+		conflict.ExpectSuccess();
+		ASSERT_NE(first.pid(), conflict.pid());
+		if (existing)
+			EXPECT_EQ("old bytes", ReadTarget(name));
+		else
+			EXPECT_FALSE(Exists(target));
+		first.Release();
+		first.ExpectSuccess();
+		EXPECT_EQ("child bytes", ReadTarget(name));
+		ExpectNoTransactionFiles();
+		TransactionWorker retry;
+		retry.Start(alias, L"retry");
+		retry.ExpectSuccess();
+		EXPECT_EQ("retry bytes", ReadTarget(name));
+		ExpectNoTransactionFiles();
+		std::cout << "Transaction alias staging and retry, existing=" << existing << " staged PID=" << first.pid()
+			<< " conflict PID=" << conflict.pid() << " retry PID=" << retry.pid() << '\n';
+	}
+}
+
+TEST_F(RegionVMTransactionTest, TwoProcessesStageAndPublishDifferentPathsIndependently)
+{
+	Create(Path(L"first.txt"), "first old bytes");
+	TransactionWorker first;
+	TransactionWorker second;
+	first.Start(Path(L"first.txt"), L"hold");
+	second.Start(Path(L"second.txt"), L"hold-other");
+	first.WaitForStaging();
+	second.WaitForStaging();
+	ASSERT_NE(first.pid(), second.pid());
+	EXPECT_EQ("first old bytes", ReadTarget(L"first.txt"));
+	EXPECT_FALSE(Exists(Path(L"second.txt")));
+	second.Release();
+	second.ExpectSuccess();
+	EXPECT_EQ("other bytes", ReadTarget(L"second.txt"));
+	EXPECT_EQ("first old bytes", ReadTarget(L"first.txt"));
+	first.Release();
+	first.ExpectSuccess();
+	EXPECT_EQ("child bytes", ReadTarget(L"first.txt"));
+	EXPECT_EQ("other bytes", ReadTarget(L"second.txt"));
+	ExpectNoTransactionFiles();
+	std::cout << "Independent staged PIDs " << first.pid() << " and " << second.pid() << '\n';
+}
+
+TEST_F(RegionVMTransactionTest, CancelsSealedChildWithoutPublicationAndReleasesItsTarget)
+{
+	for (const bool existing : {false, true}) {
+		const wchar_t *name = existing ? L"kept.txt" : L"absent.txt";
+		const auto target = Path(name);
+		if (existing)
+			Create(target, "unchanged");
+		TransactionWorker worker;
+		worker.Start(target, L"cancel");
+		worker.WaitForStaging();
+		worker.Release();
+		worker.ExpectSuccess();
+		if (existing)
+			EXPECT_EQ("unchanged", ReadTarget(name));
+		else
+			EXPECT_FALSE(Exists(target));
+		ExpectNoTransactionFiles();
+		TransactionWorker retry;
+		retry.Start(target, L"retry");
+		retry.ExpectSuccess();
+		EXPECT_EQ("retry bytes", ReadTarget(name));
+		ExpectNoTransactionFiles();
+	}
+}
+
+TEST_F(RegionVMTransactionTest, RejectsSameSizeTargetEditWithPreservedWriteTime)
+{
+	Create(Path(), "old");
+	const auto target = Path();
+	FILETIME original{};
+	FILE_BASIC_INFO original_basic{};
+	{
+		WorkerHandle file(CreateFileW(target.c_str(), GENERIC_READ, share_all, nullptr, OPEN_EXISTING, 0, nullptr));
+		ASSERT_NE(INVALID_HANDLE_VALUE, file.get());
+		ASSERT_TRUE(GetFileTime(file.get(), nullptr, nullptr, &original));
+		ASSERT_TRUE(GetFileInformationByHandleEx(file.get(), FileBasicInfo, &original_basic, sizeof(original_basic)));
+	}
+	std::string error;
+	{
+		RegionVMTransaction transaction;
+		ASSERT_TRUE(transaction.Begin(Target(), error)) << error;
+		Stage(transaction, "new");
+		{
+			WorkerHandle file(CreateFileW(target.c_str(), GENERIC_WRITE, share_all, nullptr, OPEN_EXISTING, 0, nullptr));
+			ASSERT_NE(INVALID_HANDLE_VALUE, file.get());
+			Write(file.get(), "edt");
+			ASSERT_TRUE(SetFileTime(file.get(), nullptr, nullptr, &original));
+		}
+		{
+			WorkerHandle file(CreateFileW(target.c_str(), GENERIC_READ, share_all, nullptr, OPEN_EXISTING, 0, nullptr));
+			ASSERT_NE(INVALID_HANDLE_VALUE, file.get());
+			FILETIME after_edit{};
+			FILE_BASIC_INFO edited_basic{};
+			ASSERT_TRUE(GetFileTime(file.get(), nullptr, nullptr, &after_edit));
+			ASSERT_EQ(0, CompareFileTime(&original, &after_edit));
+			ASSERT_TRUE(GetFileInformationByHandleEx(file.get(), FileBasicInfo, &edited_basic, sizeof(edited_basic)));
+			EXPECT_NE(original_basic.ChangeTime.QuadPart, edited_basic.ChangeTime.QuadPart);
+		}
+		EXPECT_EQ("edt", ReadTarget());
+		EXPECT_FALSE(transaction.Publish([&](HANDLE reader, std::string &) { return Read(reader) == "new"; }, error));
+		EXPECT_EQ("transaction-target-changed", error);
+		EXPECT_EQ("edt", ReadTarget());
+	}
+	ExpectNoTransactionFiles();
+	RegionVMTransaction retry;
+	ASSERT_TRUE(retry.Begin(Target(), error)) << error;
+	Stage(retry, "new");
+	ASSERT_TRUE(retry.Publish([&](HANDLE reader, std::string &) {
+		return Read(reader) == "new" && ReadTarget() == "edt";
+	}, error)) << error;
+	EXPECT_EQ("new", ReadTarget());
+	ExpectNoTransactionFiles();
 }
 
 } // namespace

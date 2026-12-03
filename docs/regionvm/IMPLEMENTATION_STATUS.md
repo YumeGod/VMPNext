@@ -161,6 +161,12 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 同一 Debug CLI 使用注册配置，从 M0 冻结的原生输入分别生成 Virtualization、Ultra、Mutation，各产物 23/23 项实跑通过。实物及资源数据在 `tmp/regionvm/m12-debug-final-legacy/`，工程证据和三份关联报告在 `tmp/regionvm/m12-debug-final/`。六项事务单测直接验证校验句柄、发布文件身份、替换前的旧文件、目标占用和换件拒绝。它们未运行 RegionVM 机器码；正常 RegionVM PE 的发布、全部写入故障与跨进程矩阵在 M5/M6 验收。独立保护强度仍为 `not_run`。
 
+## M6.2 输出文件并发修改
+
+原目标被等长改写并恢复原修改时间时，旧版会把新内容覆盖。Windows NTFS 的 Debug 版现在同时核对文件标识、大小、写入时间和更改时间。相同用例能保住外部写入的内容，并报告 `transaction-target-changed`。主仓库连续十轮执行 11 项文件事务用例，全部通过。120 次子进程调用覆盖新旧目标的路径别名冲突、不同目标同时发布、取消和重试。独立构建还实测了 4 次刷写故障和两种持续持有写句柄的情形。
+
+实测范围是 NTFS 普通文件及使用本事务的发布进程。外部程序在最后一次核对与改名之间再次更换路径的行为尚未取得保证，其他文件系统及完整产品发布验收仍待验证。主仓库的命令、日志和计数在 `tmp/regionvm/ntfs-target-state-main-debug/evidence.json`。
+
 ## M1.3 Lua 绑定与构建报告
 
 `core/script.*` 为每个 Script 绑定其所属 Core。顶层脚本、回调以及 Lua 状态关闭时临时安装该绑定，退出后恢复先前的对象。旧基线的两个活 Core 用例出现过打印和嵌套回调路由到错误 Core 的行为。现已验证交替调用、内层抛错后外层继续、顶层脚本出错后的恢复和 legacy 钩子顺序。[Lua 用例](../../tests/core/regionvm_lua_tests.cc)
