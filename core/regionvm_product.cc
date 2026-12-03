@@ -529,9 +529,14 @@ bool StagedOutputView::CompilePolicyOutput(IFile &output, CompileOptions &option
 bool FinalizeStagedOutput(RegionVMTransaction &transaction, const std::function<void()> &close_writer,
 	const std::function<void()> &final_hook, const RegionVMTransaction::Validator &verify, std::string &error, BuildResult *report)
 {
+	if (report)
+		report->original_target = transaction.original_target();
 	close_writer();
-	if (!transaction.Seal(error))
+	if (!transaction.Seal(error)) {
+		if (report)
+			report->transaction_failure = transaction.failure();
 		return false;
+	}
 	if (final_hook)
 		final_hook();
 	if (!report || !verify)
@@ -541,6 +546,7 @@ bool FinalizeStagedOutput(RegionVMTransaction &transaction, const std::function<
 		return verified = verify(file, verify_error);
 	}, error))
 		return true;
+	report->transaction_failure = transaction.failure();
 	if (verified && report->status == "verified") {
 		report->stage = "publication";
 		report->status = "error";

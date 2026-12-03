@@ -1920,6 +1920,10 @@ bool Core::RunRegionVMOperation(bool source_only)
 	report.status.clear();
 	report.reason.clear();
 	report.detail.clear();
+#ifdef _WIN32
+	report.transaction_failure = {};
+	report.original_target = {};
+#endif
 	report.diagnostic_selector.clear();
 	report.diagnostic_source = {};
 	report.run_id.clear();
@@ -2301,7 +2305,10 @@ bool Core::CompileRegionVM(CompileOptions &options)
 	report.stage = "staging";
 	regionvm::RegionVMTransaction transaction;
 	std::string error;
-	if (!transaction.Begin(absolute_output_file_name(), error)) {
+	const bool started = transaction.Begin(absolute_output_file_name(), error);
+	report.original_target = transaction.original_target();
+	if (!started) {
+		report.transaction_failure = transaction.failure();
 		Notify(mtError, NULL, "[regionvm-staging-failed] " + error);
 		return false;
 	}
@@ -2309,6 +2316,7 @@ bool Core::CompileRegionVM(CompileOptions &options)
 	std::unique_ptr<StagedOutputStream> stream(new StagedOutputStream());
 	HANDLE writer = transaction.DuplicateWriter(error);
 	if (writer == INVALID_HANDLE_VALUE) {
+		report.transaction_failure = transaction.failure();
 		Notify(mtError, NULL, "[regionvm-staging-failed] " + error);
 		return false;
 	}

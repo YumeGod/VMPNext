@@ -177,7 +177,7 @@ C02 的普通业务 EXE、DLL 和各自的 MAP 在加入递归测试前后逐字
 | RVM-09 | In Progress | 两个真实跨 DLL 调用的原生结果已和源参考执行对照，包括回调访问共用内存。生成代码的递归、线程、ABI 和展开仍待实测。 |
 | RVM-10 | Pending | M5/M6，许可、SDK、最终 PE 公开入口与策略覆盖。 |
 | RVM-11 | In Progress | M7 已复核两个并发进程中的固定种子计划。私有覆盖报告已记录实际取得的根种子及其模式，一个普通 DLL 的随机转固定计划重放成功。两种模式的最终成品执行、内部线程数变化及 M8 陌生业务迁移待测。 |
-| RVM-12 | In Progress | 严格请求被拒时保全旧输出。暂存验证后的目标变化及重命名失败均有终态回执。成员对账和完整发布故障矩阵仍待验收。 |
+| RVM-12 | In Progress | 严格请求被拒时保全旧输出。失败报告区分旧目标存在、不存在和未能观察，并保留文件标识。暂存验证后的目标变化及重命名失败均有终态回执。成员对账和完整发布故障矩阵仍待验收。 |
 | RVM-13 | In Progress | M0/M8，已取得旧产品对照。冻结、独立采集和判分仍缺。 |
 | RVM-14 | In Progress | M0–M8，本页登记各阶段、运行证据和缺口。 |
 
@@ -272,6 +272,8 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 原目标被等长改写并恢复原修改时间时，旧版会把新内容覆盖。Windows NTFS 的 Debug 版现在同时核对文件标识、大小、写入时间和更改时间。相同用例能保住外部写入的内容，并报告 `transaction-target-changed`。主仓库连续十轮执行 11 项文件事务用例，全部通过。120 次子进程调用覆盖新旧目标的路径别名冲突、不同目标同时发布、取消和重试。独立构建还实测了 4 次刷写故障和两种持续持有写句柄的情形。
 
 如果暂存验证已经写入报告，之后目标变化或文件被占用，`publication.json` 现在以同一运行 ID 记录最终失败、具体系统错误和已验证的暂存散列，产品散列为空。主仓 Debug 的文件事务定向检查实际触发 `transaction-target-changed` 和 `transaction-target-replace (Win32 5)`，两例均保留旧文件内容。此前已写的阶段报告保持可读。普通注册 Debug CLI 的回调工程在后端拒绝时仍返回 1，保留旧输出，未生成发布回执。上述文件事务使用测试数据；CLI 用例在后端阶段结束。见 `tmp/regionvm/ordinary-win64-debug-semantics-01/publication-main.xml`、`strict-main-publication.json`。
+
+事务失败时，报告记录实际出错的操作，以及 Windows 返回的错误号。主仓 Debug CLI 在输出锁冲突时报告错误 80，分别记录已有文件的原始标识和目标不存在。父目录不存在时报告错误 2，目标状态为未能观察。第四次从同一 CLI 进入源分析，在原始 RVA `0x1000` 被拒，报告仍保留旧文件标识。四次均退出 1。文件事务的两项定向检查另外核对了暂存验证后的终态回执。目标被外部改写时，身份比较失败且系统错误号为空。改名被 Windows 拒绝时，记录错误 5。两例都保留了原目标的字节。见 `tmp/regionvm/win64-call-development-02/identity-main-cli/result.json`、`identity-main.xml` 和 `identity-metrics.json`。
 
 实测范围是 NTFS 普通文件及使用本事务的发布进程。外部程序在最后一次核对与改名之间再次更换路径的行为尚未取得保证，其他文件系统及完整产品发布验收仍待验证。主仓库的命令、日志和计数在 `tmp/regionvm/ntfs-target-state-main-debug/evidence.json`。
 

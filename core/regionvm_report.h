@@ -11,7 +11,7 @@
 #include <vector>
 
 #ifdef _WIN32
-#include <windows.h>
+#include "regionvm_transaction.h"
 #endif
 
 class AbstractStream;
@@ -81,6 +81,10 @@ struct BuildResult {
 	std::string stage;
 	std::string reason;
 	std::string detail;
+#ifdef _WIN32
+	TransactionFailure transaction_failure;
+	TargetState original_target;
+#endif
 	std::string diagnostic_selector;
 	ProjectDiagnosticSource diagnostic_source;
 	std::string project_sha256;

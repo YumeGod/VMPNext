@@ -320,6 +320,7 @@ TEST(RegionVMReportTest, PublicationReceiptRequiresTheObservedCommit)
 	result.status = "verified";
 	result.stage = "verification";
 	result.output_sha256 = abc_digest;
+	result.original_target.observation = TargetState::Observation::Absent;
 	std::string error;
 	ASSERT_TRUE(WriteBuildResult(result, scratch.root(), error)) << error;
 	scratch.AddRun(result);
@@ -327,6 +328,7 @@ TEST(RegionVMReportTest, PublicationReceiptRequiresTheObservedCommit)
 	ASSERT_TRUE(ReadText(result.directory, "evidence.json", evidence));
 	EXPECT_NE(std::string::npos, evidence.find("\"product_pe_sha256\": null"));
 	EXPECT_NE(std::string::npos, evidence.find(std::string("\"verified_staged_pe_sha256\": \"") + abc_digest + "\""));
+	EXPECT_EQ(std::string::npos, evidence.find("\"original_target\""));
 	EXPECT_FALSE(WritePublicationReceipt(result, error));
 	std::string receipt;
 	EXPECT_FALSE(ReadText(result.directory, "publication.json", receipt));
@@ -335,11 +337,14 @@ TEST(RegionVMReportTest, PublicationReceiptRequiresTheObservedCommit)
 	result.status = "published";
 	ASSERT_TRUE(WritePublicationReceipt(result, error)) << error;
 	ASSERT_TRUE(ReadText(result.directory, "publication.json", receipt));
+	RecordProperty("successful_receipt", receipt);
 	EXPECT_NE(std::string::npos, receipt.find(result.run_id));
 	EXPECT_NE(std::string::npos, receipt.find(abc_digest));
 	EXPECT_NE(std::string::npos, receipt.find("\"status\": \"published\""));
 	EXPECT_EQ(std::string::npos, receipt.find("\"reason\""));
 	EXPECT_EQ(std::string::npos, receipt.find("\"detail\""));
+	EXPECT_EQ(std::string::npos, receipt.find("\"original_target\""));
+	EXPECT_EQ(std::string::npos, receipt.find("\"operation\""));
 	std::string temp;
 	EXPECT_FALSE(ReadText(result.directory, "publication.tmp", temp));
 }
@@ -363,6 +368,20 @@ TEST(RegionVMReportTest, RecordsPublicationFailureAfterVerifyingStageBytes)
 		std::string evidence_before;
 		std::string coverage_before;
 		const auto target_path = os::FromUTF8(target);
+		const HANDLE baseline = CreateFileW(target_path.c_str(), FILE_READ_ATTRIBUTES,
+			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+		ASSERT_NE(INVALID_HANDLE_VALUE, baseline);
+		FILE_ID_INFO old_identity{};
+		FILE_BASIC_INFO old_times{};
+		EXPECT_TRUE(GetFileInformationByHandleEx(baseline, FileIdInfo, &old_identity, sizeof(old_identity)));
+		EXPECT_TRUE(GetFileInformationByHandleEx(baseline, FileBasicInfo, &old_times, sizeof(old_times)));
+		EXPECT_TRUE(CloseHandle(baseline));
+		std::string old_file_id;
+		for (const BYTE byte : old_identity.FileId.Identifier) {
+			const char hex[] = "0123456789abcdef";
+			old_file_id += hex[byte >> 4];
+			old_file_id += hex[byte & 0x0f];
+		}
 		HANDLE occupied = INVALID_HANDLE_VALUE;
 		{
 			RegionVMTransaction transaction;
@@ -408,14 +427,20 @@ TEST(RegionVMReportTest, RecordsPublicationFailureAfterVerifyingStageBytes)
 		EXPECT_EQ(error, report.detail);
 		RecordProperty(occupy_target ? "rename_error" : "target_check_error", error);
 		if (occupy_target) {
+			EXPECT_STREQ("SetFileInformationByHandle(FileRenameInfo)", report.transaction_failure.operation);
+			EXPECT_TRUE(report.transaction_failure.win32_error == ERROR_ACCESS_DENIED ||
+				report.transaction_failure.win32_error == ERROR_SHARING_VIOLATION || report.transaction_failure.win32_error == ERROR_LOCK_VIOLATION);
 			EXPECT_TRUE(error.find("transaction-target-occupied") == 0 || error.find("transaction-target-replace") == 0) << error;
 		} else {
+			EXPECT_STREQ("compare-target-identity", report.transaction_failure.operation);
+			EXPECT_EQ(ERROR_SUCCESS, report.transaction_failure.win32_error);
 			EXPECT_EQ("transaction-target-changed", error);
 		}
 		std::string evidence, coverage, receipt, contents;
 		ASSERT_TRUE(ReadText(report.directory, "evidence.json", evidence));
 		ASSERT_TRUE(ReadText(report.directory, "coverage.json", coverage));
 		ASSERT_TRUE(ReadText(report.directory, "publication.json", receipt));
+		RecordProperty(occupy_target ? "blocked_rename_receipt" : "target_change_receipt", receipt);
 		EXPECT_EQ(evidence_before, evidence);
 		EXPECT_EQ(coverage_before, coverage);
 		EXPECT_NE(std::string::npos, receipt.find(report.run_id));
@@ -424,6 +449,17 @@ TEST(RegionVMReportTest, RecordsPublicationFailureAfterVerifyingStageBytes)
 		EXPECT_NE(std::string::npos, receipt.find("\"reason\": \"regionvm-publish-failed\""));
 		EXPECT_NE(std::string::npos, receipt.find(error));
 		EXPECT_NE(std::string::npos, receipt.find("\"product_pe_sha256\": null"));
+		EXPECT_NE(std::string::npos, receipt.find("\"source_rva\": null"));
+		ASSERT_NE(nullptr, report.transaction_failure.operation);
+		EXPECT_NE(std::string::npos, receipt.find(std::string("\"operation\": \"") + report.transaction_failure.operation + "\""));
+		const std::string win32_error = occupy_target ? std::to_string(report.transaction_failure.win32_error) : "null";
+		EXPECT_NE(std::string::npos, receipt.find("\"win32_error\": " + win32_error + ','));
+		EXPECT_NE(std::string::npos, receipt.find("\"original_target\": {\"state\": \"present\""));
+		EXPECT_NE(std::string::npos, receipt.find("\"volume_serial_number\": \"" + std::to_string(old_identity.VolumeSerialNumber) + "\""));
+		EXPECT_NE(std::string::npos, receipt.find("\"file_id\": \"" + old_file_id + "\""));
+		EXPECT_NE(std::string::npos, receipt.find("\"size_bytes\": \"3\""));
+		EXPECT_NE(std::string::npos, receipt.find("\"last_write_time_100ns\": \"" + std::to_string(old_times.LastWriteTime.QuadPart) + "\""));
+		EXPECT_NE(std::string::npos, receipt.find("\"change_time_100ns\": \"" + std::to_string(old_times.ChangeTime.QuadPart) + "\""));
 		EXPECT_NE(std::string::npos, receipt.find(std::string("\"verified_staged_pe_sha256\": \"") + abc_digest + "\""));
 		EXPECT_TRUE(ReadText(scratch.root(), "output.bin", contents));
 		EXPECT_EQ("old", contents);

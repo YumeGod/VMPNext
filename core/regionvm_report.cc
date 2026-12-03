@@ -170,6 +170,31 @@ std::string DiagnosticSourceFields(const ProjectDiagnosticSource &source)
 		", \"source_effect_width\": " + (source.width ? std::to_string(source.width) : "null");
 }
 
+std::string PublicationFailureFields(const BuildResult &result)
+{
+	const TransactionFailure &failure = result.transaction_failure;
+	const TargetState &target = result.original_target;
+	std::string fields;
+	if (failure.operation) {
+		fields = ",\n  \"operation\": " + JsonString(failure.operation) +
+			",\n  \"win32_error\": " + (failure.win32_error ? std::to_string(failure.win32_error) : "null") +
+			",\n  \"source_rva\": null";
+	}
+	if (target.exists()) {
+		const auto &file_id = target.identity.FileId.Identifier;
+		fields += ",\n  \"original_target\": {\"state\": \"present\", \"volume_serial_number\": " +
+			JsonString(std::to_string(target.identity.VolumeSerialNumber)) + ", \"file_id\": " + JsonString(Hex(file_id, sizeof(file_id))) +
+			", \"size_bytes\": " + JsonString(std::to_string(target.size.QuadPart)) +
+			", \"last_write_time_100ns\": " + JsonString(std::to_string(target.write_time.QuadPart)) +
+			", \"change_time_100ns\": " + JsonString(std::to_string(target.change_time.QuadPart)) + "}";
+	} else if (target.observation == TargetState::Observation::Absent) {
+		fields += ",\n  \"original_target\": {\"state\": \"absent\"}";
+	} else if (failure.operation) {
+		fields += ",\n  \"original_target\": {\"state\": \"unobserved\"}";
+	}
+	return fields;
+}
+
 const char *PackSectionModeName(PackSectionMode mode)
 {
 	switch (mode) {
@@ -228,7 +253,10 @@ std::string EvidenceJson(const BuildResult &result, const std::string &id)
 		json += separator + JsonString(hook);
 		separator = ", ";
 	}
-	json += "]\n}\n";
+	json += "]";
+	if (result.status == "error" || result.status == "unsupported")
+		json += PublicationFailureFields(result);
+	json += "\n}\n";
 	return json;
 }
 
@@ -1338,7 +1366,8 @@ bool WritePublicationReceipt(const BuildResult &result, std::string &error)
 			",\n  \"product_pe_sha256\": " + (published ? JsonString(result.output_sha256) : "null");
 		if (rejected) {
 			json += ",\n  \"verified_staged_pe_sha256\": " + JsonString(result.output_sha256) +
-				",\n  \"reason\": " + JsonString(result.reason) + ",\n  \"detail\": " + JsonString(result.detail);
+				",\n  \"reason\": " + JsonString(result.reason) + ",\n  \"detail\": " + JsonString(result.detail) +
+				PublicationFailureFields(result);
 		}
 		json += "\n}\n";
 		if (!WriteJson(staged, json, error))
