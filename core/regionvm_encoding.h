@@ -10,11 +10,23 @@ struct EncodingPort {
 	bool preserve_definedness = false;
 };
 
+struct PositionedEncodingCut {
+	SourcePoint point;
+	uint32_t continuation = 0;
+	std::vector<EncodingPort> live_ports;
+};
+
 bool BuildEncodingPlans(const SourceRegionIR &source, SourceBlockId cut, const std::vector<EncodingPort> &live_ports,
+	const std::array<uint8_t, 32> &seed, const std::string &input_sha256, uint32_t candidate,
+	std::array<EncodingPlan, 4> &layouts, ProjectError &error);
+bool BuildPositionEncodingPlans(const SourceRegionIR &source, const PositionedEncodingCut &cut,
 	const std::array<uint8_t, 32> &seed, const std::string &input_sha256, uint32_t candidate,
 	std::array<EncodingPlan, 4> &layouts, ProjectError &error);
 bool BuildRegionLayouts(const SourceRegionIR &source, const std::vector<SourceBlockId> &cuts,
 	const std::array<uint8_t, 32> &seed, const std::string &input_sha256, uint32_t candidate, std::vector<EncodingPlan> &layouts, ProjectError &error);
+bool BuildRegionLayouts(const SourceRegionIR &source, const std::vector<SourceBlockId> &cuts,
+	const std::vector<PositionedEncodingCut> &positioned, const std::array<uint8_t, 32> &seed,
+	const std::string &input_sha256, uint32_t candidate, std::vector<EncodingPlan> &layouts, ProjectError &error);
 bool BuildTransitionCodes(const SourceRegionIR &source, SourceEdgeId edge, uint8_t phase, uint32_t candidate,
 	const std::array<uint8_t, 32> &seed, const std::string &input_sha256, size_t count, std::vector<TileCode> &codes, ProjectError &error);
 

@@ -87,6 +87,34 @@ TEST(RegionVMEncodingTest, RejectsDamagedBijectionsAndNonBits)
 	EXPECT_FALSE(EncodeLayout(layouts.front(), bits, encoded));
 }
 
+TEST(RegionVMEncodingTest, ScopedContinuationDoesNotAliasTheOriginalBlockEntry)
+{
+	auto source = Region();
+	const auto block = source.blocks.front().id;
+	source.blocks.front().values = {SourceValueId(0), SourceValueId(1)};
+	source.values[0].point = {block, 0};
+	source.values[1].point = {block, 1};
+	const auto original = Build(source, {});
+	ProjectError error;
+	PositionedEncodingCut cut{{block, 1}, 9, {{SourceValueId(0), true}}};
+	std::array<EncodingPlan, 4> resumed;
+	ASSERT_TRUE(BuildPositionEncodingPlans(source, cut, {}, std::string(64, 'a'), 0, resumed, error)) << error.reason;
+	EXPECT_EQ(block, resumed.front().point().block);
+	EXPECT_EQ(1u, resumed.front().point().position);
+	EXPECT_EQ(LayoutId(36), resumed.front().id);
+	EXPECT_EQ(4, std::count_if(resumed.front().logical_bits.begin(), resumed.front().logical_bits.end(),
+		[](const StateBit &bit) { return bit.kind == StateBitKind::Continuation; }));
+	EXPECT_NE(original.front().id, resumed.front().id);
+	auto moved = resumed.front();
+	moved.source_position = 2;
+	EXPECT_FALSE(SameEncodingPlan(resumed.front(), moved));
+	cut.live_ports.push_back({SourceValueId(1), true});
+	EXPECT_FALSE(BuildPositionEncodingPlans(source, cut, {}, std::string(64, 'a'), 0, resumed, error));
+	EXPECT_EQ("invalid-encoding-position", error.reason);
+	cut.point.position = 2;
+	EXPECT_TRUE(BuildPositionEncodingPlans(source, cut, {}, std::string(64, 'a'), 0, resumed, error));
+}
+
 TEST(RegionVMEncodingTest, AdvancesTheRollingStateFromTheSelectedSourceEdge)
 {
 	SourceRegionIR source = Region();

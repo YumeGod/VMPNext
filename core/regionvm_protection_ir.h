@@ -36,6 +36,8 @@ struct EncodingPlan {
 	std::vector<uint32_t> packing;
 	std::vector<TileCode> tiles;
 	std::array<std::vector<CouplingPair>, 3> coupling;
+	uint32_t source_position = 0;
+	SourcePoint point() const { return {cut, source_position}; }
 };
 
 struct LayoutRoll {

@@ -276,12 +276,12 @@ std::map<SourceEffectId, MachineAccess> BuildMachine(const SourceRegionIR &regio
 			ports.push_back({thunk.boundary.load_result, true});
 		LayoutRoll roll;
 		std::array<EncodingPlan, 4> outcomes;
-		if (!BuildLayoutRoll(region, thunk.boundary.normal_edge, item.entry_layout.phase, 0, {}, source_sha256, roll, error) ||
-			!BuildEncodingPlans(region, thunk.boundary.normal_resume.block, ports, {}, source_sha256, 0, outcomes, error))
-			throw std::runtime_error(error.reason + " " + error.detail);
 		item.continuation = static_cast<uint32_t>(region.blocks.size() + region.exits.size() + source.effect.index);
+		const PositionedEncodingCut post{thunk.boundary.normal_resume, item.continuation, ports};
+		if (!BuildLayoutRoll(region, thunk.boundary.normal_edge, item.entry_layout.phase, 0, {}, source_sha256, roll, error) ||
+			!BuildPositionEncodingPlans(region, post, {}, source_sha256, 0, outcomes, error))
+			throw std::runtime_error(error.reason + " " + error.detail);
 		item.resume_layout = std::move(outcomes[roll.phase_step]);
-		item.resume_layout.id = LayoutId(item.continuation * 4 + roll.phase_step);
 		const Win64PrivateResumePlan resume_plan{&item.entry_layout, &item.resume_layout, thunk.boundary.normal_resume,
 			item.continuation, thunk.boundary.load_result.valid() ? thunk.boundary.load_result : thunk.boundary.store_value};
 		if (!BuildWin64PrivateEffectResume(region, plan, thunk, resume_plan, {}, source_sha256, 0, CircuitFamily::AlgebraicNormalForm, item.resume, error) ||

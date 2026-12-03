@@ -31,7 +31,8 @@ const SourceBlock &Block(const SourceRegionIR &source, SourceBlockId id, uint32_
 const SourceEdge &Edge(const SourceRegionIR &source, SourceEdgeId id, const SourceBlock &from)
 {
 	Require(id.index < source.edges.size() && source.edges[id.index].id == id &&
-		source.edges[id.index].from.block == from.id, from.origin.instruction_rva,
+		source.edges[id.index].from.block == from.id &&
+		source.edges[id.index].from.position <= from.values.size() + from.effects.size(), from.origin.instruction_rva,
 		"predication-source", "An original pure arm refers to an unmatched source edge");
 	return source.edges[id.index];
 }
@@ -106,7 +107,7 @@ bool DefinedGuard(const SourceRegionIR &source, SourceValueId guard)
 
 struct ArmPath {
 	PredicatedArm path;
-	uint32_t first_effect = 0;
+	SourceBlockId first_effect;
 	bool cycles = false;
 };
 
@@ -123,13 +124,15 @@ ArmPath TracePath(const SourceRegionIR &source, const SourceBlock &decision, con
 		}
 		traced.path.edges.push_back(edge->id);
 		traced.path.blocks.push_back(block.id);
-		if (!block.effects.empty() && !traced.first_effect)
-			traced.first_effect = block.origin.instruction_rva;
+		if (!block.effects.empty() && !traced.first_effect.valid())
+			traced.first_effect = block.id;
 		if (block.outgoing.size() != 1)
 			break;
 		edge = &Edge(source, block.outgoing.front(), block);
 		if (edge->role != SourceEdgeRole::Direct || edge->guard.valid())
 			break;
+		Require(edge->from.position == block.values.size() + block.effects.size(), block.origin.instruction_rva,
+			"predication-source", "An arm transfer starts before the source block completes");
 	}
 	return traced;
 }
@@ -216,8 +219,11 @@ PredicationPlan Prove(const SourceRegionIR &source, SourceBlockId decision_id)
 		break;
 	}
 	if (!plan.join.valid()) {
-		for (const auto &path : paths)
-			Require(!path.first_effect, path.first_effect, "predication-effect-arm", "An original arm reaches an effect before a common join");
+		for (const auto &path : paths) {
+			if (path.first_effect.valid())
+				throw Refusal(Block(source, path.first_effect, rva).origin.instruction_rva,
+					"predication-effect-arm", "An original arm reaches an effect before a common join");
+		}
 		Require(!paths[0].cycles && !paths[1].cycles, rva, "predication-nonterminating-arm",
 			"An original arm reaches a source cycle without a finite path to the common join");
 		throw Refusal(rva, "predication-no-join", "The original conditional has no common join on two closed pure paths");

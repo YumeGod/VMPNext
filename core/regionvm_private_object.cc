@@ -628,7 +628,8 @@ BooleanNetwork EffectProjection(const SourceRegionIR &source, const PrivateObjec
 	const auto boundary = EffectBoundary(source, plan, access);
 	const auto shape = Shape(plan, access, thunk.mode);
 	const bool scan = thunk.mode == PrivateObjectAccessMode::Scan;
-	Require(SameBoundary(boundary, thunk.boundary) && layout.cut == boundary.point.block && VerifyEncodingPlan(layout) &&
+	Require(SameBoundary(boundary, thunk.boundary) && layout.cut == boundary.point.block &&
+		(!layout.source_position || SamePoint(layout.point(), boundary.point)) && VerifyEncodingPlan(layout) &&
 		thunk.native.offset_bits == shape.offset && thunk.native.storage_bits == shape.storage &&
 		thunk.native.code.auxiliary_bits == shape.auxiliary,
 		boundary.original_rva, "private-object-projection", "The private projection does not originate at the verified effect cut");
@@ -814,7 +815,9 @@ bool ResumeEncoding(const SourceRegionIR &source, const PrivateObjectPlan &objec
 	const auto &access = FindAccess(object, thunk.boundary.effect);
 	const auto boundary = EffectBoundary(source, object, access);
 	Require(SameBoundary(boundary, thunk.boundary) && plan.entry && plan.resume && SamePoint(plan.point, boundary.normal_resume) &&
-		plan.entry->cut == boundary.point.block && plan.resume->cut == plan.point.block && plan.entry->id != plan.resume->id &&
+		plan.entry->cut == boundary.point.block && (!plan.entry->source_position || SamePoint(plan.entry->point(), boundary.point)) &&
+		SamePoint(plan.resume->point(), plan.point) && plan.entry->id != plan.resume->id &&
+		plan.continuation <= (UINT32_MAX - 3) / 4 && plan.resume->id.index == plan.continuation * 4 + plan.resume->phase &&
 		VerifyEncodingPlan(*plan.entry) && VerifyEncodingPlan(*plan.resume),
 		boundary.original_rva, "private-object-resume", "The resume layout does not match the original post-effect source position");
 	auxiliary = boundary.load_result.valid() ? access.bytes * stored_byte_bits : 0;

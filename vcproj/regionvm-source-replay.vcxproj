@@ -36,6 +36,7 @@
     <ClCompile Include="..\tests\regionvm\replay\source_replay.cc" />
     <ClCompile Include="..\tests\regionvm\replay\source_abi_replay.cc" />
     <ClCompile Include="..\tests\regionvm\replay\source_private_replay.cc" />
+    <ClCompile Include="..\tests\regionvm\replay\source_predication_replay.cc" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="VMProtectSDK.vcxproj">

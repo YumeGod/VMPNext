@@ -84,6 +84,26 @@ TEST(RegionVMNativeTest, RejectsTruncatedNativeCodeAndInvalidSsa)
 	EXPECT_EQ("native-boolean-dependency", error.reason);
 }
 
+TEST(RegionVMNativeTest, LocalTruthCutsKeepARecomputedWireDistinctFromAnInput)
+{
+	BooleanBuilder containing(2);
+	const auto first = containing.Input(0);
+	const auto second = containing.Input(1);
+	const auto already_computed = containing.Xor(first, second);
+	BooleanBuilder local(3);
+	const auto output = local.Xor(local.Input(0), local.Input(1));
+	const auto relation = local.Finish({output});
+	const auto separate = containing.Inline(relation, {first, second, already_computed}).front();
+	EXPECT_NE(already_computed, separate);
+	EXPECT_EQ(already_computed, containing.Xor(first, second));
+	const auto completed = containing.Finish({already_computed, separate});
+	for (uint8_t input = 0; input < 4; ++input) {
+		uint8_t result = 0xff;
+		ASSERT_TRUE(EvaluateBooleanNetwork(completed, input, result));
+		EXPECT_EQ(input == 1 || input == 2 ? 3 : 0, result);
+	}
+}
+
 SourceRegionIR PureDiamond()
 {
 	SourceRegionIR source;
@@ -114,6 +134,7 @@ SourceRegionIR PureDiamond()
 		SourceEdge item;
 		item.id = SourceEdgeId(static_cast<uint32_t>(source.edges.size()));
 		item.from.block = SourceBlockId(from);
+		item.from.position = static_cast<uint32_t>(source.blocks[from].values.size());
 		item.to.block = SourceBlockId(to);
 		item.role = role;
 		item.guard = guard;
@@ -158,6 +179,7 @@ TEST(RegionVMPredicationProofTest, RejectsEffectsAdditionalIngressAndNonterminat
 		effect.point.block = SourceBlockId(1);
 		source.effects.push_back(effect);
 		source.blocks[1].effects = {effect.id};
+		++source.edges[2].from.position;
 		EXPECT_FALSE(ProvePredication(source, SourceBlockId(0), plan, error));
 		EXPECT_EQ("predication-effect-arm", error.reason);
 	}
@@ -173,6 +195,10 @@ TEST(RegionVMPredicationProofTest, RejectsEffectsAdditionalIngressAndNonterminat
 	entered.edges.push_back(other);
 	EXPECT_FALSE(ProvePredication(entered, SourceBlockId(0), plan, error));
 	EXPECT_EQ("predication-arm-entry", error.reason);
+	auto premature = PureDiamond();
+	premature.edges[2].from.position = 0;
+	EXPECT_FALSE(ProvePredication(premature, SourceBlockId(0), plan, error));
+	EXPECT_EQ("predication-source", error.reason);
 	auto undefined = PureDiamond();
 	SourceValue ghost;
 	ghost.bits = 1;
@@ -429,13 +455,28 @@ TEST(RegionVMNativeTest, LinksBothSourceArmsToVerifiedFragmentEntries)
 	};
 	NativeRegionBundle bundle;
 	ASSERT_TRUE(EmitNativeRegionBundle(source, views, bundle, error)) << error.reason << ' ' << error.detail;
-	ASSERT_TRUE(VerifyNativeRegionBundle(source, views, bundle, error)) << error.reason << ' ' << error.detail;
+	std::vector<VerifiedNativePcSpan> pcs;
+	ASSERT_TRUE(VerifyNativeRegionBundle(source, views, bundle, error, nullptr, &pcs)) << error.reason << ' ' << error.detail;
 	ASSERT_EQ(3u, bundle.spans.size());
+	ASSERT_EQ(3u, pcs.size());
 	const auto &entry = bundle.spans[1];
 	EXPECT_EQ(layouts[1][1].id, entry.entry);
 	EXPECT_EQ(0u, entry.offset % 16);
+	ASSERT_EQ(entry.entry, pcs[1].entry);
+	EXPECT_EQ(entry.offset + entry.body_bytes, pcs[1].control_begin);
+	EXPECT_EQ(pcs[1].control_begin + 7, pcs[1].control_end);
+	ASSERT_EQ(2u, pcs[1].control_erasures.size());
+	EXPECT_EQ(pcs[1].control_end, pcs[1].control_erasures[0]);
+	EXPECT_GT(pcs[1].body_instructions, 0u);
+	EXPECT_EQ(9u, pcs[1].route_instructions);
+	auto wrong_erasure = bundle;
+	wrong_erasure.bytes.at(pcs[1].control_erasures[1] + 5) ^= 1;
+	std::vector<VerifiedNativePcSpan> rejected_pcs = pcs;
+	EXPECT_FALSE(VerifyNativeRegionBundle(source, views, wrong_erasure, error, nullptr, &rejected_pcs));
+	EXPECT_EQ("native-region-control-lifetime", error.reason);
+	EXPECT_TRUE(rejected_pcs.empty());
 	auto wrong_target = bundle;
-	const auto displacement = entry.offset + entry.body_bytes + 8;
+	const auto displacement = pcs[1].control_erasures[0] + 10;
 	ASSERT_EQ(0xe9, wrong_target.bytes.at(displacement - 1));
 	wrong_target.bytes.at(displacement) ^= 1;
 	EXPECT_FALSE(VerifyNativeRegionBundle(source, views, wrong_target, error));

@@ -449,6 +449,7 @@ void CheckNativeSchedule(const TransitionNetwork &network, const TransitionSched
 
 constexpr uint32_t bundle_alignment = 16;
 constexpr uint8_t bundle_padding = 0x90;
+constexpr uint8_t selector_erasure_bytes = 9;
 
 using RegionViews = std::map<LayoutId, const NativeRegionTransitionView *>;
 using RegionOffsets = std::map<LayoutId, uint32_t>;
@@ -656,15 +657,21 @@ void WriteRegionWord(std::vector<uint8_t> &bytes, uint32_t word)
 		bytes.push_back(static_cast<uint8_t>(word >> shift));
 }
 
-void AppendRegionTail(NativeRegionBundle &bundle, const std::vector<RegionRoute> &routes, std::vector<RegionFixup> &fixups)
+void AppendRegionTail(NativeRegionBundle &bundle, const std::vector<RegionRoute> &routes,
+	uint32_t selector_slot, std::vector<RegionFixup> &fixups)
 {
 	auto &bytes = bundle.bytes;
 	bytes.insert(bytes.end(), {0x48, 0x89, 0xd1}); // MOV RCX, RDX
 	if (routes.size() == 2) {
-		const uint8_t clear_size = routes.front().returns ? 6 : 5;
+		const uint8_t clear_size = selector_erasure_bytes + (routes.front().returns ? 6 : 5);
 		bytes.insert(bytes.end(), {0x84, 0xc0, 0x75, clear_size}); // TEST AL, AL; JNZ alternate arm
 	}
 	for (const auto &route : routes) {
+		if (routes.size() == 2) {
+			// The branch no longer needs the selector in AL, the defined flags or its scratch byte.
+			bytes.insert(bytes.end(), {0x31, 0xc0, 0x41, 0x88, 0x80}); // XOR EAX,EAX; MOV [R8+disp32],AL
+			WriteRegionWord(bytes, selector_slot);
+		}
 		if (route.returns) {
 			bytes.push_back(0xb8); // MOV EAX, imm32
 			WriteRegionWord(bytes, route.target.index);
@@ -690,7 +697,7 @@ void PatchRegionBranches(NativeRegionBundle &bundle, const RegionOffsets &offset
 }
 
 void VerifyRegionTail(const NativeRegionBundle &bundle, const NativeRegionSpan &span, const RegionOffsets &offsets,
-	const std::vector<RegionRoute> &routes)
+	const std::vector<RegionRoute> &routes, VerifiedNativePcSpan *verified)
 {
 	uint32_t position = span.offset + span.body_bytes;
 	const uint32_t limit = span.offset + span.size;
@@ -710,36 +717,54 @@ void VerifyRegionTail(const NativeRegionBundle &bundle, const NativeRegionSpan &
 	expect(0x48);
 	expect(0x89);
 	expect(0xd1);
+	uint32_t instruction_count = 1;
 	uint32_t selected = 0;
 	if (routes.size() == 2) {
+		if (verified)
+			verified->control_begin = span.offset + span.body_bytes;
 		expect(0x84);
 		expect(0xc0);
 		expect(0x75);
 		const uint8_t skip = next();
 		Require(skip <= limit - position, "native-region-target", "The selected-arm transfer leaves its routing tail");
 		selected = position + skip;
+		instruction_count += 2;
+		if (verified)
+			verified->control_end = position;
 	}
 	for (size_t index = 0; index < routes.size(); ++index) {
 		const auto &route = routes[index];
 		if (index == 1)
 			Require(position == selected, "native-region-target", "The selected-arm transfer does not reach the second arm");
+		if (routes.size() == 2) {
+			if (verified)
+				verified->control_erasures.push_back(position);
+			for (uint8_t opcode : {0x31, 0xc0, 0x41, 0x88, 0x80})
+				expect(opcode);
+			Require(word() == span.selector_slot, "native-region-control-lifetime", "The selected arm leaves a selector in the wrong scratch slot");
+			instruction_count += 2;
+		}
 		if (route.returns) {
 			expect(0xb8);
 			Require(word() == route.target.index, "native-region-return", "The native return reads an incorrect exit layout ID");
 			expect(0xc3);
+			instruction_count += 2;
 		} else {
 			expect(0xe9);
 			const uint32_t encoded = word();
 			const int64_t delta = encoded <= largest_displacement ? encoded : int64_t(encoded) - (int64_t(1) << 32);
 			Require(int64_t(position) + delta == offsets.at(route.target), "native-region-target",
 				"A direct native transfer does not reach the verified target fragment's entry");
+			++instruction_count;
 		}
 	}
 	Require(position == limit, "native-region-decode", "The native routing tail contains unverified trailing bytes");
+	if (verified)
+		verified->route_instructions = instruction_count;
 }
 
 void VerifyBundle(const SourceRegionIR &source, const RegionViews &indexed, const NativeRegionBundle &bundle,
-	const NativeRegionBindings *bindings, bool decode_bodies = true)
+	const NativeRegionBindings *bindings, bool decode_bodies = true, std::vector<VerifiedNativePcSpan> *verified_pcs = nullptr)
 {
 	const auto byte_count = BundleOffset(bundle.bytes);
 	Require(bundle.spans.size() == indexed.size(),
@@ -766,8 +791,14 @@ void VerifyBundle(const SourceRegionIR &source, const RegionViews &indexed, cons
 	for (const auto &item : indexed) {
 		const auto &view = *item.second;
 		const auto routes = RegionRoutes(source, indexed, view, bindings);
+		VerifiedNativePcSpan verified;
+		verified.entry = span->entry;
+		verified.offset = span->offset;
+		verified.size = span->size;
 		if (decode_bodies) {
 			const auto schedule = CheckedSchedule(*view.entry, *view.arms, *view.network);
+			Require(span->selector_slot == schedule.selector_slot, "native-region-control-lifetime",
+				"The physical selector erasure does not use the verified transition slot");
 			const auto slots = CheckFramePlacement(*view.network, schedule);
 			NativeBooleanFragment body;
 			body.input_bits = span->input_bits;
@@ -778,8 +809,11 @@ void VerifyBundle(const SourceRegionIR &source, const RegionViews &indexed, cons
 			body.bytes.push_back(0xc3);
 			std::vector<NativeBooleanInstruction> decoded;
 			CheckNativeSchedule(*view.network, schedule, slots, body, decoded);
+			verified.body_instructions = static_cast<uint32_t>(decoded.size() - 1);
 		}
-		VerifyRegionTail(bundle, *span, offsets, routes);
+		VerifyRegionTail(bundle, *span, offsets, routes, verified_pcs ? &verified : nullptr);
+		if (verified_pcs)
+			verified_pcs->push_back(std::move(verified));
 		++span;
 	}
 }
@@ -949,15 +983,18 @@ bool EmitNativeRegionBundle(const SourceRegionIR &source, const std::vector<Nati
 			span.input_bits = leaf.input_bits;
 			span.output_bits = leaf.output_bits;
 			span.scratch_bytes = leaf.frame_bytes;
+			span.selector_slot = schedule.selector_slot;
 			uint32_t tail_bytes = routes.size() == 2 ? 7 : 3;
 			for (const auto &route : routes)
 				tail_bytes += route.returns ? 6 : 5;
+			if (routes.size() == 2)
+				tail_bytes += 2 * selector_erasure_bytes;
 			Require(uint64_t(span.offset) + span.body_bytes + tail_bytes <= uint32_t(-1), "native-region-range",
 				"The native fragment and its direct routing tail exceed the PE RVA range");
 			generated.bytes.resize(span.offset, bundle_padding);
 			generated.bytes.insert(generated.bytes.end(), leaf.bytes.begin(), leaf.bytes.end() - 1);
 			offsets.emplace(span.entry, span.offset);
-			AppendRegionTail(generated, routes, fixups);
+			AppendRegionTail(generated, routes, span.selector_slot, fixups);
 			span.size = BundleOffset(generated.bytes) - span.offset;
 			generated.spans.push_back(span);
 			generated.state_bytes = std::max(generated.state_bytes, span.output_bits);
@@ -976,11 +1013,17 @@ bool EmitNativeRegionBundle(const SourceRegionIR &source, const std::vector<Nati
 }
 
 bool VerifyNativeRegionBundle(const SourceRegionIR &source, const std::vector<NativeRegionTransitionView> &transitions,
-	const NativeRegionBundle &bundle, ProjectError &error, const NativeRegionBindings *bindings)
+	const NativeRegionBundle &bundle, ProjectError &error, const NativeRegionBindings *bindings,
+	std::vector<VerifiedNativePcSpan> *verified_pcs)
 {
+	if (verified_pcs)
+		verified_pcs->clear();
 	try {
 		const auto indexed = IndexRegionViews(transitions);
-		VerifyBundle(source, indexed, bundle, bindings);
+		std::vector<VerifiedNativePcSpan> decoded;
+		VerifyBundle(source, indexed, bundle, bindings, true, verified_pcs ? &decoded : nullptr);
+		if (verified_pcs)
+			*verified_pcs = std::move(decoded);
 		return true;
 	} catch (const NativeError &failure) {
 		return project_xml::Fail(error, SourceLocation(), failure.reason, failure.what());
@@ -1003,13 +1046,13 @@ bool EmitCandidateNativeRegion(const SourceRegionIR &source, const NativeRegionB
 }
 
 bool VerifyCandidateNativeRegion(const SourceRegionIR &source, const NativeRegionBindings &bindings,
-	const NativeRegionBundle &bundle, ProjectError &error)
+	const NativeRegionBundle &bundle, ProjectError &error, std::vector<VerifiedNativePcSpan> *verified_pcs)
 {
 	try {
 		std::vector<std::vector<TransitionArmPlan>> arms;
 		std::vector<NativeRegionTransitionView> views;
 		CandidateViews(source, bindings, arms, views);
-		return VerifyNativeRegionBundle(source, views, bundle, error, &bindings);
+		return VerifyNativeRegionBundle(source, views, bundle, error, &bindings, verified_pcs);
 	} catch (const NativeError &failure) {
 		return project_xml::Fail(error, SourceLocation(), failure.reason, failure.what(), source.region_id);
 	}

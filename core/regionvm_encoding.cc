@@ -48,7 +48,7 @@ std::string RawHash(const std::string &bytes)
 class SeedStream {
 public:
 	SeedStream(const std::array<uint8_t, 32> &seed, const std::string &digest, const std::string &region, SourceBlockId cut,
-		uint8_t phase, uint32_t candidate, const char *purpose, SourceEdgeId edge = SourceEdgeId());
+		uint8_t phase, uint32_t candidate, const char *purpose, SourceEdgeId edge = SourceEdgeId(), SourcePoint point = {});
 	uint32_t Uniform(uint32_t limit);
 	uint32_t Read32();
 private:
@@ -61,7 +61,8 @@ private:
 };
 
 SeedStream::SeedStream(const std::array<uint8_t, 32> &seed, const std::string &digest, const std::string &region,
-	SourceBlockId cut, uint8_t phase, uint32_t candidate, const char *purpose, SourceEdgeId edge) : inner_pad_(64, '\x36'), outer_pad_(64, '\x5c')
+	SourceBlockId cut, uint8_t phase, uint32_t candidate, const char *purpose, SourceEdgeId edge, SourcePoint point)
+	: inner_pad_(64, '\x36'), outer_pad_(64, '\x5c')
 {
 	for (size_t index = 0; index < seed.size(); ++index) {
 		inner_pad_[index] = static_cast<char>(seed[index] ^ 0x36);
@@ -76,6 +77,11 @@ SeedStream::SeedStream(const std::array<uint8_t, 32> &seed, const std::string &d
 	AppendField(domain_, purpose);
 	if (edge.valid())
 		AppendLittleEndian(domain_, edge.index, 4);
+	if (point.position) {
+		AppendField(domain_, "source-position");
+		AppendLittleEndian(domain_, point.block.index, 4);
+		AppendLittleEndian(domain_, point.position, 4);
+	}
 }
 
 uint32_t SeedStream::Read32()
@@ -214,7 +220,7 @@ bool IsDigest(const std::string &digest)
 	return digest.size() == 64 && digest.find_first_not_of("0123456789abcdef") == std::string::npos;
 }
 
-std::vector<StateBit> BuildLogicalBits(const SourceRegionIR &source, std::vector<EncodingPort> ports)
+std::vector<StateBit> BuildLogicalBits(const SourceRegionIR &source, std::vector<EncodingPort> ports, size_t max_continuation)
 {
 	std::sort(ports.begin(), ports.end(), [](const EncodingPort &left, const EncodingPort &right) { return left.value < right.value; });
 	std::vector<StateBit> bits;
@@ -231,7 +237,7 @@ std::vector<StateBit> BuildLogicalBits(const SourceRegionIR &source, std::vector
 		previous = port.value;
 	}
 	unsigned continuation_width = 1;
-	for (size_t remaining = (source.blocks.size() - 1) >> 1; remaining; remaining >>= 1)
+	for (size_t remaining = max_continuation >> 1; remaining; remaining >>= 1)
 		++continuation_width;
 	AppendStateBits(bits, StateBitKind::Continuation, continuation_width);
 	AppendStateBits(bits, StateBitKind::Phase, 2);
@@ -240,27 +246,28 @@ std::vector<StateBit> BuildLogicalBits(const SourceRegionIR &source, std::vector
 	return bits;
 }
 
-EncodingPlan BuildLayout(const SourceRegionIR &source, SourceBlockId cut, LayoutId identity, const std::array<uint8_t, 32> &seed,
+EncodingPlan BuildLayout(const SourceRegionIR &source, SourcePoint cut, LayoutId identity, const std::array<uint8_t, 32> &seed,
 	const std::string &digest, uint32_t candidate, uint8_t phase, const std::vector<StateBit> &bits)
 {
 	EncodingPlan layout;
 	layout.id = identity;
-	layout.cut = cut;
+	layout.cut = cut.block;
+	layout.source_position = cut.position;
 	layout.phase = phase;
 	layout.logical_bits = bits;
 	layout.packing.resize(bits.size());
 	std::iota(layout.packing.begin(), layout.packing.end(), uint32_t(0));
 	const SourceBlockId stream_id(identity.index / 4);
-	SeedStream packing(seed, digest, source.region_id, stream_id, phase, candidate, "packing");
+	SeedStream packing(seed, digest, source.region_id, stream_id, phase, candidate, "packing", {}, cut);
 	Shuffle(layout.packing, packing);
 
 	const uint32_t groups = static_cast<uint32_t>(bits.size() / 4);
-	SeedStream codes(seed, digest, source.region_id, stream_id, phase, candidate, "tile-substitution");
+	SeedStream codes(seed, digest, source.region_id, stream_id, phase, candidate, "tile-substitution", {}, cut);
 	for (uint32_t group = 0; group < groups; ++group)
 		layout.tiles.push_back(BuildCode(codes));
 
-	SeedStream matchings(seed, digest, source.region_id, stream_id, phase, candidate, "layer-pairing");
-	SeedStream coupling(seed, digest, source.region_id, stream_id, phase, candidate, "layer-substitution");
+	SeedStream matchings(seed, digest, source.region_id, stream_id, phase, candidate, "layer-pairing", {}, cut);
+	SeedStream coupling(seed, digest, source.region_id, stream_id, phase, candidate, "layer-substitution", {}, cut);
 	for (size_t layer = 0; layer < layout.coupling.size(); ++layer) {
 		std::vector<uint32_t> pairing(groups);
 		std::iota(pairing.begin(), pairing.end(), uint32_t(0));
@@ -387,23 +394,33 @@ std::vector<EncodingPort> LivePorts(const SourceRegionIR &source, const SourceSt
 	return ports;
 }
 
-} // namespace
-
-bool BuildEncodingPlans(const SourceRegionIR &source, SourceBlockId cut, const std::vector<EncodingPort> &live_ports,
-	const std::array<uint8_t, 32> &seed, const std::string &input_sha256, uint32_t candidate,
-	std::array<EncodingPlan, 4> &layouts, ProjectError &error)
+bool IsPositionedCut(const SourceRegionIR &source, const PositionedEncodingCut &cut)
 {
-	if (!IsDigest(input_sha256) || !cut.valid() || cut.index >= source.blocks.size() || source.blocks[cut.index].id != cut ||
-		cut.index >= std::numeric_limits<uint32_t>::max() / 4 || source.region_id.empty())
-		return project_xml::Fail(error, SourceLocation(), "invalid-encoding-input", "The layout requires the held source digest and an original region cut");
+	if (cut.point.block.index >= source.blocks.size() || source.blocks[cut.point.block.index].id != cut.point.block ||
+		cut.continuation < source.blocks.size() + source.exits.size() || cut.continuation >= std::numeric_limits<uint32_t>::max() / 4)
+		return false;
+	const auto &block = source.blocks[cut.point.block.index];
+	if (!cut.point.position || cut.point.position > block.values.size() + block.effects.size())
+		return false;
+	return std::all_of(cut.live_ports.begin(), cut.live_ports.end(), [&](const EncodingPort &port) {
+		if (port.value.index >= source.values.size())
+			return false;
+		const auto &value = source.values[port.value.index];
+		return value.point.block != block.id || value.operation == SourceOp::Phi || value.point.position < cut.point.position;
+	});
+}
+
+bool BuildLayoutPhases(const SourceRegionIR &source, SourcePoint point, uint32_t identity,
+	const std::vector<EncodingPort> &live_ports, size_t max_continuation, const std::array<uint8_t, 32> &seed,
+	const std::string &input_sha256, uint32_t candidate, std::array<EncodingPlan, 4> &layouts, ProjectError &error)
+{
 	try {
-		const std::vector<StateBit> bits = BuildLogicalBits(source, live_ports);
+		const auto bits = BuildLogicalBits(source, live_ports, max_continuation);
 		if (bits.size() > std::numeric_limits<uint32_t>::max())
 			return project_xml::Fail(error, SourceLocation(), "invalid-encoding-input", "The protected state exceeds the representable bit index range");
 		std::array<EncodingPlan, 4> result;
-		for (size_t phase = 0; phase < result.size(); ++phase) {
-			result[phase] = BuildLayout(source, cut, LayoutId(cut.index * 4 + static_cast<uint32_t>(phase)), seed,
-				input_sha256, candidate, static_cast<uint8_t>(phase), bits);
+		for (uint8_t phase = 0; phase < result.size(); ++phase) {
+			result[phase] = BuildLayout(source, point, LayoutId(identity * 4 + phase), seed, input_sha256, candidate, phase, bits);
 			if (!VerifyEncodingPlan(result[phase]))
 				return project_xml::Fail(error, SourceLocation(), "invalid-encoding-layout", "Generated tile or coupling proof does not match its layout");
 		}
@@ -414,9 +431,39 @@ bool BuildEncodingPlans(const SourceRegionIR &source, SourceBlockId cut, const s
 	return true;
 }
 
+} // namespace
+
+bool BuildEncodingPlans(const SourceRegionIR &source, SourceBlockId cut, const std::vector<EncodingPort> &live_ports,
+	const std::array<uint8_t, 32> &seed, const std::string &input_sha256, uint32_t candidate,
+	std::array<EncodingPlan, 4> &layouts, ProjectError &error)
+{
+	if (!IsDigest(input_sha256) || !cut.valid() || cut.index >= source.blocks.size() || source.blocks[cut.index].id != cut ||
+		cut.index >= std::numeric_limits<uint32_t>::max() / 4 || source.region_id.empty())
+		return project_xml::Fail(error, SourceLocation(), "invalid-encoding-input", "The layout requires the held source digest and an original region cut");
+	return BuildLayoutPhases(source, {cut, 0}, cut.index, live_ports, source.blocks.size() - 1,
+		seed, input_sha256, candidate, layouts, error);
+}
+
+bool BuildPositionEncodingPlans(const SourceRegionIR &source, const PositionedEncodingCut &cut,
+	const std::array<uint8_t, 32> &seed, const std::string &input_sha256, uint32_t candidate,
+	std::array<EncodingPlan, 4> &layouts, ProjectError &error)
+{
+	if (!IsDigest(input_sha256) || source.region_id.empty() || !IsPositionedCut(source, cut))
+		return project_xml::Fail(error, SourceLocation(), "invalid-encoding-position", "The layout needs an available original source position and a unique continuation", source.region_id);
+	return BuildLayoutPhases(source, cut.point, cut.continuation, cut.live_ports, cut.continuation,
+		seed, input_sha256, candidate, layouts, error);
+}
+
 bool BuildRegionLayouts(const SourceRegionIR &source, const std::vector<SourceBlockId> &cuts,
 	const std::array<uint8_t, 32> &seed, const std::string &input_sha256, uint32_t candidate,
 	std::vector<EncodingPlan> &layouts, ProjectError &error)
+{
+	return BuildRegionLayouts(source, cuts, {}, seed, input_sha256, candidate, layouts, error);
+}
+
+bool BuildRegionLayouts(const SourceRegionIR &source, const std::vector<SourceBlockId> &cuts,
+	const std::vector<PositionedEncodingCut> &positioned, const std::array<uint8_t, 32> &seed,
+	const std::string &input_sha256, uint32_t candidate, std::vector<EncodingPlan> &layouts, ProjectError &error)
 {
 	std::vector<bool> needed;
 	if (source.blocks.empty() || source.region_id.empty() || !IsDigest(input_sha256) || cuts.empty() ||
@@ -424,16 +471,23 @@ bool BuildRegionLayouts(const SourceRegionIR &source, const std::vector<SourceBl
 		return project_xml::Fail(error, SourceLocation(), "invalid-encoding-source", "Cannot resolve data dependencies of the complete source region", source.region_id);
 	struct Cut {
 		uint32_t identity;
-		SourceBlockId original;
+		SourcePoint original;
 		std::vector<StateBit> bits;
 	};
+	size_t max_continuation = source.blocks.size() - 1;
+	std::set<uint32_t> positioned_ids;
+	for (const auto &cut : positioned) {
+		if (!IsPositionedCut(source, cut) || !positioned_ids.insert(cut.continuation).second)
+			return project_xml::Fail(error, SourceLocation(), "invalid-encoding-position", "A positioned layout must name an available original point and a unique continuation", source.region_id);
+		max_continuation = std::max(max_continuation, static_cast<size_t>(cut.continuation));
+	}
 	try {
 		std::vector<Cut> ports;
 		std::set<SourceBlockId> unique;
 		for (SourceBlockId cut : cuts) {
 			if (cut.index >= source.blocks.size() || source.blocks[cut.index].id != cut || !unique.insert(cut).second)
 				return project_xml::Fail(error, SourceLocation(), "invalid-encoding-cut", "A region layout cut must uniquely name an original source block", source.region_id);
-			ports.push_back({cut.index, cut, BuildLogicalBits(source, LivePorts(source, source.blocks[cut.index].input, needed))});
+			ports.push_back({cut.index, {cut, 0}, BuildLogicalBits(source, LivePorts(source, source.blocks[cut.index].input, needed), max_continuation)});
 		}
 		std::vector<SourceBlockId> exiting(source.exits.size());
 		for (const SourceEdge &edge : source.edges) {
@@ -443,9 +497,11 @@ bool BuildRegionLayouts(const SourceRegionIR &source, const std::vector<SourceBl
 		for (size_t index = 0; index < source.exits.size(); ++index) {
 			if (!exiting[index].valid())
 				return project_xml::Fail(error, SourceLocation(), "invalid-encoding-exit", "A source exit layout requires its original edge", source.region_id);
-			ports.push_back({static_cast<uint32_t>(source.blocks.size() + index), exiting[index],
-				BuildLogicalBits(source, LivePorts(source, source.exits[index].state, needed))});
+			ports.push_back({static_cast<uint32_t>(source.blocks.size() + index), {exiting[index], 0},
+				BuildLogicalBits(source, LivePorts(source, source.exits[index].state, needed), max_continuation)});
 		}
+		for (const auto &cut : positioned)
+			ports.push_back({cut.continuation, cut.point, BuildLogicalBits(source, cut.live_ports, max_continuation)});
 		size_t width = 0;
 		for (const Cut &cut : ports)
 			width = std::max(width, cut.bits.size());
@@ -527,7 +583,8 @@ bool VerifyTileCode(const TileCode &code)
 
 bool SameEncodingPlan(const EncodingPlan &left, const EncodingPlan &right)
 {
-	if (left.id != right.id || left.cut != right.cut || left.phase != right.phase || left.packing != right.packing)
+	if (left.id != right.id || left.cut != right.cut || left.source_position != right.source_position ||
+		left.phase != right.phase || left.packing != right.packing)
 		return false;
 	const auto same_tile = [](const TileCode &a, const TileCode &b) { return a.forward == b.forward && a.inverse == b.inverse; };
 	if (!std::equal(left.logical_bits.begin(), left.logical_bits.end(), right.logical_bits.begin(), right.logical_bits.end(),

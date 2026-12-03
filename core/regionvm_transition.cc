@@ -137,12 +137,22 @@ std::vector<BooleanValueId> BooleanBuilder::Inline(const BooleanNetwork &network
 {
 	std::vector<BooleanValueId> values;
 	values.reserve(network.nodes.size());
+	const auto local_gate = [&](const BooleanNode &node) {
+		const auto left = values.at(node.left.index);
+		const auto right = values.at(node.right.index);
+		const auto result = node.operation == BooleanOperation::And ? And(left, right) : Xor(left, right);
+		// A local truth table varies its input wires independently. Reusing a
+		// gate that is itself an input would make this local equation unprovable.
+		if (result != left && result != right && result != Zero() && result != One() &&
+			std::find(inputs.begin(), inputs.end(), result) != inputs.end())
+			return Append({node.operation, left, right, 0});
+		return result;
+	};
 	for (const BooleanNode &node : network.nodes) {
 		switch (node.operation) {
 		case BooleanOperation::Input: values.push_back(inputs.at(node.literal)); break;
 		case BooleanOperation::Constant: values.push_back(node.literal ? One() : Zero()); break;
-		case BooleanOperation::And: values.push_back(And(values.at(node.left.index), values.at(node.right.index))); break;
-		case BooleanOperation::Xor: values.push_back(Xor(values.at(node.left.index), values.at(node.right.index))); break;
+		case BooleanOperation::And: case BooleanOperation::Xor: values.push_back(local_gate(node)); break;
 		}
 	}
 	std::vector<BooleanValueId> outputs;
@@ -216,7 +226,7 @@ bool SynthesizeTruth(std::vector<uint8_t> truth, unsigned inputs, unsigned width
 
 using Word = std::array<BooleanValueId, 4>;
 
-Word GroupMix(const Word &word, const CouplingPair &pair, CircuitFamily family, BooleanBuilder &builder)
+Word CoupleWord(const Word &carried, const Word &mixed, const CouplingPair &pair, CircuitFamily family, BooleanBuilder &builder)
 {
 	std::vector<uint8_t> truth(16);
 	for (uint8_t input = 0; input < 16; ++input)
@@ -224,16 +234,17 @@ Word GroupMix(const Word &word, const CouplingPair &pair, CircuitFamily family, 
 	BooleanNetwork block;
 	if (!SynthesizeTruth(std::move(truth), 4, 4, family, block))
 		throw std::logic_error("Unknown Boolean network family");
-	const auto wires = builder.Inline(block, std::vector<BooleanValueId>(word.begin(), word.end()));
+	BooleanBuilder local(8);
+	std::vector<BooleanValueId> mixed_inputs;
+	for (unsigned bit = 0; bit < 4; ++bit)
+		mixed_inputs.push_back(local.Input(4 + bit));
+	auto outputs = local.Inline(block, mixed_inputs);
+	for (unsigned bit = 0; bit < 4; ++bit)
+		outputs[bit] = local.Xor(local.Input(bit), outputs[bit]);
+	std::vector<BooleanValueId> inputs(carried.begin(), carried.end());
+	inputs.insert(inputs.end(), mixed.begin(), mixed.end());
+	const auto wires = builder.Inline(local.Finish(std::move(outputs)), inputs);
 	return {{wires[0], wires[1], wires[2], wires[3]}};
-}
-
-Word XorWord(const Word &first, const Word &second, BooleanBuilder &builder)
-{
-	Word result;
-	for (size_t bit = 0; bit < result.size(); ++bit)
-		result[bit] = builder.Xor(first[bit], second[bit]);
-	return result;
 }
 
 Word ConstantWord(uint8_t bits, const BooleanBuilder &builder)
@@ -455,7 +466,7 @@ ProtectedWordId TransitionBuilder::NeedLevel(uint8_t level, uint32_t group)
 	} else {
 		const ProtectedWordId carry = NeedLevel(enclosing, pair->first);
 		const ProtectedWordId mixed = NeedLevel(enclosing, pair->second);
-		const Word lower = XorWord(Bits(mixed), GroupMix(Bits(carry), *pair, family_, boolean_), boolean_);
+		const Word lower = CoupleWord(Bits(mixed), Bits(carry), *pair, family_, boolean_);
 		cached = AddWord(entry_.id, level, group, 0, {}, lower, ProtectedWordOperation::InvertCoupling, {carry, mixed});
 	}
 	return cached;
@@ -578,7 +589,7 @@ void TransitionBuilder::BuildArm(const TransitionArmPlan &plan)
 			const ProtectedWordId first = destination[pair.first];
 			const ProtectedWordId second = destination[pair.second];
 			next[pair.first] = AddWord(exit.id, layer, pair.first, 0, arm.id, Bits(second), ProtectedWordOperation::Alias, {second});
-			const Word mixed = XorWord(Bits(first), GroupMix(Bits(second), pair, family_, boolean_), boolean_);
+			const Word mixed = CoupleWord(Bits(first), Bits(second), pair, family_, boolean_);
 			next[pair.second] = AddWord(exit.id, layer, pair.second, 0, arm.id, mixed, ProtectedWordOperation::ApplyCoupling, {first, second});
 		}
 		for (uint32_t group = 0; group < next.size(); ++group) {
@@ -786,7 +797,7 @@ bool BuildBoundaryCoupling(const EncodingPlan &layout, CircuitFamily family, Boo
 		for (const auto &layer : layout.coupling) {
 			for (const auto &pair : layer) {
 				const Word right = words[pair.second];
-				words[pair.second] = XorWord(words[pair.first], GroupMix(right, pair, family, builder), builder);
+				words[pair.second] = CoupleWord(words[pair.first], right, pair, family, builder);
 				words[pair.first] = right;
 			}
 		}
