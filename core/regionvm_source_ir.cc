@@ -491,7 +491,7 @@ RegisterView RegisterOperand(const SourceOperand &operand)
 class LiftBuilder {
 public:
 	LiftBuilder(const SourceAnalysis &source, const RegionOwnershipPlan &ownership, const std::string &region_id,
-		SourceRegionIR &region);
+		SourceRegionIR &region, SourceLiftMode mode);
 	bool Build(ProjectError &error);
 private:
 	SourceValueId Value(SourceOp op, uint16_t width, std::vector<SourceValueId> args = {}, uint64_t immediate = 0,
@@ -529,6 +529,7 @@ private:
 	void Divide(IntelCommandType opcode);
 	void Multiply(IntelCommandType opcode);
 	void BitScanReverse();
+	void ScalarXmmMove(uint16_t width);
 	void SetArithmeticFlags(SourceArithmetic formula, SourceValueId lhs, SourceValueId rhs, SourceValueId output,
 		SourceValueId carry, bool preserve_carry = false);
 	void Push(SourceValueId value, uint16_t width);
@@ -541,6 +542,7 @@ private:
 	const SourceAnalysis &source_;
 	const RegionOwnershipPlan &ownership_;
 	SourceRegionIR &region_;
+	SourceLiftMode mode_;
 	std::map<uint32_t, SourceBlockId> blocks_;
 	std::map<uint32_t, SourceBlockId> repeat_bodies_;
 	std::map<uint32_t, std::vector<const RegionControlEdge *>> outgoing_;
@@ -557,8 +559,8 @@ private:
 };
 
 LiftBuilder::LiftBuilder(const SourceAnalysis &source, const RegionOwnershipPlan &ownership, const std::string &region_id,
-	SourceRegionIR &region)
-	: source_(source), ownership_(ownership), region_(region)
+	SourceRegionIR &region, SourceLiftMode mode)
+	: source_(source), ownership_(ownership), region_(region), mode_(mode)
 {
 	region_.region_id = region_id;
 }
@@ -609,6 +611,12 @@ SourceState LiftBuilder::NewState(SourceOp op)
 	for (auto &flag : result.flags)
 		flag = define(1);
 	result.rflags_rest = define(64);
+	if (region_.tracks_xmm) {
+		for (auto &reg : result.xmm) {
+			reg.low = define(64);
+			reg.high = define(64);
+		}
+	}
 	result.token = define(0);
 	return result;
 }
@@ -807,6 +815,12 @@ void LiftBuilder::AppendInputs(SourceBlock &block, SourceEdgeId edge, const Sour
 	for (const auto flag : state.flags)
 		append(flag);
 	append(state.rflags_rest);
+	if (region_.tracks_xmm) {
+		for (const auto &reg : state.xmm) {
+			append(reg.low);
+			append(reg.high);
+		}
+	}
 	append(state.token);
 }
 
@@ -832,7 +846,10 @@ void LiftBuilder::BeginBlocks()
 		if (range != source_.function_ranges.begin() && owned.first < std::prev(range)->end_rva)
 			block.origin.unwind_rva = std::prev(range)->unwind_rva;
 		blocks_.emplace(owned.first, block.id);
-		const bool repeat = IsRepeatedMove(source_.instructions.at(owned.first));
+		const auto &instruction = source_.instructions.at(owned.first);
+		if (mode_ == SourceLiftMode::ScalarXmm && (instruction.opcode == cmMovss || instruction.opcode == cmMovsd))
+			region_.tracks_xmm = true;
+		const bool repeat = IsRepeatedMove(instruction);
 		region_.blocks.push_back(std::move(block));
 		if (repeat) {
 			SourceBlock body;
@@ -1215,6 +1232,14 @@ void LiftBuilder::LiftCall()
 	}
 	state_.rflags_rest = Value(SourceOp::EffectResult, 64, {}, 0, SourceValueKind::Bits, false);
 	pending.results.push_back(state_.rflags_rest);
+	if (region_.tracks_xmm) {
+		for (auto &reg : state_.xmm) {
+			reg.low = Value(SourceOp::EffectResult, 64, {}, 0, SourceValueKind::Bits, false);
+			reg.high = Value(SourceOp::EffectResult, 64, {}, 0, SourceValueKind::Bits, false);
+			pending.results.push_back(reg.low);
+			pending.results.push_back(reg.high);
+		}
+	}
 	effect.outcomes.push_back(std::move(pending));
 	unbound_call_ = effect.id;
 	block_->effects.push_back(effect.id);
@@ -1262,6 +1287,35 @@ void LiftBuilder::StringMove(bool repeat)
 	}
 }
 
+void LiftBuilder::ScalarXmmMove(uint16_t width)
+{
+	RequireLift(region_.tracks_xmm, "Scalar XMM moves require XMM source state");
+	RequireLift(!(instruction_->options & roVexPrefix), "Only legacy scalar XMM moves are modeled");
+	const auto &destination = instruction_->operands[0];
+	const auto &source = instruction_->operands[1];
+	const auto is_xmm = [](const SourceOperand &operand) {
+		return operand.native_kind == otXMMRegistr && operand.reg < 16;
+	};
+	const bool source_memory = (source.native_kind & otMemory) != 0;
+	if (destination.native_kind & otMemory) {
+		RequireLift(destination.width == width && is_xmm(source), "Invalid scalar XMM store operands");
+		const auto value = Resize(state_.xmm[source.reg].low, width);
+		EmitMemory(SourceEffectKind::Store, width, Address(destination), {value});
+		return;
+	}
+	RequireLift(is_xmm(destination) && (source_memory ? source.width == width : is_xmm(source)),
+		"Invalid scalar XMM move operands");
+	auto &reg = state_.xmm[destination.reg];
+	if (source_memory) {
+		const auto value = EmitMemory(SourceEffectKind::Load, width, Address(source));
+		reg.low = Resize(value, 64);
+		reg.high = Constant(64, 0);
+	} else {
+		const auto value = Resize(state_.xmm[source.reg].low, width);
+		reg.low = width == 64 ? value : Value(SourceOp::Insert, 64, {reg.low, value});
+	}
+}
+
 void LiftBuilder::LiftInstruction()
 {
 	const auto opcode = static_cast<IntelCommandType>(instruction_->opcode);
@@ -1289,6 +1343,10 @@ void LiftBuilder::LiftInstruction()
 	case cmMovs:
 	case cmStos:
 		StringMove(false);
+		return;
+	case cmMovss:
+	case cmMovsd:
+		ScalarXmmMove(opcode == cmMovss ? 32 : 64);
 		return;
 	case cmMov:
 	case cmMovzx:
@@ -1560,7 +1618,7 @@ bool LiftBuilder::Build(ProjectError &error)
 } // namespace
 
 bool LiftSourceRegions(const SourceAnalysis &source, const RegionOwnershipPlan &ownership,
-	std::vector<SourceRegionIR> &regions, ProjectError &error)
+	std::vector<SourceRegionIR> &regions, ProjectError &error, SourceLiftMode mode)
 {
 	regions.clear();
 	if (!ownership.accepted)
@@ -1574,7 +1632,7 @@ bool LiftSourceRegions(const SourceAnalysis &source, const RegionOwnershipPlan &
 	for (const auto &id : region_ids) {
 		regions.emplace_back();
 		ProjectError issue;
-		LiftBuilder builder(source, ownership, id, regions.back());
+		LiftBuilder builder(source, ownership, id, regions.back(), mode);
 		if (!builder.Build(issue)) {
 			if (complete)
 				error = std::move(issue);

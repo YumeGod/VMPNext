@@ -485,6 +485,70 @@ struct JoinedFrameFixture : FrameFixture {
 	}
 };
 
+TEST(RegionVMCallBindingTest, ProvesFixedScalarXmmWritesAndRejectsUnprovedShapes)
+{
+	FrameFixture fixture;
+	fixture.source.instructions.clear();
+	fixture.source.edges.clear();
+	fixture.ownership.instructions.clear();
+	fixture.ownership.edges.clear();
+	const SourceOperand none;
+	SourceOperand xmm;
+	xmm.native_kind = otXMMRegistr;
+	xmm.width = 128;
+	xmm.reg = 2;
+	SourceOperand data;
+	data.native_kind = otMemory | otValue;
+	data.width = 64;
+	data.address_width = 64;
+	data.value = 0x180002018;
+	data.has_absolute_address = true;
+	fixture.Original(0x1100, {0x48, 0x83, 0xec, 0x28}, cmSub, Register(regESP, 64), Immediate(0x28));
+	fixture.Original(0x1104, {0xf2, 0x0f, 0x10, 0x15, 0x0c, 0x0f, 0, 0}, cmMovsd, xmm, data);
+	fixture.Original(0x110c, {0xba, 0x0c, 0, 0, 0}, cmMov, Register(regEDX, 32), Immediate(12));
+	xmm.reg = 0;
+	data.width = 32;
+	data.value = 0x180002010;
+	fixture.Original(0x1111, {0xf3, 0x0f, 0x10, 0x05, 0xf7, 0x0e, 0, 0}, cmMovss, xmm, data);
+	fixture.Original(0x1119, {0xff, 0x15, 0xe1, 0x1e, 0, 0}, cmCall, none, none);
+	fixture.Original(0x111f, {0xc3}, cmRet, none, none);
+	fixture.Control(0x1100, 0x1104, SourceEdgeKind::Fallthrough, RegionEdgeKind::PrivateControl);
+	fixture.Control(0x1104, 0x110c, SourceEdgeKind::Fallthrough, RegionEdgeKind::PrivateControl);
+	fixture.Control(0x110c, 0x1111, SourceEdgeKind::Fallthrough, RegionEdgeKind::PrivateControl);
+	fixture.Control(0x1111, 0x1119, SourceEdgeKind::Fallthrough, RegionEdgeKind::PrivateControl);
+	fixture.Control(0x1119, 0x3000, SourceEdgeKind::ImportCall, RegionEdgeKind::ExternalCall);
+	fixture.Control(0x1119, 0x111f, SourceEdgeKind::CallContinuation, RegionEdgeKind::PrivateControl);
+	auto &signature = fixture.project.interfaces.calls.front().signature;
+	signature.arguments = {Argument(InterfaceType::F32), Argument(InterfaceType::I32), Argument(InterfaceType::F64)};
+	ASSERT_TRUE(fixture.Prove()) << fixture.error.reason << ' ' << fixture.error.detail;
+	ASSERT_EQ(1u, fixture.frames.size());
+	const auto &witnesses = fixture.frames.front().arguments;
+	ASSERT_EQ(3u, witnesses.size());
+	EXPECT_EQ(32u, witnesses[0].machine_write_width);
+	EXPECT_EQ(0x1111u, witnesses[0].definition_rva);
+	EXPECT_EQ(64u, witnesses[2].machine_write_width);
+	EXPECT_EQ(0x1104u, witnesses[2].definition_rva);
+
+	signature.arguments[0].type = InterfaceType::F64;
+	EXPECT_FALSE(fixture.Prove());
+	EXPECT_EQ("unproved-call-argument-width", fixture.error.reason);
+	signature.arguments[0].type = InterfaceType::F32;
+	signature.arguments[1].type = InterfaceType::F32;
+	EXPECT_FALSE(fixture.Prove());
+	EXPECT_EQ("unproved-call-argument-width", fixture.error.reason);
+	signature.arguments[1].type = InterfaceType::I32;
+
+	signature.var_args = true;
+	signature.fixed_count = 3;
+	CallSite site;
+	site.rva = 0x1119;
+	site.descriptor = fixture.project.interfaces.calls.front().id;
+	site.arguments = signature.arguments;
+	fixture.project.regions.front().call_sites.push_back(std::move(site));
+	EXPECT_FALSE(fixture.Prove());
+	EXPECT_EQ("unproved-varargs-float-duplicate", fixture.error.reason);
+}
+
 TEST(RegionVMCallBindingTest, MergesOriginalBranchesWithNullableCallerAddress)
 {
 	JoinedFrameFixture fixture;

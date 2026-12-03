@@ -35,13 +35,19 @@ uint64_t Mix(uint64_t value)
 }
 
 template <typename State, typename Action>
-void ForState(State &state, Action action)
+void ForState(State &state, bool tracks_xmm, Action action)
 {
 	for (auto &reg : state.registers)
 		action(reg);
 	for (auto &flag : state.flags)
 		action(flag);
 	action(state.rflags_rest);
+	if (tracks_xmm) {
+		for (auto &reg : state.xmm) {
+			action(reg.low);
+			action(reg.high);
+		}
+	}
 }
 
 struct RuntimeValue {
@@ -120,9 +126,9 @@ void Execution::StoreToken(SourceValueId id, uint64_t token)
 void Execution::InstallEntry(const SourceEntry &entry)
 {
 	std::vector<SourceRuntimeBits> initial;
-	ForState(input_.state, [&](const SourceRuntimeBits &value) { initial.push_back(value); });
+	ForState(input_.state, region_.tracks_xmm, [&](const SourceRuntimeBits &value) { initial.push_back(value); });
 	size_t index = 0;
-	ForState(entry.state, [&](SourceValueId value) {
+	ForState(entry.state, region_.tracks_xmm, [&](SourceValueId value) {
 		StoreBits(value, initial.at(index++), SourceExecutionStatus::InvalidEnvironment);
 	});
 	StoreToken(entry.state.token, 0);
@@ -188,10 +194,10 @@ bool Execution::Predicate(SourceValueId id, const char *detail) const
 SourceMachineState Execution::ReadState(const SourceState &state) const
 {
 	std::vector<SourceRuntimeBits> values;
-	ForState(state, [&](SourceValueId id) { values.push_back(Read(id).bits); });
+	ForState(state, region_.tracks_xmm, [&](SourceValueId id) { values.push_back(Read(id).bits); });
 	size_t index = 0;
 	SourceMachineState result;
-	ForState(result, [&](SourceRuntimeBits &value) { value = values.at(index++); });
+	ForState(result, region_.tracks_xmm, [&](SourceRuntimeBits &value) { value = values.at(index++); });
 	return result;
 }
 
@@ -213,6 +219,7 @@ uint64_t BorrowAddress(uint64_t base, int64_t offset)
 SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 {
 	const auto unmodeled = SourceExecutionStatus::Unmodeled;
+	Require(!region_.tracks_xmm, "The source call environment cannot resume an external call with XMM state", unmodeled);
 	Require(input_.verified_calls && input_.call_bindings && input_.call_bindings->matched && input_.call_frames,
 		"Call boundary must be bound before source execution", unmodeled);
 	const auto &proofs = *input_.verified_calls;
@@ -368,7 +375,7 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 		"A reviewed call must resolve the original pending outcome");
 	StoreToken(pending.token, effect_token_);
 	size_t result_index = 0;
-	ForState(returned, [&](const SourceRuntimeBits &value) {
+	ForState(returned, false, [&](const SourceRuntimeBits &value) {
 		StoreBits(pending.results.at(result_index++), value, SourceExecutionStatus::InvalidIR);
 	});
 	Require(result_index == pending.results.size(), "A reviewed call has additional unbound state ports");

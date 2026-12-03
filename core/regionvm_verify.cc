@@ -71,6 +71,14 @@ void Verification::CheckState(const SourceState &state) const
 		same(flag, 1);
 	same(state.rflags_rest, 64);
 	same(state.token, 0);
+	for (const auto &reg : state.xmm) {
+		Require(reg.low.valid() == ir.tracks_xmm && reg.high.valid() == ir.tracks_xmm,
+			"source-xmm-state", "XMM state ports do not match the source region");
+		if (ir.tracks_xmm) {
+			same(reg.low, 64);
+			same(reg.high, 64);
+		}
+	}
 }
 
 void Verification::CheckValue(const SourceValue &value, SourceValueId id) const
@@ -304,6 +312,12 @@ void Verification::CheckEffect(const SourceEffect &effect, const SourceBlock &bl
 			CheckDominates(flag, effect.point, SourceValueKind::Bits, 1);
 		CheckDominates(effect.call_state.rflags_rest, effect.point, SourceValueKind::Bits, 64);
 		CheckDominates(effect.call_state.token, effect.point, SourceValueKind::EffectToken);
+		if (ir.tracks_xmm) {
+			for (const auto &reg : effect.call_state.xmm) {
+				CheckDominates(reg.low, effect.point, SourceValueKind::Bits, 64);
+				CheckDominates(reg.high, effect.point, SourceValueKind::Bits, 64);
+			}
+		}
 	}
 	if (effect.kind == SourceEffectKind::IntegerDivide)
 		CheckIntegerDivide(effect);
@@ -372,6 +386,12 @@ void Verification::CheckBlock(const SourceBlock &block)
 	ports.insert(ports.end(), block.input.flags.begin(), block.input.flags.end());
 	ports.push_back(block.input.rflags_rest);
 	ports.push_back(block.input.token);
+	if (ir.tracks_xmm) {
+		for (const auto &reg : block.input.xmm) {
+			ports.push_back(reg.low);
+			ports.push_back(reg.high);
+		}
+	}
 	std::set<SourceValueId> bound;
 	for (const auto &phi : block.phis) {
 		const auto &definition = ir.values.at(phi.value.index);

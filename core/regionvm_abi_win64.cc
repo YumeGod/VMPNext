@@ -133,6 +133,7 @@ private:
 	bool CallerMemory(const SourceOperand &operand) const;
 	Value Read(const SourceOperand &operand) const;
 	bool Move(const SourceInstruction &instruction, bool leaf);
+	bool MoveScalarXmm(const SourceInstruction &instruction);
 	bool MoveStack(int64_t offset);
 	bool Scalar(const SourceInstruction &instruction);
 	void Store(int64_t stack_offset, const Value &value);
@@ -142,6 +143,7 @@ private:
 	bool local_value_lost_ = false;
 	bool incoming_stack_modified_ = false;
 	std::array<Value, 16> registers_{};
+	std::array<Value, 6> volatile_xmm_{};
 	std::map<int64_t, Value> stack_slots_;
 };
 
@@ -350,6 +352,29 @@ bool FrameState::Move(const SourceInstruction &instruction, bool leaf)
 	return true;
 }
 
+bool FrameState::MoveScalarXmm(const SourceInstruction &instruction)
+{
+	const SourceOperand &destination = instruction.operands[0];
+	const SourceOperand &source = instruction.operands[1];
+	if (destination.native_kind != otXMMRegistr || destination.reg >= volatile_xmm_.size())
+		return false;
+	const uint8_t width = instruction.opcode == cmMovss ? 32 : 64;
+	Value value;
+	if (source.native_kind == otXMMRegistr) {
+		if (source.reg < volatile_xmm_.size() && volatile_xmm_[source.reg].width == width)
+			value.width = width;
+	} else {
+		if (source.native_kind != (otMemory | otValue) || !source.has_absolute_address ||
+			source.has_relocation || source.address_width != 64 || source.width != width)
+			return false;
+		value.width = width;
+	}
+	if (value.width)
+		value.definition_rva = instruction.rva;
+	volatile_xmm_[destination.reg] = value;
+	return true;
+}
+
 bool FrameState::Observe(const SourceInstruction &instruction, const std::map<uint32_t, uint32_t> &code_addresses, bool leaf)
 {
 	const SourceOperand &destination = instruction.operands[0];
@@ -362,6 +387,9 @@ bool FrameState::Observe(const SourceInstruction &instruction, const std::map<ui
 	case cmMovsxd:
 	case cmMovzx:
 		return Move(instruction, leaf);
+	case cmMovss:
+	case cmMovsd:
+		return MoveScalarXmm(instruction);
 	case cmAdd:
 	case cmSub: {
 		int64_t displacement = 0;
@@ -498,6 +526,8 @@ Value FrameState::Argument(const Win64Argument &where) const
 {
 	if (where.location == Win64ArgumentLocation::IntegerRegister)
 		return registers_.at(argument_registers.at(where.register_index));
+	if (where.location == Win64ArgumentLocation::VectorRegister)
+		return volatile_xmm_.at(where.register_index);
 	if (where.location == Win64ArgumentLocation::StackSlot) {
 		const auto slot = stack_slots_.find(stack_ + where.stack_offset);
 		if (slot != stack_slots_.end())
@@ -520,6 +550,11 @@ bool FrameState::Merge(const FrameState &incoming, bool &changed)
 		const Value combined = MergeValue(registers_[i], incoming.registers_[i]);
 		changed |= !SameValue(registers_[i], combined);
 		registers_[i] = combined;
+	}
+	for (size_t i = 0; i < volatile_xmm_.size(); ++i) {
+		const Value combined = MergeValue(volatile_xmm_[i], incoming.volatile_xmm_[i]);
+		changed |= !SameValue(volatile_xmm_[i], combined);
+		volatile_xmm_[i] = combined;
 	}
 	for (auto slot = stack_slots_.begin(); slot != stack_slots_.end();) {
 		const auto other = incoming.stack_slots_.find(slot->first);
@@ -550,6 +585,7 @@ void FrameState::ApplyCall(uint32_t outgoing_bytes, bool frame_escaped)
 		registers_[reg] = {};
 		registers_[reg].local_dependency = frame_escaped;
 	}
+	volatile_xmm_ = {};
 	if (frame_escaped) {
 		stack_slots_.clear();
 		local_value_lost_ = true;
@@ -875,6 +911,8 @@ bool CheckFrameArgument(const CallDescriptor &call, const BoundCallTarget &targe
 		slot.location == Win64ArgumentLocation::IntegerRegister;
 	if (!passed_through && (slot.width != actual.width || !actual.width))
 		return Fail(error, call.location, "unproved-call-argument-width", "The declared argument width disagrees with a uniquely proved original write", selector);
+	if (slot.duplicate_to_integer_register)
+		return Fail(error, call.location, "unproved-varargs-float-duplicate", "The original floating argument has no proved identical Win64 integer-register copy", selector);
 	witness.origin = actual.origin;
 	witness.definition_rva = actual.definition_rva;
 	witness.machine_write_width = actual.width;

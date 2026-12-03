@@ -65,11 +65,17 @@ struct SourceRuntimeBits {
 	uint64_t defined_mask = 0;
 };
 
+struct SourceXmmRegister {
+	SourceValueId low;
+	SourceValueId high;
+};
+
 struct SourceState {
 	std::array<SourceValueId, 16> registers;
 	std::array<SourceValueId, static_cast<size_t>(SourceFlag::Count)> flags;
 	SourceValueId rflags_rest;
 	SourceValueId token;
+	std::array<SourceXmmRegister, 16> xmm;
 };
 
 struct SourcePhiInput {
@@ -175,10 +181,15 @@ struct SourceRegionIR {
 	std::vector<SourceEntry> entries;
 	std::vector<SourceExit> exits;
 	std::vector<SourceDiagnostic> diagnostics;
+	bool tracks_xmm = false;
 };
 
+enum class SourceLiftMode { Integer, ScalarXmm };
+
+// Opt in only for consumers that can inspect XMM state or reject it before
+// passing the source IR to an integer-only backend.
 bool LiftSourceRegions(const SourceAnalysis &source, const RegionOwnershipPlan &ownership,
-	std::vector<SourceRegionIR> &regions, ProjectError &error);
+	std::vector<SourceRegionIR> &regions, ProjectError &error, SourceLiftMode mode = SourceLiftMode::Integer);
 
 // Evaluates one pure node. Undefined choices are supplied by the caller once per
 // dynamic execution of that node, independently of reads of its resulting SSA value.

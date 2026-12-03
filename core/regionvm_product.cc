@@ -558,7 +558,7 @@ bool CompileRegionVMArchitecture(IArchitecture &architecture, CompileOptions &op
 		return false;
 	build.stage = "source-lift";
 	build.source_regions = std::make_shared<std::vector<SourceRegionIR>>();
-	if (!LiftSourceRegions(*build.source_analysis, *build.ownership_plan, *build.source_regions, build.error))
+	if (!LiftSourceRegions(*build.source_analysis, *build.ownership_plan, *build.source_regions, build.error, SourceLiftMode::ScalarXmm))
 		return false;
 	build.source_lift_complete = true;
 	build.stage = "source-verification";
@@ -593,6 +593,13 @@ bool CompileRegionVMArchitecture(IArchitecture &architecture, CompileOptions &op
 		}
 	}
 
+	for (const SourceRegionIR &region : *build.source_regions) {
+		if (region.tracks_xmm) {
+			build.stage = "backend";
+			return project_xml::Fail(build.error, SourceLocation(), "unsupported-backend-xmm-state",
+				"The RegionVM backend cannot yet carry scalar XMM source state", "Region=" + region.region_id);
+		}
+	}
 	build.stage = "region-rewrite";
 	build.region_rewrites = std::make_shared<std::vector<RegionRewrite>>();
 	for (const SourceRegionIR &source : *build.source_regions) {

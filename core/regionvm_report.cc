@@ -480,7 +480,14 @@ void AppendSourceState(std::string &json, const SourceState &state)
 	AppendSourceIds(json, state.registers);
 	json += ",\"flags\":";
 	AppendSourceIds(json, state.flags);
-	json += ",\"rflags_rest\":" + SourceIdJson(state.rflags_rest) + ",\"token\":" + SourceIdJson(state.token) + "}";
+	json += ",\"rflags_rest\":" + SourceIdJson(state.rflags_rest) + ",\"token\":" + SourceIdJson(state.token);
+	if (state.xmm.front().low.valid()) {
+		json += ",\"xmm\":";
+		AppendArray(json, state.xmm, [](std::string &text, const SourceXmmRegister &reg) {
+			text += "{\"low\":" + SourceIdJson(reg.low) + ",\"high\":" + SourceIdJson(reg.high) + "}";
+		});
+	}
+	json += '}';
 }
 
 const char *SourceEffectName(SourceEffectKind kind)
@@ -518,6 +525,10 @@ void AppendSourceEffect(std::string &json, const SourceEffect &effect)
 		",\"native_binding_is_iat\":" + (effect.kind == SourceEffectKind::UnboundCall ? (effect.binding_is_iat ? "true" : "false") : "null") +
 		",\"arguments\":";
 	AppendSourceIds(json, effect.arguments);
+	if (effect.kind == SourceEffectKind::UnboundCall && effect.call_state.xmm.front().low.valid()) {
+		json += ",\"call_state\":";
+		AppendSourceState(json, effect.call_state);
+	}
 	json += ",\"outcomes\":";
 	AppendArray(json, effect.outcomes, [](std::string &text, const SourceEffectOutcome &outcome) {
 		text += "{\"kind\":" + std::to_string(static_cast<unsigned>(outcome.kind)) + ",\"token\":" + SourceIdJson(outcome.token) +

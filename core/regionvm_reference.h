@@ -11,10 +11,16 @@ struct InterfaceBindingPlan;
 struct VerifiedInterfaceContract;
 struct Win64CallFrame;
 
+struct SourceRuntimeXmmRegister {
+	SourceRuntimeBits low{64, 0, 0};
+	SourceRuntimeBits high{64, 0, 0};
+};
+
 struct SourceMachineState {
 	std::array<SourceRuntimeBits, 16> registers;
 	std::array<SourceRuntimeBits, static_cast<size_t>(SourceFlag::Count)> flags;
 	SourceRuntimeBits rflags_rest;
+	std::array<SourceRuntimeXmmRegister, 16> xmm;
 };
 
 enum class SourceExecutionStatus {
