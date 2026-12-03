@@ -431,6 +431,8 @@ def main(argv=None):
     parser.add_argument("--protocol", type=Path)
     parser.add_argument("--protocol-sha256", help="Expected identity of the protocol bytes for a replay.")
     parser.add_argument("--submissions", type=Path)
+    parser.add_argument("--submissions-sha256", help="Expected submission manifest SHA-256 when replaying collection.")
+    parser.add_argument("--custody-record", type=Path, help="An existing independently protected record of custody hashes.")
     parser.add_argument("--run-id", type=run_id)
     parser.add_argument("--out-root", type=Path, default=REPOSITORY / "tmp" / "regionvm")
     parser.add_argument("--libffi-directory", type=Path)
@@ -449,14 +451,29 @@ def main(argv=None):
             parser.error("--protocol-sha256 requires prepare and a lowercase SHA-256 digest")
         if args.submissions is not None and args.action != "collect":
             parser.error("--submissions is only used by collect")
+        if args.custody_record is not None and args.action != "collect":
+            parser.error("--custody-record is only used by collect")
+        if args.submissions_sha256 is not None and (args.action != "collect" or args.submissions is None or
+                                                   not re.fullmatch(r"[0-9a-f]{64}", args.submissions_sha256)):
+            parser.error("--submissions-sha256 requires collect, a submissions directory and a lowercase SHA-256 digest")
         if args.action != "prepare":
             if not args.run_id:
                 parser.error(f"--action {args.action} requires an existing --run-id")
+            if args.action == "collect":
+                from security_collect import collect
+
+                root = args.out_root.resolve() / args.run_id
+                common = run_identity(root)
+                submissions = args.submissions.resolve() if args.submissions is not None else None
+                custody = args.custody_record.absolute() if args.custody_record is not None else None
+                return collect(root, submissions, REPOSITORY, common, security_record(common), replay_arguments(argv)[:2],
+                               args.submissions_sha256, custody)
             print(json.dumps({"phase": "security", "action": args.action, "run_id": args.run_id,
                               "status": "not_run", "reason": "action-not-implemented", "exit_code": 3}))
             return 3
     else:
-        if args.action or args.protocol is not None or args.protocol_sha256 is not None or args.submissions is not None:
+        if (args.action or args.protocol is not None or args.protocol_sha256 is not None or
+                args.submissions is not None or args.submissions_sha256 is not None or args.custody_record is not None):
             parser.error("Protocol and submission options require --phase security")
         explicit_libffi = args.libffi_directory is not None
         args.libffi_directory = (args.libffi_directory or REPOSITORY / ".deps" / "libffi").resolve()

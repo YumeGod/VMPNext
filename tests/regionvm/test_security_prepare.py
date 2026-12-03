@@ -352,7 +352,10 @@ class SecurityPrepareTest(unittest.TestCase):
             with self.subTest(action=action):
                 run = self.invoke("immutable", action, **options)
                 self.assertEqual(run.returncode, 3)
-                self.assertEqual(json.loads(run.stdout)["status"], "not_run")
+                result = json.loads(run.stdout)
+                self.assertEqual(result["status"], "blocked" if action == "collect" else "not_run")
+                if action == "collect":
+                    self.assertEqual(result["assessment_status"], "not_run")
         self.assertEqual(report.read_bytes(), before)
 
     def test_experimental_switch_check_accepts_only_the_observed_registered_change(self):
