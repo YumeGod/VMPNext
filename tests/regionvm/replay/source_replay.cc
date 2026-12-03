@@ -12,12 +12,17 @@
 #include "../../../core/regionvm_verify.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 
 int RunAbiReplay(int argc, char **argv);
 int RunPrivateReplay(const regionvm::SourceAnalysis &image, const regionvm::RegionOwnershipPlan &owner,
@@ -272,12 +277,12 @@ private:
 		return true;
 	}
 
+protected:
 	void Install(uint64_t address, const std::string &bytes)
 	{
 		for (size_t index = 0; index < bytes.size() / 2; ++index)
 			Store(address + index, Known(8, std::stoul(bytes.substr(index * 2, 2), nullptr, 16)));
 	}
-protected:
 	bool TryRead(uint64_t address, uint16_t width, SourceRuntimeBits &result) const
 	{
 		if (!HasFixtureBytes(address, width / 8))
@@ -918,6 +923,253 @@ int RunCallbackReplay(IArchitecture &architecture, const regionvm::BuildResult &
 	}
 }
 
+namespace {
+
+constexpr std::array<AddressRange, 2> worker_stacks{{{0x8000, 0x1000}, {0x9000, 0x1000}}};
+
+struct SharedTurn {
+	unsigned worker;
+	uint32_t rva;
+};
+
+struct SharedEvent {
+	unsigned worker;
+	const SourceEffect *effect;
+	bool has_address;
+	uint64_t address;
+	uint64_t input_token;
+	std::vector<SourceRuntimeBits> arguments;
+	SourceEffectReply reply;
+	SourceRuntimeBits after;
+};
+
+class ScheduledMemory final : public FixtureEnvironment {
+public:
+	ScheduledMemory(const FixtureImageMemory &image, const std::string &initial, std::vector<SharedTurn> turns)
+		: FixtureEnvironment(image), shared_{input_buffer, initial.size() / 2}, turns_(std::move(turns))
+	{
+		Install(shared_.begin, initial);
+		events.reserve(turns_.size());
+		for (unsigned worker = 0; worker < worker_stacks.size(); ++worker) {
+			const auto &stack = worker_stacks[worker];
+			for (uint64_t offset = 0; offset < stack.size; ++offset)
+				Store(stack.begin + offset, {8, 0, 0});
+			Store(EntryStack(worker), Known(64, ReturnPort(worker)));
+		}
+	}
+
+	static uint64_t EntryStack(unsigned worker) { return worker_stacks[worker].begin + worker_stacks[worker].size - 0x48; }
+	static uint64_t ReturnPort(unsigned worker) { return 0x4b0000 + worker * 8; }
+	bool cancelled() const { return cancelled_.load(std::memory_order_relaxed); }
+
+	SourceEffectReply PerformFor(unsigned worker, const SourceEffectRequest &request)
+	{
+		std::unique_lock<std::mutex> lock(mutex_);
+		if (cancelled())
+			return {};
+		const auto &effect = *request.effect;
+		const auto width = effect.contract.width;
+		if (request.has_address) {
+			if (!width || width > 64 || width % 8) {
+				Fail("Worker memory effect has an unavailable width");
+				return {};
+			}
+			if (worker_stacks[worker].Contains(request.address, width / 8))
+				return FixtureEnvironment::Perform(request);
+			if (!shared_.Contains(request.address, width / 8)) {
+				Fail("Worker " + std::to_string(worker) + " at " + project_xml::FormatRva(effect.origin.instruction_rva) +
+					" accesses outside its stack and the shared fixture bytes");
+				return {};
+			}
+		} else if (effect.kind != SourceEffectKind::Fence) {
+			return FixtureEnvironment::Perform(request);
+		}
+		if (!ready_.wait_for(lock, std::chrono::seconds(10), [&] {
+			return cancelled() || next_ == turns_.size() || turns_[next_].worker == worker;
+		})) {
+			Fail("Timed out waiting for worker " + std::to_string(turns_[next_].worker) + " at " +
+				project_xml::FormatRva(turns_[next_].rva));
+			return {};
+		}
+		if (cancelled())
+			return {};
+		if (next_ == turns_.size() || turns_[next_].rva != effect.origin.instruction_rva) {
+			Fail("Unexpected shared effect from worker " + std::to_string(worker) + " at " +
+				project_xml::FormatRva(effect.origin.instruction_rva));
+			return {};
+		}
+		auto reply = FixtureEnvironment::Perform(request);
+		events.push_back({worker, &effect, request.has_address, request.address, request.input_token, request.arguments, reply,
+			request.has_address ? Read(request.address, width) : SourceRuntimeBits()});
+		++next_;
+		CheckNextWorker();
+		ready_.notify_all();
+		return reply;
+	}
+
+	void Finish(unsigned worker, const std::string &failure)
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		finished_[worker] = true;
+		if (!failure.empty())
+			Fail("Worker " + std::to_string(worker) + ": " + failure);
+		CheckNextWorker();
+		ready_.notify_all();
+	}
+
+	std::string error;
+	std::vector<SharedEvent> events;
+
+private:
+	void Fail(const std::string &reason)
+	{
+		if (!cancelled())
+			error = reason;
+		cancelled_.store(true, std::memory_order_relaxed);
+		ready_.notify_all();
+	}
+
+	void CheckNextWorker()
+	{
+		if (next_ < turns_.size() && finished_[turns_[next_].worker])
+			Fail("Worker " + std::to_string(turns_[next_].worker) + " returned before shared effect " +
+				project_xml::FormatRva(turns_[next_].rva));
+	}
+
+	AddressRange shared_;
+	const std::vector<SharedTurn> turns_;
+	size_t next_ = 0;
+	std::array<bool, 2> finished_{};
+	std::atomic<bool> cancelled_{false};
+	std::mutex mutex_;
+	std::condition_variable ready_;
+};
+
+class ScheduledWorker final : public SourceEnvironment {
+public:
+	ScheduledWorker(ScheduledMemory &memory, unsigned worker) : memory_(memory), worker_(worker) {}
+	SourceEffectReply Perform(const SourceEffectRequest &request) override { return memory_.PerformFor(worker_, request); }
+
+private:
+	ScheduledMemory &memory_;
+	unsigned worker_;
+};
+
+int RunScheduledPair(const FixtureImageMemory &image, const SourceAnalysis &source, const SourceRegionIR &region,
+	const std::map<std::string, uint32_t> &symbols)
+{
+	std::string line, bytes, turn;
+	std::getline(std::cin, line);
+	std::istringstream schedule(line);
+	std::vector<SharedTurn> turns;
+	if (!(schedule >> bytes) || bytes.empty() || !ValidBytes(bytes, 0x2000))
+		return 2;
+	while (schedule >> turn) {
+		uint64_t rva;
+		if (turn.size() < 3 || (turn[0] != '0' && turn[0] != '1') || turn[1] != '@' ||
+			!ParseReplayWord(turn.substr(2), rva) || rva > UINT32_MAX)
+			return 2;
+		turns.push_back({static_cast<unsigned>(turn[0] - '0'), static_cast<uint32_t>(rva)});
+	}
+	if (turns.empty())
+		return 2;
+	const AddressRange pe{source.preferred_image_base, source.image_size};
+	if (pe.Overlaps(input_buffer, bytes.size() / 2) ||
+		std::any_of(worker_stacks.begin(), worker_stacks.end(), [&](AddressRange stack) { return pe.Overlaps(stack.begin, stack.size); }))
+		return 2;
+	std::array<SourceExecutionInput, 2> inputs;
+	for (unsigned worker = 0; worker < inputs.size(); ++worker) {
+		std::getline(std::cin, line);
+		std::istringstream row(line);
+		std::string symbol, word;
+		std::array<uint64_t, 4> args;
+		if (!(row >> symbol) || !symbols.count(symbol))
+			return 2;
+		for (auto &arg : args) {
+			if (!(row >> word) || !ParseReplayWord(word, arg))
+				return 2;
+		}
+		if (row >> word)
+			return 2;
+		inputs[worker].entry_rva = symbols.at(symbol);
+		inputs[worker].image_base = source.preferred_image_base;
+		inputs[worker].state = InitialState(args, 0x202);
+		inputs[worker].state.registers[4] = Known(64, ScheduledMemory::EntryStack(worker));
+	}
+	ScheduledMemory memory(image, bytes, std::move(turns));
+	std::array<SourceExecutionResult, 2> results;
+	const auto run = [&](unsigned worker) {
+		std::string failure;
+		try {
+			inputs[worker].observe_stage = [&](SourcePoint, SourceEdgeId, const SourceStageQuery &) {
+				if (memory.cancelled())
+					throw std::runtime_error("Shared replay was cancelled");
+			};
+			ScheduledWorker environment(memory, worker);
+			auto &result = results[worker];
+			result = ExecuteSourceRegion(region, inputs[worker], environment);
+			const auto &rsp = result.state.registers[4];
+			if (result.status != SourceExecutionStatus::Returned || result.destination.value != ScheduledMemory::ReturnPort(worker) ||
+				rsp.defined_mask != UINT64_MAX || rsp.value != ScheduledMemory::EntryStack(worker) + 8)
+				failure = project_xml::FormatRva(result.origin.instruction_rva) + " did not return to its own stack: " + result.detail;
+		} catch (const std::exception &exception) {
+			failure = exception.what();
+		} catch (...) {
+			failure = "Unexpected execution exception";
+		}
+		memory.Finish(worker, failure);
+	};
+	try {
+		std::thread second(run, 1);
+		run(0);
+		second.join();
+	} catch (const std::exception &exception) {
+		std::cerr << exception.what() << '\n';
+		return 5;
+	}
+	if (!memory.error.empty()) {
+		std::cerr << memory.error << '\n';
+		return 5;
+	}
+	std::cout << "{\"input_sha256\":\"" << source.input_sha256 << "\",\"workers\":[";
+	for (unsigned worker = 0; worker < inputs.size(); ++worker) {
+		if (worker)
+			std::cout << ',';
+		std::cout << "{\"entry_rva\":" << inputs[worker].entry_rva << ",\"stack\":" << ScheduledMemory::EntryStack(worker) << ",\"rax\":";
+		PrintReplayValue(results[worker].state.registers[0]);
+		std::cout << '}';
+	}
+	std::cout << "],\"shared_effects\":[";
+	for (size_t index = 0; index < memory.events.size(); ++index) {
+		const auto &event = memory.events[index];
+		if (index)
+			std::cout << ',';
+		std::cout << "{\"sequence\":" << index << ",\"worker\":" << event.worker << ",\"rva\":" << event.effect->origin.instruction_rva
+			<< ",\"substep\":" << event.effect->origin.substep << ",\"kind\":\"" << SourceEffectName(event.effect->kind)
+			<< "\",\"width\":" << event.effect->contract.width << ",\"order\":" << static_cast<unsigned>(event.effect->contract.order)
+			<< ",\"outcome\":" << static_cast<unsigned>(event.reply.outcome)
+			<< ",\"input_token\":" << event.input_token << ",\"arguments\":";
+		PrintReplayValues(event.arguments);
+		std::cout << ",\"results\":";
+		PrintReplayValues(event.reply.results);
+		if (event.has_address) {
+			std::cout << ",\"address\":" << event.address << ",\"after\":";
+			PrintReplayValue(event.after);
+		}
+		std::cout << '}';
+	}
+	std::cout << "],\"shared_bytes\":[";
+	for (size_t index = 0; index < bytes.size() / 2; ++index) {
+		if (index)
+			std::cout << ',';
+		PrintReplayValue(memory.Read(input_buffer + index, 8));
+	}
+	std::cout << "]}\n";
+	return 0;
+}
+
+} // namespace
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && std::string(argv[1]) == "--reviewed")
@@ -929,7 +1181,8 @@ int main(int argc, char **argv)
 	const bool private_replay = private_replay_fixed || (argc > 1 && std::string(argv[1]) == "--private-object-fresh");
 	const bool predication_enabled = argc > 1 && std::string(argv[1]) == "--predication-enabled";
 	const bool predication_replay = predication_enabled || (argc > 1 && std::string(argv[1]) == "--predication-disabled");
-	const bool ordinary_replay = !(describe_returns || describe_graph || describe_control_loop || private_replay || predication_replay);
+	const bool scheduled_pair = argc > 1 && std::string(argv[1]) == "--scheduled-pair";
+	const bool ordinary_replay = !(describe_returns || describe_graph || describe_control_loop || private_replay || predication_replay || scheduled_pair);
 	const int input_index = ordinary_replay ? 1 : 2;
 	PEFile image;
 	if (argc < input_index + 2 || image.Open(argv[input_index], foRead) != osSuccess || !image.arch_pe())
@@ -987,7 +1240,7 @@ int main(int argc, char **argv)
 	std::vector<SourceRegionIR> regions;
 	ProjectError error;
 	const std::vector<EffectiveMemberSelection> effective(selection.members.size());
-	const auto lift_mode = ordinary_replay ? SourceLiftMode::ScalarXmm : SourceLiftMode::Integer;
+	const auto lift_mode = ordinary_replay || scheduled_pair ? SourceLiftMode::ScalarXmm : SourceLiftMode::Integer;
 	const auto exceptions = ordinary_replay ? SourceExceptionMode::LocalReplay : SourceExceptionMode::MetadataOnly;
 	if (!CaptureSourceImage(architecture, snapshot, error) ||
 		!AnalyzeSourceImage(architecture, snapshot, selection, effective, source, error, exceptions) ||
@@ -1020,6 +1273,17 @@ int main(int argc, char **argv)
 	if (predication_replay)
 		return RunPredicationReplay(source, regions.front(), predication_enabled);
 	const FixtureImageMemory fixture_image(architecture, snapshot, source);
+	if (scheduled_pair) {
+		if (verification.status != SourceVerificationStatus::VerifiedStructure) {
+			std::cerr << "Scheduled pair needs original source with no unresolved effect boundaries\n";
+			return 3;
+		}
+		const int status = RunScheduledPair(fixture_image, source, regions.front(), symbols);
+		if (status == 2) {
+			std::cerr << "Supply shared bytes at 0x6000 followed by worker@RVA turns, then two symbol/RCX/RDX/R8/R9 rows\n";
+		}
+		return status;
+	}
 	std::string case_id, symbol, mode, bytes, initial_output;
 	std::array<uint64_t, 4> arguments;
 	uint64_t flags = 0;

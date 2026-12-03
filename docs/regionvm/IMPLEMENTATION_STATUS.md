@@ -313,6 +313,8 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 ## 源语义与外部调用
 
+C05-E 的源回放可以让两个工作者使用各自的寄存器和栈，按原指令地址指定它们访问同一块内存的先后顺序。主仓 Debug 在原业务 DLL 上运行了两种顺序，每次都由两个实际 Windows 线程更新计数和发布标志。发布者先执行时，接收者读到标志 1、更新前计数 1。接收者先执行时，两项都是 0。两次最终计数均为 11，标志为 1。回放中的四个原子操作与原 DLL 返回的旧值逐项对应。另一个指令交错顺序仅在参考工具中重放，尚无该顺序的原生观测。指令地址不匹配、线程提前结束和试图读取另一线程的栈均结束回放并报错。逐步结果和构建测量见 `tmp/regionvm/win64-shared-source-dev-03/shared-workers/main/result.json` 和 `workers-metrics.json`。并发压力和受保护成品仍待统一验收。
+
 M2.2 的私有 `source-lift.json` 按原始指令形式统计整个已确认选区，区分已提升、尝试后失败和未到达。主仓注册 Debug CLI 的一个工程有 19 条指令、15 种形式，19 条都完成源提升。另一个有 4 条指令，第一条完成，`CPUID` 在 `0x102a` 被拒，后两条从未进入提升阶段。重复指令产生的两个 IR 子步骤只算一个原地址。两份工程均未发布新产品。原始报告、命令及散列见 `tmp/regionvm/win64-call-development-02/form-main/result.json`，构建测量见 `form-metrics.json`。
 
 C03-E 的双 DLL 工程通过 PDB、原调用点和实际栈窗口绑定 `p` 与 `p+2`。包装函数先在 `0x1018` 向 `p` 写入 `0x11223344`，回调进入后在自己的 `0x1014` 向 `p+2` 写入 `0x6677`。包装函数和外层调用者随后都从原对象读到字节 `44 33 77 66`。主仓 Debug 的源回放和 Windows 原 DLL 均返回 `0x6677334466773344`。第二个窗口缩至 1 字节时，接口检查拒绝这次 2 字节写入。普通严格编译在后端以 `backend-not-ready` 退出 1，保留旧 DLL。见 `tmp/regionvm/win64-call-development-02/c03-main.json`、`c03-main.stdout`、`c03-native.json`、`c03-strict/result.json` 及 `c03-metrics.json`。

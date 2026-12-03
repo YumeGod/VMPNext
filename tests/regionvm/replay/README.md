@@ -1,5 +1,7 @@
 # RegionVM 源语义参考验证
 
+双线程回放用 `regionvm-source-replay --scheduled-pair <DLL> --symbol-rva <入口一> <RVA> --symbol-rva <入口二> <RVA>`。标准输入第一行依次写共享内存的初始十六进制字节串和各步的 `线程号@原指令RVA`，例如 `0000000000000000 0@1027 0@102b 1@1004 1@1010`。随后两行分别写对应入口名和四个十六进制 Win64 整数参数。参数可使用 `6000` 指向共享区起点。输出记录两套寄存器的返回值、逐步的共享读写及最终字节。指定的顺序只有在原生执行中也有对应观测时，才可列为原生对照。
+
 Windows Debug x64 的 `build.bat -Target Test -Configuration Debug` 在既有套件之后运行 [regionvm-fixtures.proj](../fixtures/regionvm-fixtures.proj)。该项目构建本次原生夹具和源参考工具，再读取当次 PE 和 MAP 运行差分。测试调度器在 `tmp/regionvm` 下为每次运行创建输出目录。
 
 在 Visual Studio x64 开发者提示符中可直接运行同一个项目。已构建的夹具和参考工具可用 `Replay` 重跑。`Proof` 使用 [依赖锁](../../../tools/regionvm/dependencies.lock.json) 指定的 Windows x64 Z3。可用 `RegionVMSolver` 指向同一个锁定发行包中的已解压 `z3.exe`。执行前会验证可执行文件及同目录 `libz3.dll` 的版本和 SHA-256。
