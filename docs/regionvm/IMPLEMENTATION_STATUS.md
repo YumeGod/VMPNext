@@ -6,7 +6,7 @@
 
 | 阶段 | 状态 | 可核对结果与剩余条件 |
 | --- | --- | --- |
-| M0.1 基线环境 | Completed | Windows Release x64 真实构建、三个既有套件与部署回归已复核。适用范围和复跑命令见下文。 |
+| M0.1 基线环境 | Completed | 最初 Release x64 基线提交 `daa98b7`。依用户更新另以 Debug x64、指定的本地 INI 和同一基线源代码复跑。两配置分别记账。 |
 | M0.2 旧产品基线 | In Progress | 经普通 CLI 生成 Virtualization、Ultra、Mutation 对照。核对共同输入、执行结果、SDK 配置与公开样本。 |
 | M0.3 独立协议 | Pending | 依赖 M0.2 的有效对照。主 B 选择、独立判卷、隐藏样本承诺均待核实。 |
 | M1.1–M1.3 配置与入口 | Pending | 依赖 M0.1、M0.2。XML 往返、按来源选择、拒绝事务和 Lua 生命周期待测。 |
@@ -38,7 +38,21 @@
 | RVM-13 | Pending | M0/M8，样本承诺、对照、独立提交、判卷与统计。 |
 | RVM-14 | In Progress | M0–M8，本页登记各阶段、运行证据和缺口。 |
 
-## M0.1 的 Windows 工程证据
+## 当前配置与 Debug x64 基线
+
+后续工程使用用户指定的 Debug x64 配置。正式构建入口的 `-Configuration Debug` 将 Core、Console 和 Test 都指向相同的配置，并选择 `debug/lib/ffi.lib`。脚本在执行 Debug 测试前把本地 `core/VMProtectLicense.ini` 放到实际 CLI 旁，默认部署目录为 `bin/win-x64-debug`。许可内容和横幅中的身份字段不写入报告。
+
+```powershell
+.\build.bat -Configuration Debug -Target Core
+.\build.bat -Configuration Debug -Target Console
+.\build.bat -Configuration Debug -Target Test
+```
+
+独立基线检出执行最后一条命令时另传入原仓库的 `-LibffiDirectory`。本地配置在位的 Debug Test 用时 104.642 秒，退出 0，核心 65/65、运行时 23/23、CLI 5/5。适用范围与下文的 GTest 限制相同。核过 Debug CRT 导入及本地配置文件一致性。该检出的 CLI SHA-256 为 `8370274f8268cf58a8b83023c48d4fec102536061e41ccc463359013b1d24bac`。同一基线源代码在另一独立检出生成的 Debug CLI 为 `a06917bd7ecbc7d4c0db1ed10d48f3c3754e7f51b613e03a11cc94106303acbc`；M0.2 的注册与未注册对照均使用后一份实际文件。两套证据分别绑定自己的工具。
+
+在主仓库单独执行 Debug Core 和默认 Console 部署，均退出 0，Console 对应的本地运行目录为 `tmp/regionvm/m0-debug-main-deploy/`。构建前后的源 INI 按字节比对一致。初始检查之后，Git 显示此跟踪文件相对基线已有修改；它保留在用户工作树，未纳入本次提交。
+
+## M0.1 的 Release x64 基线
 
 从干净的独立检出执行以下命令，使用仓库已有的 x64 静态 libffi 依赖。测试入口退出 0，耗时 36.294 秒。核心 GTest 报告 65/65，运行时 GTest 23/23，CLI 5/5。部署入口退出 0，耗时 0.817 秒。另从部署目录的实际可执行文件复跑公开 CLI 套件，5/5，退出 0。
 

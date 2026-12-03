@@ -4,13 +4,18 @@ param(
     [string] $Target = 'Console',
     [string] $LibffiDirectory,
     [string] $DeployDirectory,
-    [string] $PlatformToolset = 'v145'
+    [string] $PlatformToolset = 'v145',
+    [ValidateSet('Release', 'Debug')]
+    [string] $Configuration = 'Release'
 )
 
 $ErrorActionPreference = 'Stop'
 
 if (!$LibffiDirectory) { $LibffiDirectory = Join-Path $PSScriptRoot '.deps\libffi' }
-if (!$DeployDirectory) { $DeployDirectory = Join-Path $PSScriptRoot 'bin\win-x64' }
+$isDebug = $Configuration -eq 'Debug'
+$deploymentFolder = if ($isDebug) { 'bin\win-x64-debug' } else { 'bin\win-x64' }
+$localDeployDirectory = Join-Path $PSScriptRoot $deploymentFolder
+if (!$DeployDirectory) { $DeployDirectory = $localDeployDirectory }
 
 function Invoke-BuildTool {
     param([string] $Executable, [string[]] $ToolArguments)
@@ -25,7 +30,8 @@ $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Componen
 if (!$vs) { throw 'Install Visual Studio with the Desktop development with C++ workload and a Windows SDK.' }
 $msbuild = Join-Path $vs 'MSBuild\Current\Bin\amd64\MSBuild.exe'
 
-foreach ($file in 'include\ffi.h', 'lib\ffi.lib') {
+$ffiLibrary = if ($isDebug) { 'debug\lib\ffi.lib' } else { 'lib\ffi.lib' }
+foreach ($file in 'include\ffi.h', $ffiLibrary) {
     if (!(Test-Path -LiteralPath (Join-Path $LibffiDirectory $file) -PathType Leaf)) {
         throw "Missing $file in $LibffiDirectory. Set -LibffiDirectory to the vcpkg libffi:x64-windows-static-md installation."
     }
@@ -39,14 +45,19 @@ $projects = switch ($Target) {
 foreach ($project in $projects) {
     Invoke-BuildTool $msbuild @(
         (Join-Path $PSScriptRoot "vcproj\$project.vcxproj"),
-        '/p:Configuration=Release', '/p:Platform=x64',
+        "/p:Configuration=$Configuration", '/p:Platform=x64',
         "/p:PlatformToolset=$PlatformToolset", '/p:WindowsTargetPlatformVersion=10.0',
         "/p:VmpLibffiDir=$LibffiDirectory", '/nologo', '/verbosity:minimal', '/nr:false'
     )
 }
 if ($Target -eq 'Core') { return }
 
-$binDirectory = Join-Path $PSScriptRoot 'bin\64\Release'
+$binDirectory = Join-Path $PSScriptRoot "bin\64\$Configuration"
+$licenseSource = Join-Path $PSScriptRoot 'core\VMProtectLicense.ini'
+$hasLocalLicense = Test-Path -LiteralPath $licenseSource -PathType Leaf
+if ($isDebug -and $hasLocalLicense) {
+    Copy-Item -LiteralPath $licenseSource -Destination $binDirectory -Force
+}
 if ($Target -eq 'Test') {
     Invoke-BuildTool 'python' @(
         (Join-Path $PSScriptRoot 'tests\run_tests.py'),
@@ -65,19 +76,20 @@ foreach ($name in 'VMProtectCon.exe', 'VMProtectSDK64.dll') {
         Copy-Item -LiteralPath $source -Destination $DeployDirectory -Force
     }
 }
-$redistVersion = (Get-Content -LiteralPath (Join-Path $vs 'VC\Auxiliary\Build\Microsoft.VCRedistVersion.default.txt')).Trim()
-$redistRoot = Join-Path $vs "VC\Redist\MSVC\$redistVersion\x64"
-$crt = Get-ChildItem -LiteralPath $redistRoot -Directory -Filter 'Microsoft.VC*.CRT' | Select-Object -First 1
-if (!$crt) { throw "The x64 Visual C++ redistributable files are missing from $redistRoot." }
-Get-ChildItem -LiteralPath $crt.FullName -File -Filter '*.dll' | Copy-Item -Destination $DeployDirectory -Force
+# Debug builds use the debug CRT installed with the Visual Studio C++ workload.
+if (!$isDebug) {
+    $redistVersion = (Get-Content -LiteralPath (Join-Path $vs 'VC\Auxiliary\Build\Microsoft.VCRedistVersion.default.txt')).Trim()
+    $redistRoot = Join-Path $vs "VC\Redist\MSVC\$redistVersion\x64"
+    $crt = Get-ChildItem -LiteralPath $redistRoot -Directory -Filter 'Microsoft.VC*.CRT' | Select-Object -First 1
+    if (!$crt) { throw "The x64 Visual C++ redistributable files are missing from $redistRoot." }
+    Get-ChildItem -LiteralPath $crt.FullName -File -Filter '*.dll' | Copy-Item -Destination $DeployDirectory -Force
+}
 
 $languageDirectory = Join-Path $DeployDirectory 'langs'
 New-Item -ItemType Directory -Path $languageDirectory -Force | Out-Null
 Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'langs') -File -Filter '*.lng' | Copy-Item -Destination $languageDirectory -Force
 
-$licenseSource = Join-Path $PSScriptRoot 'core\VMProtectLicense.ini'
-$localDeployDirectory = Join-Path $PSScriptRoot 'bin\win-x64'
-if ($DeployDirectory.TrimEnd('\') -eq $localDeployDirectory -and (Test-Path -LiteralPath $licenseSource -PathType Leaf)) {
+if ($DeployDirectory.TrimEnd('\') -eq $localDeployDirectory -and $hasLocalLicense) {
     Copy-Item -LiteralPath $licenseSource -Destination $DeployDirectory -Force
 }
 $notice = Join-Path $LibffiDirectory 'share\libffi\copyright'

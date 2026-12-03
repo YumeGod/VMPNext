@@ -14,6 +14,8 @@ $ffi = 'C:\vcpkg\installed\x64-windows-static-md'
 
 The example writes the protected executable to `bin\example.exe`. Use `-Target Core` to build just the core library, or `-Target Test` to build and run the native and command-line tests. Tests require Python 3. If libffi is installed under `.deps\libffi`, you can omit `-LibffiDirectory`.
 
+For a local Debug x64 build, run `.\build.bat -Configuration Debug`. It uses the triplet's `debug\lib\ffi.lib` and the Visual Studio debug CRT. The default Debug deployment is `bin\win-x64-debug`. When `core\VMProtectLicense.ini` exists, the script copies it next to the Debug CLI in the build directory and the default deployment. Use `.\build.bat -Configuration Debug -Target Test` to run the Debug suites.
+
 ## Linux and macOS (Intel)
 
 Use GNU Make, Clang, pkg-config, and libffi development files. Linux also needs OpenSSL development files for the core and libcurl development files for the native runtime and its tests.
