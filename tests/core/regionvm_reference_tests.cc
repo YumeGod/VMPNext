@@ -1,4 +1,5 @@
 #include "../../core/regionvm_reference.h"
+#include "../../core/regionvm_reviewed_contracts.h"
 #include "../../core/regionvm_verify.h"
 #include "../../core/regionvm_project_xml.h"
 #include "../../runtime/common.h"
@@ -102,6 +103,142 @@ SourceExecutionInput Input(uint64_t divisor)
 	input.state.registers[regECX].value = divisor;
 	input.state.registers[regESP].value = stack_pointer;
 	return input;
+}
+
+TEST(RegionVMReferenceTest, ReviewedScalarCallReturnsOnlyDefinedBitsInXmm0)
+{
+	constexpr uint32_t call_rva = entry_rva + 8;
+	constexpr uint32_t continuation = call_rva + 5;
+	constexpr uint32_t callee = 0x2000;
+	SourceInstruction adjust;
+	adjust.rva = entry_rva;
+	adjust.opcode = cmSub;
+	adjust.bytes = {0x48, 0x83, 0xec, 0x28};
+	adjust.operands[0].native_kind = otRegistr;
+	adjust.operands[0].reg = regESP;
+	adjust.operands[0].width = 64;
+	adjust.operands[1].native_kind = otValue;
+	adjust.operands[1].width = 64;
+	adjust.operands[1].value = 40;
+	LeafFixture fixture(adjust);
+	fixture.source.instructions.erase(entry_rva + 4);
+	fixture.ownership.instructions.erase(entry_rva + 4);
+	fixture.ownership.edges.clear();
+	const auto append = [&](SourceInstruction instruction, RegionEdgeKind kind, SourceEdgeKind transfer, uint32_t target = 0) {
+		const uint32_t rva = instruction.rva;
+		fixture.source.instructions[rva] = std::move(instruction);
+		fixture.ownership.instructions[rva] = fixture.ownership.instructions.at(entry_rva);
+		RegionControlEdge edge;
+		edge.kind = kind;
+		edge.source_region = "leaf";
+		edge.target_region = kind == RegionEdgeKind::PrivateControl ? "leaf" : "";
+		edge.source = {rva, target, target != 0, transfer};
+		fixture.ownership.edges.push_back(edge);
+	};
+	append(adjust, RegionEdgeKind::PrivateControl, SourceEdgeKind::Fallthrough, entry_rva + 4);
+	SourceInstruction scalar;
+	scalar.rva = entry_rva + 4;
+	scalar.opcode = cmMovss;
+	scalar.bytes = {0xf3, 0x0f, 0x10, 0xc1};
+	scalar.operands[0].native_kind = otXMMRegistr;
+	scalar.operands[0].width = 128;
+	scalar.operands[1] = scalar.operands[0];
+	scalar.operands[1].reg = 1;
+	append(scalar, RegionEdgeKind::PrivateControl, SourceEdgeKind::Fallthrough, call_rva);
+	SourceInstruction call;
+	call.rva = call_rva;
+	call.opcode = cmCall;
+	call.bytes = {0xe8, 0xf3, 0x0f, 0, 0};
+	append(call, RegionEdgeKind::ExternalCall, SourceEdgeKind::DirectCall, callee);
+	append(call, RegionEdgeKind::PrivateControl, SourceEdgeKind::CallContinuation, continuation);
+	adjust.rva = continuation;
+	adjust.opcode = cmAdd;
+	adjust.bytes[2] = 0xc4;
+	append(adjust, RegionEdgeKind::PrivateControl, SourceEdgeKind::Fallthrough, continuation + 4);
+	SourceInstruction ret;
+	ret.rva = continuation + 4;
+	ret.opcode = cmRet;
+	ret.bytes = {0xc3};
+	append(ret, RegionEdgeKind::Return, SourceEdgeKind::Return);
+
+	std::vector<SourceRegionIR> regions;
+	ProjectError error;
+	ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error, SourceLiftMode::ScalarXmm)) << error.detail;
+	ASSERT_EQ(1u, regions.size());
+	const auto &region = regions.front();
+	ASSERT_EQ(SourceVerificationStatus::UnresolvedBoundary, VerifySourceStructure(region, fixture.ownership).status);
+	const auto effect = std::find_if(region.effects.begin(), region.effects.end(), [call_rva](const SourceEffect &candidate) {
+		return candidate.kind == SourceEffectKind::UnboundCall && candidate.origin.instruction_rva == call_rva;
+	});
+	ASSERT_NE(region.effects.end(), effect);
+	std::vector<VerifiedInterfaceContract> contracts(1);
+	contracts.front().descriptor_id = "external";
+	contracts.front().source_region = region.region_id;
+	contracts.front().source_effect = effect->id.index;
+	contracts.front().call_rva = call_rva;
+	contracts.front().source_target_rva = callee;
+	std::vector<Win64CallFrame> frames(1);
+	frames.front().descriptor_id = "external";
+	frames.front().entry_rva = entry_rva;
+	frames.front().call_rva = call_rva;
+	frames.front().stack_offset = -40;
+	InterfaceBindingPlan bindings;
+	bindings.matched = true;
+	BoundCallSite site;
+	site.region_id = region.region_id;
+	site.instruction_rva = call_rva;
+	site.continuation_rva = continuation;
+	site.has_continuation = true;
+	site.targets.resize(1);
+	site.targets.front().descriptor_id = "external";
+	site.targets.front().edge_target_rva = callee;
+	bindings.sites.push_back(std::move(site));
+	auto input = Input(0);
+	input.state.registers[regESP].value = stack_pointer + 8;
+	input.state.xmm[1].low = {64, 0x3fa00000, 0xffffffff};
+	input.state.xmm[6].high = {64, 0x9876, 0xffff};
+	input.call_bindings = &bindings;
+	input.verified_calls = &contracts;
+	input.call_frames = &frames;
+	struct Environment : SourceEnvironment {
+		explicit Environment(uint16_t width) : width(width) {}
+		SourceEffectReply Perform(const SourceEffectRequest &request) override
+		{
+			SourceEffectReply reply;
+			reply.outcome = SourceOutcome::Normal;
+			if (request.effect->kind == SourceEffectKind::Load) {
+				reply.results.emplace_back(64, outside_return, ~uint64_t(0));
+			} else if (request.effect->kind == SourceEffectKind::UnboundCall) {
+				arguments = request.arguments;
+				reply.results.emplace_back(width, 0x123456780000ab12ull, 0xfedcba980000fff0ull);
+			}
+			return reply;
+		}
+		uint16_t width;
+		std::vector<SourceRuntimeBits> arguments;
+	};
+	InterfaceSignature signature;
+	signature.arguments.resize(1);
+	signature.arguments.front().type = InterfaceType::F32;
+	for (const auto type : {InterfaceType::F32, InterfaceType::F64}) {
+		signature.returns = type;
+		auto &shape = bindings.sites.front().targets.front().shape;
+		ASSERT_TRUE(NormalizeWin64Signature(signature, nullptr, shape, error)) << error.detail;
+		Environment environment(shape.return_width);
+		const auto result = ExecuteSourceRegion(region, input, environment);
+		ASSERT_EQ(SourceExecutionStatus::Returned, result.status) << result.detail;
+		ASSERT_EQ(1u, environment.arguments.size());
+		EXPECT_EQ(32u, environment.arguments.front().bits);
+		EXPECT_EQ(0x3fa00000u, environment.arguments.front().value);
+		EXPECT_EQ(0xffffffffu, environment.arguments.front().defined_mask);
+		EXPECT_EQ(type == InterfaceType::F32 ? 0xab12ull : 0x123456780000ab12ull, result.state.xmm[0].low.value);
+		EXPECT_EQ(type == InterfaceType::F32 ? 0xfff0ull : 0xfedcba980000fff0ull, result.state.xmm[0].low.defined_mask);
+		EXPECT_EQ(0u, result.state.xmm[0].high.defined_mask);
+		EXPECT_EQ(0u, result.state.xmm[1].low.defined_mask);
+		EXPECT_EQ(0x9876u, result.state.xmm[6].high.value);
+		EXPECT_EQ(0xffffu, result.state.xmm[6].high.defined_mask);
+		EXPECT_EQ(0u, result.state.registers[regEAX].defined_mask);
+	}
 }
 
 TEST(RegionVMReferenceTest, SignExtensionPreservesImplicitRegistersAndFlagDefinedness)

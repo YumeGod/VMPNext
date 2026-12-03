@@ -293,7 +293,9 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 ## 源语义与外部调用
 
-Windows x64 Debug 前端可以读取 `MOVSS`、`MOVSD` 标量移动，并记录 XMM 寄存器的低、高 64 位及各自的定义位。普通 C 程序调用 `ConsumeScalars(1.25f, 12, 2.5)` 后加一，原生返回 74。主仓源参考在原调用处读到 XMM0、EDX、XMM2 的对应位值，32/64 位的加载、寄存器间移动、存储及访存故障也已作定向核对。主仓注册 CLI 在正确的 PDB 上核实了被调函数签名和参数来源；缺少签名、宽度错、没有写入所选寄存器以及缺少变参副本，分别停在对应检查。通过签名和源结构检查的工程随后以 `unsupported-backend-xmm-state` 拒绝生成并保留旧文件。编译命令、原始报告和主仓库复跑结果位于 `tmp/regionvm/win64-scalar-source-dev-01/`。这一轮源参考观察到调用边界，外调返回与最终产物分别验收。
+Windows x64 Debug 前端可以读取 `MOVSS`、`MOVSD` 标量移动，并记录 XMM 寄存器的低、高 64 位及各自的定义位。普通 C 程序调用 `ConsumeScalars(1.25f, 12, 2.5)` 后加一，原生返回 74。注册 CLI 对照被调 DLL 的 PDB 核实了原始调用和参数来源。源参考从 XMM0、EDX、XMM2 取到实际参数位，参考环境显式给出应答 73，调用方执行至返回也得到 74。对易失和非易失 XMM 已分别核对调用后两半的值和定义位。缺一个需传出的有效位时，参考执行在外调之前停止。`float`、`double` 返回落在 XMM0 的定宽低位，另有定向单元检查。
+
+同一前端的 32/64 位加载、寄存器间移动、存储及访存故障均已核对。缺少签名、宽度错误、没有写入所选寄存器及缺少变参副本，分别在对应检查处被拒绝。通过签名和源结构检查的工程随后以 `unsupported-backend-xmm-state` 拒绝生成并保留旧文件。编译记录、原始报告、源参考回放 `reviewed-reference/result.log` 和 `reference-focused.xml` 位于 `tmp/regionvm/win64-scalar-source-dev-01/`。
 
 Win64 变参调用现保留 `CallSite/Arg` 指定的回调身份。实际 Debug DLL 中，两个调用分别用 RDX 和第 5 个实参的栈槽传回调。主仓 CLI 在这两处均核实了预期入口，改成同一 DLL 中的另一个入口时均报 `unproved-callback-target`。两个正确声明随后都在回调生命周期检查被拒绝。原生调用分别返回 20 和 89，主仓回放在 `tmp/regionvm/vararg-callback-main-focused-01/result.json`。
 

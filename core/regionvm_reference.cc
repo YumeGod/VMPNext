@@ -15,6 +15,15 @@ uint64_t WidthMask(uint16_t bits)
 	return bits == 64 ? ~uint64_t(0) : (uint64_t(1) << bits) - 1;
 }
 
+uint16_t ScalarXmmWidth(InterfaceType type)
+{
+	switch (type) {
+	case InterfaceType::F32: return 32;
+	case InterfaceType::F64: return 64;
+	default: return 0;
+	}
+}
+
 struct ExecutionError : public std::runtime_error {
 	ExecutionError(SourceExecutionStatus status, const char *detail) : std::runtime_error(detail), status(status) {}
 	SourceExecutionStatus status;
@@ -219,7 +228,6 @@ uint64_t BorrowAddress(uint64_t base, int64_t offset)
 SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 {
 	const auto unmodeled = SourceExecutionStatus::Unmodeled;
-	Require(!region_.tracks_xmm, "The source call environment cannot resume an external call with XMM state", unmodeled);
 	Require(input_.verified_calls && input_.call_bindings && input_.call_bindings->matched && input_.call_frames,
 		"Call boundary must be bound before source execution", unmodeled);
 	const auto &proofs = *input_.verified_calls;
@@ -239,9 +247,11 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 	const auto target = std::find_if(site->targets.begin(), site->targets.end(), [&](const BoundCallTarget &item) {
 		return item.descriptor_id == proof->descriptor_id && item.edge_target_rva == effect.binding_rva;
 	});
-	Require(target != site->targets.end() && !target->shape.variadic && !target->shape.return_buffer_bytes &&
-		target->shape.returns != InterfaceType::F32 && target->shape.returns != InterfaceType::F64,
-		"The reviewed call shape is outside the supported integer source environment", unmodeled);
+	Require(target != site->targets.end() && !target->shape.variadic && !target->shape.return_buffer_bytes,
+		"The reviewed call shape is outside the supported fixed-argument source environment", unmodeled);
+	const auto xmm_return_width = ScalarXmmWidth(target->shape.returns);
+	Require(!xmm_return_width || (region_.tracks_xmm && target->shape.return_width == xmm_return_width),
+		"The reviewed scalar floating-point return needs an unavailable source port", unmodeled);
 	const auto &layouts = *input_.call_frames;
 	const auto layout = std::find_if(layouts.begin(), layouts.end(), [&](const Win64CallFrame &candidate) {
 		return candidate.call_rva == proof->call_rva && candidate.descriptor_id == proof->descriptor_id &&
@@ -286,20 +296,23 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 	size_t synchronous_callbacks = 0;
 	for (const auto &argument : target->shape.arguments) {
 		Require(argument.width && argument.width <= 64 &&
-			argument.location != Win64ArgumentLocation::VectorRegister && !argument.hidden_return_buffer,
+			!argument.duplicate_to_integer_register && !argument.hidden_return_buffer,
 			"The reviewed argument needs an unavailable source port", unmodeled);
 		SourceRuntimeBits bits;
-		if (argument.location == Win64ArgumentLocation::IntegerRegister) {
-			Require(argument.register_index < 4, "An argument selects an invalid Win64 register");
-			const auto &raw = caller.registers[integer_registers[argument.register_index]];
-			bits = {argument.width, raw.value & WidthMask(argument.width), raw.defined_mask & WidthMask(argument.width)};
-		} else {
+		if (argument.location == Win64ArgumentLocation::StackSlot) {
 			Require(argument.stack_offset >= 32 && (argument.stack_offset & 7) == 0 &&
 				uint64_t(argument.stack_offset) + argument.width / 8 <= target->shape.outgoing_bytes,
 				"A Win64 stack argument is outside the proved outgoing area");
 			const auto address = CheckedAddress(request.caller_stack, argument.stack_offset, "A Win64 stack argument address overflows");
 			Require(environment_.InspectCallStack(address, argument.width, bits) && bits.bits == argument.width,
 				"The environment cannot inspect the proved outgoing stack argument", unmodeled);
+		} else {
+			Require(argument.register_index < 4, "An argument selects an invalid Win64 register");
+			const bool xmm = argument.location == Win64ArgumentLocation::VectorRegister;
+			Require(!xmm || (region_.tracks_xmm && argument.width == ScalarXmmWidth(argument.type)),
+				"The reviewed scalar floating-point argument needs an unavailable source port", unmodeled);
+			const auto &raw = xmm ? caller.xmm[argument.register_index].low : caller.registers[integer_registers[argument.register_index]];
+			bits = {argument.width, raw.value & WidthMask(argument.width), raw.defined_mask & WidthMask(argument.width)};
 		}
 		Require(bits.defined_mask == WidthMask(argument.width), "A reviewed call observes undefined argument bits",
 			SourceExecutionStatus::UndefinedObservation);
@@ -363,9 +376,11 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 	const unsigned volatile_registers[] = {0, 1, 2, 8, 9, 10, 11};
 	for (unsigned reg : volatile_registers)
 		returned.registers[reg] = {64, 0, 0};
+	std::fill_n(returned.xmm.begin(), 6, SourceRuntimeXmmRegister());
 	if (width) {
 		const auto &raw = reply.results.front();
-		returned.registers[0] = {64, raw.value & WidthMask(width), raw.defined_mask & WidthMask(width)};
+		auto &destination = xmm_return_width ? returned.xmm[0].low : returned.registers[0];
+		destination = {64, raw.value & WidthMask(width), raw.defined_mask & WidthMask(width)};
 	}
 	for (size_t i = 0; i < static_cast<size_t>(SourceFlag::Direction); ++i)
 		returned.flags[i] = {1, 0, 0};
@@ -375,7 +390,7 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 		"A reviewed call must resolve the original pending outcome");
 	StoreToken(pending.token, effect_token_);
 	size_t result_index = 0;
-	ForState(returned, false, [&](const SourceRuntimeBits &value) {
+	ForState(returned, region_.tracks_xmm, [&](const SourceRuntimeBits &value) {
 		StoreBits(pending.results.at(result_index++), value, SourceExecutionStatus::InvalidIR);
 	});
 	Require(result_index == pending.results.size(), "A reviewed call has additional unbound state ports");
