@@ -7,7 +7,8 @@ import shutil
 import sys
 import tempfile
 
-from regionvm.engineering_evidence import FIXTURE_MANIFESTS, artifact, command, read_json, sha256, verified_artifact, write_json
+from regionvm.engineering_evidence import (FIXTURE_MANIFESTS, STANDARD_TEST_SCHEMA, TEST_SDK, artifact, command, copy_console_license,
+                                           copy_verified_binary, read_json, sha256, verified_artifact, write_json)
 
 
 def fixture_build(args, repository, output):
@@ -36,6 +37,27 @@ def collect_fixtures(output, destination, root):
             "workspace_directory": destination.name}
 
 
+def freeze_test_binaries(targets, evidence, execution):
+    binary_dir = evidence / "targets"
+    binary_dir.mkdir()
+    execution.mkdir()
+    console_directory = targets["VMProtectCon"].parent
+    builds = []
+    running = {}
+    for name, source in targets.items():
+        frozen = copy_verified_binary(source, binary_dir / source.name, sha256(source))
+        record = artifact(frozen, evidence)
+        builds.append({"project": name, "target_path": record["uri"],
+                       "sha256": record["sha256"], "bytes": record["bytes"]})
+        running[name] = copy_verified_binary(frozen, execution / source.name, record["sha256"])
+    sdk = console_directory / TEST_SDK
+    frozen_sdk = copy_verified_binary(sdk, binary_dir / TEST_SDK, sha256(sdk))
+    sdk_record = artifact(frozen_sdk, evidence)
+    copy_verified_binary(frozen_sdk, execution / TEST_SDK, sdk_record["sha256"])
+    copy_console_license(console_directory, execution)
+    return builds, sdk_record, running
+
+
 def run_suites(args, tests_dir, evidence):
     repository = tests_dir.parent
     targets = {
@@ -43,8 +65,6 @@ def run_suites(args, tests_dir, evidence):
         "unit-tests": args.core_tests.resolve(strict=True),
         "win_runtime.Tests": args.runtime_tests.resolve(strict=True),
     }
-    builds = [{"project": name, "target_path": str(path), "sha256": sha256(path)}
-              for name, path in targets.items()]
     commands = {}
     xml = {}
     fixtures = None
@@ -53,6 +73,8 @@ def run_suites(args, tests_dir, evidence):
     with tempfile.TemporaryDirectory(prefix="vmprotect-tests-") as directory:
         workspace = Path(directory)
         root = evidence or workspace
+        if evidence:
+            builds, sdk, targets = freeze_test_binaries(targets, evidence, workspace / "test-tools")
         shutil.copytree(tests_dir / "fixtures", workspace / "test-binaries")
         if args.regionvm_msbuild:
             if evidence:
@@ -99,8 +121,8 @@ def run_suites(args, tests_dir, evidence):
                 fixtures["proof"] = artifact(proof, root)
         if evidence:
             write_json(evidence / "standard-test.json", {
-                "schema_version": 1, "configuration": "Debug", "platform": "x64",
-                "targets": builds, "commands": commands, "xml": xml, "fixtures": fixtures,
+                "schema_version": STANDARD_TEST_SCHEMA, "configuration": "Debug", "platform": "x64",
+                "targets": builds, "sdk": sdk, "commands": commands, "xml": xml, "fixtures": fixtures,
                 "fixture_error": fixture_error,
             })
     for result in commands.values():

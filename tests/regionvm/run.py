@@ -1,6 +1,7 @@
 """Run RegionVM engineering acceptance using the ordinary Debug x64 build."""
 
 import argparse
+from contextlib import contextmanager
 from fnmatch import fnmatchcase
 import os
 from pathlib import Path
@@ -8,10 +9,12 @@ import platform
 import re
 import subprocess
 import sys
+import tempfile
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
-from engineering_evidence import FIXTURE_MANIFESTS, artifact, combined_status as status, command, read_json, sha256, verified_artifact, write_json
+from engineering_evidence import (FIXTURE_MANIFESTS, STANDARD_TEST_SCHEMA, TEST_SDK, artifact, combined_status as status, command,
+                                  copy_console_license, copy_verified_binary, read_json, sha256, verified_artifact, write_json)
 from engineering_product import product_requests
 
 
@@ -92,12 +95,15 @@ def build(args, target, root, log, directory):
 
 def standard_evidence(directory):
     standard = read_json(directory / "standard-test.json")
-    if (standard.get("schema_version"), standard.get("configuration"), standard.get("platform")) != (1, "Debug", "x64"):
+    if (standard.get("schema_version") not in (1, STANDARD_TEST_SCHEMA) or
+            (standard.get("configuration"), standard.get("platform")) != ("Debug", "x64")):
         raise ValueError("Unexpected test evidence format or build configuration")
     return standard
 
 
-def verify_targets(standard):
+def verify_targets(directory, standard):
+    if standard.get("schema_version") != STANDARD_TEST_SCHEMA:
+        raise ValueError("Standard Test evidence version 1 carries live target paths and has no SDK snapshot")
     paths = {}
     targets = standard["targets"]
     by_name = {row["project"]: row for row in targets}
@@ -105,10 +111,14 @@ def verify_targets(standard):
         raise ValueError("Missing or duplicate Debug build targets")
     for project, name in TARGETS.items():
         row = by_name[project]
-        path = Path(row["target_path"]).resolve(strict=True)
-        if path != (REPOSITORY / "bin" / "64" / "Debug" / name).resolve() or sha256(path) != row["sha256"]:
+        path = verified_artifact({"uri": row["target_path"], "bytes": row["bytes"], "sha256": row["sha256"]}, directory)
+        if path != directory / "targets" / name:
             raise ValueError(f"Build output identity differs for {project}")
         paths[project] = path
+    sdk = verified_artifact(standard["sdk"], directory)
+    if sdk != directory / "targets" / TEST_SDK:
+        raise ValueError("SDK identity does not name the standard Test copy")
+    paths[TEST_SDK] = sdk
     return paths
 
 
@@ -163,10 +173,15 @@ def standard_checks(directory, phase):
     errors = {}
     targets = {}
     manifests = {}
-    try:
-        targets = verify_targets(standard)
-    except (KeyError, OSError, TypeError, ValueError) as exc:
-        errors["targets"] = str(exc)
+    if standard["schema_version"] == 1:
+        target_evidence = {"status": "not_run", "sdk_status": "not_run", "reason": "legacy-test-targets-and-sdk-not-retained"}
+    else:
+        try:
+            targets = verify_targets(directory, standard)
+            target_evidence = {"status": "pass", "sdk_status": "pass"}
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            errors["targets"] = str(exc)
+            target_evidence = {"status": "blocked", "sdk_status": "blocked"}
     try:
         manifests, fixture_errors = fixture_checks(directory, standard)
         if fixture_errors:
@@ -197,38 +212,48 @@ def standard_checks(directory, phase):
             proof = {"status": "blocked", "reason": str(exc)}
     return {"status": status(*stages.values(), *(checks[name]["status"] for name in ("core", "runtime")),
                              "blocked" if errors else "pass"),
-            "stages": stages, "errors": errors, "gtest": checks, "formal_replay": proof,
+            "stages": stages, "errors": errors, "gtest": checks, "formal_replay": proof, "target_evidence": target_evidence,
             "report": artifact(directory / "standard-test.json", directory.parent),
-            "targets": standard["targets"], "fixtures": standard["fixtures"]}, targets, manifests
+            "targets": standard["targets"], "sdk": standard.get("sdk"), "fixtures": standard["fixtures"]}, targets, manifests
 
 
 def selected_phases(phase):
     return ("unit", "product") if phase == "all" else (phase,)
 
 
-def console_smoke(args, root, targets, build_targets):
+def console_smoke(args, root, targets, tests):
     directory = root / "console-deployment"
     deployed = build(args, "Console", root, "build-console.log", directory)
     result = {"build": deployed, "status": "blocked"}
     if deployed["exit_code"] != 0:
         return result
     try:
-        paths = [directory / name for name in ("VMProtectCon.exe", "VMProtectSDK64.dll")]
+        paths = [directory / name for name in ("VMProtectCon.exe", TEST_SDK)]
         result["artifacts"] = [artifact(path, root) for path in paths]
         smoke = command(paths[:1], directory, root, "console-deployment-smoke.log")
         usage = (root / smoke["log"]["uri"]).read_bytes()
-        witnessed_console = next((row["sha256"] for row in build_targets if row["project"] == "VMProtectCon"), None)
+        witnessed_console = next((row["sha256"] for row in tests["targets"] if row["project"] == "VMProtectCon"), None)
         same_console = bool("VMProtectCon" in targets and
                             result["artifacts"][0]["sha256"] == witnessed_console == sha256(targets["VMProtectCon"]))
-        same_sdk = bool("VMProtectCon" in targets and
-                        result["artifacts"][1]["sha256"] == sha256(targets["VMProtectCon"].with_name("VMProtectSDK64.dll")))
+        same_sdk = bool(TEST_SDK in targets and
+                        result["artifacts"][1]["sha256"] == tests["sdk"]["sha256"] == sha256(targets[TEST_SDK]))
         matches = same_console and same_sdk
         result.update(smoke=smoke, same_binaries_as_test=matches,
-                      same_console_as_test=same_console, same_sdk_as_current_build=same_sdk,
+                      same_console_as_test=same_console, same_sdk_as_test=same_sdk,
                       status="pass" if matches and smoke["exit_code"] == 1 and b"-rvm-report" in usage else "fail")
     except OSError as exc:
         result["reason"] = str(exc)
     return result
+
+
+@contextmanager
+def product_console(targets, expected_console, expected_sdk):
+    with tempfile.TemporaryDirectory(prefix="regionvm-product-tools-") as folder:
+        execution = Path(folder)
+        console = copy_verified_binary(targets["VMProtectCon"], execution / TARGETS["VMProtectCon"], expected_console)
+        sdk = copy_verified_binary(targets[TEST_SDK], execution / TEST_SDK, expected_sdk)
+        copy_console_license(REPOSITORY / "bin" / "64" / "Debug", execution)
+        yield console, sdk
 
 
 def security_record(common):
@@ -267,6 +292,7 @@ def engineering(args, root, argv):
     targets, manifests = {}, {}
     requests = {"status": "not_run", "requests": []}
     deployment = {"status": "not_run"}
+    product_binaries = None
     if os.name == "nt":
         commands.append(build(args, "Test", root, "build-test.log", standard_dir))
         try:
@@ -277,14 +303,23 @@ def engineering(args, root, argv):
             tests.update(status="fail", reason="standard-test-exit-mismatch")
         if "product" in selected_phases(args.phase):
             if targets.get("VMProtectCon") and manifests.get("business"):
-                requests = product_requests(root / "product", targets["VMProtectCon"], manifests["business"],
-                                            args.product_observation_seconds, tests.get("errors", {}).get("fixture_inventory", {}))
-                if sha256(targets["VMProtectCon"]) != next(row["sha256"] for row in tests["targets"] if row["project"] == "VMProtectCon"):
-                    requests.update(status="fail", reason="console-changed-during-product-requests")
+                expected_console = next(row["sha256"] for row in tests["targets"] if row["project"] == "VMProtectCon")
+                expected_sdk = tests["sdk"]["sha256"]
+                try:
+                    with product_console(targets, expected_console, expected_sdk) as (console, sdk):
+                        product_binaries = {"console": artifact(targets["VMProtectCon"], root), "sdk": artifact(targets[TEST_SDK], root)}
+                        if (product_binaries["console"]["sha256"], product_binaries["sdk"]["sha256"]) != (expected_console, expected_sdk):
+                            raise ValueError("The archived Console or SDK changed while preparing the product run")
+                        requests = product_requests(root / "product", console, manifests["business"], args.product_observation_seconds,
+                                                    tests.get("errors", {}).get("fixture_inventory", {}))
+                        if sha256(console) != expected_console or sha256(sdk) != expected_sdk:
+                            requests.update(status="fail", reason="tool-binary-changed-during-product-requests")
+                except (OSError, ValueError) as exc:
+                    requests = {"status": "blocked", "requests": [], "reason": "product-tools-or-requests-unavailable", "detail": str(exc)}
             else:
                 requests = {"status": "blocked", "requests": [], "reason": "fresh Console or public business fixtures unavailable"}
         if args.phase == "all":
-            deployment = console_smoke(args, root, targets, tests["targets"])
+            deployment = console_smoke(args, root, targets, tests)
             commands.append(deployment["build"])
             if "smoke" in deployment:
                 commands.append(deployment["smoke"])
@@ -343,7 +378,10 @@ def engineering(args, root, argv):
         "environment": {"os": platform.platform(), "python": sys.version, "checkout": str(REPOSITORY),
                         "host_make_test": "na" if os.name == "nt" else "not_run"},
         "tool_versions": {"python": sys.version, "solver": tests.get("formal_replay", {}).get("solver_version")},
-        "commands": commands, "build_targets": tests["targets"],
+        "commands": commands,
+        "build_targets": [{**row, "target_path": (standard_dir.relative_to(root) / row["target_path"]).as_posix()}
+                          if not Path(row["target_path"]).is_absolute() else row for row in tests["targets"]],
+        "product_binaries": product_binaries,
         "input_pe_sha256": sorted({row["inputs"]["image"]["sha256"] for row in full_rows if row.get("inputs")}) or None,
         "product_pe_sha256": sorted({row["output_after"]["artifact"]["sha256"] for row in full_rows if row.get("outcome") == "published"}) or None,
         "proof": tests.get("formal_replay"), "gates": gates, "replay_argv": replay_argv,

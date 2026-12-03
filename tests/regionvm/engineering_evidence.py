@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from time import perf_counter
@@ -14,6 +15,8 @@ FIXTURE_MANIFESTS = {
     "abi": "stack-borrow/stack-borrow-manifest.json",
     "business": "business/native-business-manifest.json",
 }
+TEST_SDK = "VMProtectSDK64.dll"
+STANDARD_TEST_SCHEMA = 2
 
 
 def sha256(path):
@@ -36,6 +39,19 @@ def verified_artifact(record, root):
     if artifact(path, root) != record:
         raise ValueError(f"Artifact identity differs for {relative.as_posix()}")
     return path
+
+
+def copy_verified_binary(source, destination, expected_sha256):
+    shutil.copyfile(source, destination)
+    if sha256(destination) != expected_sha256:
+        raise ValueError(f"Binary identity differs for {source.name}")
+    return destination
+
+
+def copy_console_license(source_directory, execution_directory):
+    source = source_directory / "VMProtectLicense.ini"
+    if source.is_file():
+        shutil.copyfile(source, execution_directory / source.name)
 
 
 def write_json(path, value):

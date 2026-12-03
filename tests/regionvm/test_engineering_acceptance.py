@@ -4,10 +4,11 @@ import argparse
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from engineering_evidence import artifact, verified_artifact, write_json
+from engineering_evidence import STANDARD_TEST_SCHEMA, TEST_SDK, artifact, sha256, verified_artifact, write_json
 from engineering_product import mechanism_coverage, registered_business_case, request_coverage
-from run import run_id, status, suite_records
+from run import TARGETS, product_console, run_id, standard_checks, status, suite_records, verify_targets
 
 
 class EngineeringEvidenceTest(unittest.TestCase):
@@ -44,6 +45,59 @@ class EngineeringEvidenceTest(unittest.TestCase):
         report.write_text('{"status": "fail"}', encoding="utf-8")
         with self.assertRaises(ValueError):
             verified_artifact(identity, self.root)
+
+    def test_test_targets_survive_build_replacement_and_supply_private_product_tools(self):
+        checkout = self.root / "checkout"
+        build = checkout / "bin" / "64" / "Debug"
+        evidence = self.root / "standard-test"
+        target_directory = evidence / "targets"
+        build.mkdir(parents=True)
+        target_directory.mkdir(parents=True)
+        standard = {"schema_version": STANDARD_TEST_SCHEMA, "targets": []}
+        for project, name in TARGETS.items():
+            target = target_directory / name
+            target.write_bytes(f"test build of {project}".encode())
+            identity = artifact(target, evidence)
+            standard["targets"].append({"project": project, "target_path": identity["uri"],
+                                         "bytes": identity["bytes"], "sha256": identity["sha256"]})
+            (build / name).write_bytes(f"later build of {project}".encode())
+        sdk = target_directory / TEST_SDK
+        sdk.write_bytes(b"test SDK")
+        standard["sdk"] = artifact(sdk, evidence)
+        (build / TEST_SDK).write_bytes(b"later SDK")
+
+        targets = verify_targets(evidence, standard)
+        console = targets["VMProtectCon"]
+        self.assertNotEqual(sha256(console), sha256(build / console.name))
+        self.assertNotEqual(sha256(targets[TEST_SDK]), sha256(build / TEST_SDK))
+        with patch("run.REPOSITORY", checkout), product_console(targets, sha256(console), standard["sdk"]["sha256"]) as (running, dll):
+            self.assertEqual(sha256(running), sha256(console))
+            self.assertEqual(sha256(dll), standard["sdk"]["sha256"])
+            self.assertNotEqual(running.parent, target_directory)
+        self.assertFalse(running.exists())
+        self.assertFalse(dll.exists())
+
+        for saved in (console, sdk):
+            with self.subTest(saved=saved.name):
+                original = saved.read_bytes()
+                saved.write_bytes((build / saved.name).read_bytes())
+                with self.assertRaisesRegex(ValueError, "Artifact identity differs"):
+                    verify_targets(evidence, standard)
+                saved.write_bytes(original)
+
+    def test_legacy_test_report_does_not_claim_a_replayable_console_or_sdk(self):
+        rows = [{"project": project, "target_path": str(self.root / "bin" / name), "sha256": "a" * 64}
+                for project, name in TARGETS.items()]
+        legacy = {"schema_version": 1, "configuration": "Debug", "platform": "x64",
+                  "targets": rows, "commands": {}, "xml": {}, "fixtures": None}
+        write_json(self.root / "standard-test.json", legacy)
+        report, targets, _ = standard_checks(self.root, "unit")
+        self.assertEqual(targets, {})
+        self.assertEqual(report["targets"], rows)
+        self.assertIsNone(report["sdk"])
+        self.assertEqual(report["target_evidence"]["status"], "not_run")
+        self.assertEqual(report["target_evidence"]["sdk_status"], "not_run")
+        self.assertNotIn("targets", report["errors"])
 
     def test_single_request_requires_exact_report_identity_and_members(self):
         output = self.root / "product"

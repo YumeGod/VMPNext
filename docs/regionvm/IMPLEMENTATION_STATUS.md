@@ -31,6 +31,10 @@
 
 加入上述对账后，主仓库注册 Debug x64 的 `--phase unit` 用时 381.28 秒，退出 0。实际执行 Core 161 项、runtime 23 项、CLI 15 项。751 个原生用例的 12,052 项源参考对照均一致。主审按原始 XML 和散列重验 222 个夹具及 847 项求解结果。证据在 `tmp/regionvm/same-window-main-unit/`，独立复核在同级 `same-window-main-unit-command/independent-unit-review.json`。
 
+此前重建 `bin/64/Debug` 会覆盖旧测试报告引用的工具。标准 Test 现在保留当次 CLI、两份测试程序和 SDK 的副本、相对路径、长度及 SHA-256。后续产品请求从核过散列的副本执行，注册配置只随临时执行目录使用。旧版报告仍可复读 XML、夹具和日志，其未保存的工具身份标为 `not_run`。包含六条符号扩展指令的主仓库注册 Debug 回归用时 393.37 秒，退出 0。实际执行 Core 162、runtime 23、CLI 15 项，独立复核了四份工具、222 个夹具和 847 项求解结果。证据在 `tmp/regionvm/archived-tools-main-unit/`。
+
+使用本次归档的注册 CLI 重新处理一份缺少回调证明的工程，程序给出预期拒绝，旧输出保持完整。另取一份真实 Debug SDK 单独替换部署副本，CLI 仍能启动并打印用法，验收器正确报告 SDK 与标准 Test 不同。两项复验的实际命令和散列在 `tmp/regionvm/archived-tools-main-sdk-control/`。归档回归和两项工程复验均未产生独立保护强度数据。
+
 前一版工程验收入口 `python tests/regionvm/run.py --phase unit` 已在主仓库以 Debug x64 运行，耗时 363.08 秒，退出 0。标准 Test 执行核心 158 项、运行时 23 项、控制台 15 项。按清单独立复核了 222 个夹具文件和 847 项固定求解查询。测试 XML 中另有一个禁用的辅助用例，计数按实际执行数。证据目录为 `tmp/regionvm/signed-division-registered-unit/`。
 
 同次注册控制台分别拒绝畸形项目、畸形脚本和含未解析成员的双区域请求，三次都保留了旧输出。最后一个请求的两个成员均在报告里。实跑产品 GTest 过滤器时，其进程退出 0、匹配和执行均为 0，验收器据此给出失败。另行部署控制台时，冻结的标准 Test 文件散列与部署文件吻合才通过；替换为另一份散列的对照失败。这些记录在 `tmp/regionvm/m63-main-unit-review/`。单元阶段的独立保护强度报告保持 `not_run`。
