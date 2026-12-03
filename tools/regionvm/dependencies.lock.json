@@ -2,6 +2,37 @@
   "schema_version": 1,
   "dependencies": [
     {
+      "name": "Z3",
+      "role": "build-side SMT-LIB2 checker for fixed-width bit vectors and arrays",
+      "version": "5.3.3",
+      "tag": "z3-5.3.3",
+      "commit": "430d19e697e2ec9bad79ff210d41b4a7a5fcfa3e",
+      "source": "https://github.com/Z3Prover/z3/releases/tag/z3-5.3.3",
+      "distribution": "https://github.com/Z3Prover/z3/releases/download/z3-5.3.3/z3-5.3.3-x64-win.zip",
+      "archive_bytes": 71064711,
+      "archive_sha256": "4e48624a6895b49606b3cf91ca4fbcc069fb2973b9706532170a144baa3fd798",
+      "build_options": "Upstream Windows x64 binaries, invoked as z3.exe -smt2 FILE",
+      "files": [
+        {
+          "member": "z3-5.3.3-x64-win/bin/z3.exe",
+          "bytes": 18029056,
+          "sha256": "2bffeee10ba02a510d07be9c3fdf9c22f10ccc9724dc84201c5a40196f1a1e8f"
+        },
+        {
+          "member": "z3-5.3.3-x64-win/bin/libz3.dll",
+          "bytes": 17490432,
+          "sha256": "b6a30c2922293c2a2cab4299637935302d8fb0427762b5a3d2dc16f392f27b8c"
+        }
+      ],
+      "smoke": {
+        "query": "tmp/regionvm/z3-5.3.3-windows-smoke/smoke.smt2",
+        "query_sha256": "1fce76944de1298e0ef244934a40e0cb66eaf2034d23bb99fc6e68e2bfdf3dce",
+        "logic": "QF_AUFBV",
+        "outcomes": ["unsat", "sat"],
+        "scope": "Solver availability and distinguishing a modified store/read result. RegionVM equivalence obligations are pending."
+      }
+    },
+    {
       "name": "Microsoft Console Debugger",
       "role": "compiler-side M0.2 VM construction observation",
       "version": "10.0.29680.1004",
