@@ -1496,6 +1496,7 @@ bool AnalyzeSourceImage(IArchitecture &source, const SourceImageSnapshot &snapsh
 		const ImageView image(snapshot.bytes);
 		Require(image.base == source.image_base(), "The source snapshot and held PE image bases disagree");
 		facts.preferred_image_base = image.base;
+		facts.image_size = image.image_size;
 		if (image.entry)
 			AddRvaRoot(image, facts, image.entry, SourceRootKind::ImageEntry, true, 0, {}, true);
 		ReadCoffSymbols(image, facts);

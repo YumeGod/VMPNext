@@ -6,6 +6,8 @@
 #include "../../../core/pefile.h"
 #include "../../../core/regionvm_project_xml.h"
 #include "../../../core/regionvm_reference.h"
+#include "../../../core/regionvm_report.h"
+#include "../../../core/regionvm_reviewed_contracts.h"
 #include "../../../core/regionvm_selection.h"
 #include "../../../core/regionvm_verify.h"
 
@@ -14,6 +16,7 @@
 #include <iostream>
 #include <limits>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 
 int RunAbiReplay(int argc, char **argv);
@@ -153,6 +156,7 @@ private:
 
 class FixtureEnvironment : public SourceEnvironment {
 public:
+	explicit FixtureEnvironment(const FixtureImageMemory &image) : image_(image) {}
 	FixtureEnvironment(const FixtureImageMemory &image, const std::string &mode, const std::string &bytes, const std::string &initial_output)
 		: image_(image), mode_(mode)
 	{
@@ -171,18 +175,9 @@ public:
 	{
 		if (!width || width > 64 || width % 8)
 			throw std::runtime_error("Unsupported fixture memory read width");
-		if (!HasFixtureBytes(address, width / 8)) {
-			SourceRuntimeBits result;
-			if (image_.Read(address, width, result))
-				return result;
+		SourceRuntimeBits result;
+		if (!TryRead(address, width, result))
 			throw std::runtime_error("Fixture read has no initialized read-only PE bytes or explicit input");
-		}
-		SourceRuntimeBits result(width, 0, 0);
-		for (unsigned i = 0; i < static_cast<unsigned>(width) / 8; ++i) {
-			const auto &byte = memory_.at(address + i);
-			result.value |= byte.value << (8 * i);
-			result.defined_mask |= byte.defined_mask << (8 * i);
-		}
 		return result;
 	}
 
@@ -274,16 +269,218 @@ private:
 		for (size_t index = 0; index < bytes.size() / 2; ++index)
 			Store(address + index, Known(8, std::stoul(bytes.substr(index * 2, 2), nullptr, 16)));
 	}
+protected:
+	bool TryRead(uint64_t address, uint16_t width, SourceRuntimeBits &result) const
+	{
+		if (!HasFixtureBytes(address, width / 8))
+			return image_.Read(address, width, result);
+		result = SourceRuntimeBits(width, 0, 0);
+		for (unsigned i = 0; i < static_cast<unsigned>(width) / 8; ++i) {
+			const auto &byte = memory_.at(address + i);
+			result.value |= byte.value << (8 * i);
+			result.defined_mask |= byte.defined_mask << (8 * i);
+		}
+		return true;
+	}
+
 	void Store(uint64_t address, const SourceRuntimeBits &bits)
 	{
 		for (unsigned i = 0; i < static_cast<unsigned>(bits.bits) / 8; ++i)
 			memory_[address + i] = {8, (bits.value >> (i * 8)) & 255, (bits.defined_mask >> (i * 8)) & 255};
 	}
 
+private:
 	const FixtureImageMemory &image_;
 	std::map<uint64_t, SourceRuntimeBits> memory_;
 	std::string mode_;
 };
+
+struct CallbackReplayImport {
+	SourceImportMapping image;
+	uint64_t target = 0;
+};
+
+struct CallbackReplayLayout {
+	explicit CallbackReplayLayout(const BuildResult &build)
+	{
+		const SourceAnalysis &original = *build.source_analysis;
+		const AddressRange source{original.preferred_image_base, original.image_size};
+		if (!source.size || source.begin >= address_limit || source.size > address_limit - source.begin)
+			throw std::runtime_error("Original image has no bounded AMD64 replay range");
+		const auto reserve = [&](uint32_t bytes) {
+			const uint64_t span = Align(bytes);
+			if (source.Overlaps(next, span))
+				next = Align(source.begin + source.size);
+			if (!span || next >= address_limit || span > address_limit - next)
+				throw std::runtime_error("Reviewed callback images exceed the available replay address range");
+			const uint64_t base = next;
+			next += span;
+			return base;
+		};
+		std::map<std::string, std::pair<SourceImportMapping, uint32_t>> modules;
+		for (const auto &proof : *build.verified_contracts) {
+			if (!proof.synchronous_callee.source)
+				continue;
+			const uint32_t image_size = proof.synchronous_callee.image_size;
+			const auto slot = original.imports_by_slot.find(proof.iat_rva);
+			if (slot == original.imports_by_slot.end() || !proof.source_target_is_iat ||
+				proof.source_target_rva != proof.iat_rva || !source.Contains(source.begin + proof.iat_rva, 8) ||
+				proof.callee_sha256.empty() || proof.callee_rva >= image_size)
+				throw std::runtime_error("Reviewed callback does not identify a bounded source IAT slot and callee export");
+			const std::string name = NormalizeImportModule(slot->second.library);
+			auto module = modules.find(name);
+			if (module == modules.end()) {
+				SourceImportMapping mapping{reserve(image_size), proof.callee_sha256};
+				module = modules.emplace(name, std::make_pair(std::move(mapping), image_size)).first;
+			}
+			const auto &mapping = module->second.first;
+			if (mapping.image_sha256 != proof.callee_sha256 || module->second.second != image_size)
+				throw std::runtime_error("The same replay import module has conflicting authenticated images");
+			const CallbackReplayImport binding{mapping, mapping.image_base + proof.callee_rva};
+			const auto installed = imports.emplace(source.begin + proof.iat_rva, binding);
+			if (!installed.second && (installed.first->second.target != binding.target ||
+				installed.first->second.image.image_sha256 != binding.image.image_sha256))
+				throw std::runtime_error("The same replay IAT slot has conflicting authenticated targets");
+		}
+		if (imports.empty())
+			throw std::runtime_error("The project has no reviewed scalar synchronous callback import");
+		stack = {reserve(0x10000), 0x10000};
+		entry_stack = stack.begin + 0xc008;
+		return_port = reserve(1);
+	}
+
+	std::map<uint64_t, CallbackReplayImport> imports;
+	AddressRange stack{};
+	uint64_t entry_stack = 0;
+	uint64_t return_port = 0;
+
+private:
+	static constexpr uint64_t address_limit = UINT64_C(0x800000000000);
+	static uint64_t Align(uint64_t address) { return (address + 0xffff) & ~UINT64_C(0xffff); }
+	uint64_t next = 0x10000;
+};
+
+class CallbackReplayEnvironment final : public FixtureEnvironment {
+public:
+	CallbackReplayEnvironment(const FixtureImageMemory &image, const CallbackReplayLayout &layout)
+		: FixtureEnvironment(image), layout_(layout)
+	{
+		for (uint64_t offset = 0; offset < layout_.stack.size; ++offset)
+			Store(layout_.stack.begin + offset, {8, 0, 0});
+		Store(layout_.entry_stack, Known(64, layout_.return_port));
+		// Seed loader-owned slots separately from the independently reserved module ranges.
+		for (const auto &entry : layout_.imports)
+			Store(entry.first, Known(64, entry.second.target));
+	}
+
+	void SetStackArgument(size_t index, uint64_t value)
+	{
+		Store(layout_.entry_stack + 40 + index * 8, Known(64, value));
+	}
+
+	bool InspectCallStack(uint64_t address, uint16_t width, SourceRuntimeBits &value) const override
+	{
+		return width && width <= 64 && !(width % 8) && layout_.stack.Contains(address, width / 8) &&
+			TryRead(address, width, value);
+	}
+
+	bool InspectImportMapping(uint64_t address, SourceImportMapping &mapping) const override
+	{
+		const auto entry = layout_.imports.find(address);
+		if (entry == layout_.imports.end())
+			return false;
+		mapping = entry->second.image;
+		return true;
+	}
+
+	SourceEffectReply Perform(const SourceEffectRequest &request) override
+	{
+		if (request.reviewed_call)
+			return {};
+		if (!request.has_address)
+			return FixtureEnvironment::Perform(request);
+		const uint16_t width = request.effect->contract.width;
+		if (!width || width > 64 || width % 8)
+			return {};
+		if (layout_.stack.Contains(request.address, width / 8))
+			return FixtureEnvironment::Perform(request);
+		SourceRuntimeBits value;
+		if (request.effect->kind != SourceEffectKind::Load || request.effect->contract.requires_write_access ||
+			!TryRead(request.address, width, value))
+			return {};
+		SourceEffectReply reply;
+		reply.outcome = SourceOutcome::Normal;
+		reply.results.push_back(value);
+		return reply;
+	}
+
+private:
+	const CallbackReplayLayout &layout_;
+};
+
+bool ParseReplayWord(const std::string &text, uint64_t &value)
+{
+	const size_t offset = text.size() > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X') ? 2 : 0;
+	if (text.size() == offset || text.size() - offset > 16 || text.find_first_not_of("0123456789abcdefABCDEF", offset) != std::string::npos)
+		return false;
+	value = std::stoull(text, nullptr, 16);
+	return true;
+}
+
+void PrintReplayValue(const SourceRuntimeBits &value)
+{
+	std::cout << "{\"bits\":" << value.bits << ",\"value\":\"0x" << std::hex << value.value
+		<< "\",\"defined_mask\":\"0x" << value.defined_mask << "\"}" << std::dec;
+}
+
+void PrintReplayValues(const std::vector<SourceRuntimeBits> &values)
+{
+	const char *separator = "";
+	std::cout << '[';
+	for (const auto &value : values) {
+		std::cout << separator;
+		PrintReplayValue(value);
+		separator = ",";
+	}
+	std::cout << ']';
+}
+
+void PrintCallbackReplayEffects(const std::vector<SourceTraceEffect> &effects)
+{
+	const char *separator = "";
+	std::cout << '[';
+	for (const auto &effect : effects) {
+		std::cout << separator << "{\"rva\":" << effect.origin.instruction_rva << ",\"substep\":" << effect.origin.substep
+			<< ",\"kind\":" << static_cast<unsigned>(effect.kind) << ",\"outcome\":" << static_cast<unsigned>(effect.outcome)
+			<< ",\"width\":" << effect.contract.width << ",\"input_token\":" << effect.input_token
+			<< ",\"output_token\":" << effect.output_token << ",\"replay_address\":";
+		if (effect.has_address)
+			std::cout << "\"0x" << std::hex << effect.address << '"' << std::dec;
+		else
+			std::cout << "null";
+		std::cout << ",\"arguments\":";
+		PrintReplayValues(effect.arguments);
+		std::cout << ",\"results\":";
+		PrintReplayValues(effect.results);
+		const auto &callback = effect.callback;
+		if (callback.wrapper && callback.body) {
+			std::cout << ",\"callback\":{\"entry_rva\":" << callback.entry_rva
+				<< ",\"wrapper_call_rva\":" << callback.callee_call_rva
+				<< ",\"wrapper_continuation_rva\":" << callback.callee_continuation_rva << ",\"arguments\":";
+			PrintReplayValues(callback.arguments);
+			std::cout << ",\"result\":";
+			PrintReplayValue(callback.result);
+			std::cout << ",\"wrapper_effects\":";
+			PrintCallbackReplayEffects(callback.wrapper->effects);
+			std::cout << ",\"body_effects\":";
+			PrintCallbackReplayEffects(callback.body->effects);
+			std::cout << '}';
+		}
+		std::cout << '}';
+		separator = ",";
+	}
+	std::cout << ']';
+}
 
 SourceMachineState InitialState(const std::array<uint64_t, 4> &args, uint64_t flags)
 {
@@ -574,6 +771,97 @@ bool PrintSourceProofGraph(const SourceAnalysis &image, const SourceRegionIR &so
 }
 
 } // namespace
+
+int RunCallbackReplay(IArchitecture &architecture, const regionvm::BuildResult &build)
+{
+	try {
+		const auto *caller = dynamic_cast<const PEArchitecture *>(&architecture);
+		SourceImageSnapshot snapshot;
+		ProjectError error;
+		if (!caller || !build.source_analysis || !CaptureSourceImage(architecture, snapshot, error) ||
+			snapshot.input_sha256 != build.source_analysis->input_sha256)
+			throw std::runtime_error("Cannot bind the replay memory to the original caller PE");
+		const FixtureImageMemory memory(*caller, snapshot, *build.source_analysis);
+		const CallbackReplayLayout layout(build);
+
+		std::string line;
+		while (std::getline(std::cin, line)) {
+			std::istringstream row(line);
+			std::string word;
+			uint64_t rva;
+			if (!(row >> word) || !ParseReplayWord(word, rva) || rva > UINT32_MAX) {
+				std::cerr << "Expected a hexadecimal entry RVA followed by hexadecimal Win64 argument words\n";
+				return 2;
+			}
+			const SourceRegionIR *region = nullptr;
+			for (const auto &candidate : *build.source_regions) {
+				for (const auto &entry : candidate.entries) {
+					if (entry.rva != rva)
+						continue;
+					if (region)
+						throw std::runtime_error("The reviewed callback replay entry RVA is ambiguous");
+					region = &candidate;
+				}
+			}
+			if (!region)
+				throw std::runtime_error("The reviewed callback replay RVA is not an admitted source entry");
+
+			CallbackReplayEnvironment environment(memory, layout);
+			SourceExecutionInput input;
+			input.entry_rva = static_cast<uint32_t>(rva);
+			input.image_base = build.source_analysis->preferred_image_base;
+			input.call_bindings = build.interface_bindings.get();
+			input.verified_calls = build.verified_contracts.get();
+			input.call_frames = build.call_frames.get();
+			for (auto &reg : input.state.registers)
+				reg = {64, 0, 0};
+			for (auto &flag : input.state.flags)
+				flag = {1, 0, 0};
+			input.state.rflags_rest = {64, 0, 0};
+			input.state.flags[static_cast<size_t>(SourceFlag::Direction)] = Known(1, 0);
+			input.state.registers[4] = Known(64, layout.entry_stack);
+			const unsigned argument_registers[] = {1, 2, 8, 9};
+			for (size_t index = 0; row >> word; ++index) {
+				uint64_t value;
+				if (!ParseReplayWord(word, value) || (index >= 4 &&
+					!layout.stack.Contains(layout.entry_stack + 40 + (index - 4) * 8, 8))) {
+					std::cerr << "Invalid or out-of-range hexadecimal Win64 argument word\n";
+					return 2;
+				}
+				if (index < 4)
+					input.state.registers[argument_registers[index]] = Known(64, value);
+				else
+					environment.SetStackArgument(index - 4, value);
+			}
+			const auto result = ExecuteSourceRegion(*region, input, environment);
+			if (result.status != SourceExecutionStatus::Returned || result.destination.value != layout.return_port) {
+				std::cerr << std::hex << result.origin.instruction_rva << " Reviewed callback did not return to the replay caller";
+				if (!result.detail.empty())
+					std::cerr << ": " << result.detail;
+				std::cerr << '\n';
+				return 4;
+			}
+			std::cout << "{\"entry_rva\":" << rva << ",\"caller_sha256\":\"" << snapshot.input_sha256 << "\",\"rax\":";
+			PrintReplayValue(result.state.registers[0]);
+			std::cout << ",\"replay_imports\":[";
+			const char *separator = "";
+			for (const auto &entry : layout.imports) {
+				std::cout << separator << "{\"image_sha256\":\"" << entry.second.image.image_sha256
+					<< "\",\"replay_image_base\":\"0x" << std::hex << entry.second.image.image_base
+					<< "\",\"replay_iat_address\":\"0x" << entry.first << "\",\"initial_replay_iat_value\":\"0x"
+					<< entry.second.target << "\"}" << std::dec;
+				separator = ",";
+			}
+			std::cout << "],\"effects\":";
+			PrintCallbackReplayEffects(result.effects);
+			std::cout << "}\n";
+		}
+		return 0;
+	} catch (const std::exception &failure) {
+		std::cerr << failure.what() << '\n';
+		return 4;
+	}
+}
 
 int main(int argc, char **argv)
 {

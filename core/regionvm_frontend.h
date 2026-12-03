@@ -162,6 +162,7 @@ struct SourceImageSnapshot {
 
 struct SourceAnalysis {
 	uint64_t preferred_image_base = 0;
+	uint32_t image_size = 0;
 	std::string input_sha256;
 	std::string map_sha256;
 	std::map<uint32_t, SourceInstruction> instructions;

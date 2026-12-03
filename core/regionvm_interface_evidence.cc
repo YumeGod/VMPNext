@@ -920,6 +920,7 @@ SynchronousCalleeEvidence InspectSynchronousCallee(PEArchitecture &image, const 
 		VerifySourceStructure(regions.front(), ownership).status == SourceVerificationStatus::InvalidStructure ||
 		!ProveSynchronousWrapper(regions.front(), &callback, proof))
 		return {};
+	proof.image_size = source.image_size;
 	proof.source = std::make_shared<SourceRegionIR>(std::move(regions.front()));
 	return proof;
 }

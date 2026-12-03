@@ -305,6 +305,8 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 ## 源语义与外部调用
 
+仓库自带的 `regionvm-source-replay --reviewed <工程> <报告目录> callback` 可以直接回放已支持的普通整数同步回调。标准输入每行写十六进制公开入口 RVA 和参数。对同一原 C 工程输入 `1008`，主仓 Debug 工具返回 28，并记录回调入参 11、回调返回 23、包装函数返回 26。JSON 另列回放用的模块基址、导入槽和值、共享栈上的读写。该入口只读取原工程，报告状态为 `analyzed`。结果见 `tmp/regionvm/win64-callback-source-dev-01/cli/trace.json`。
+
 固定栈帧上的一类 C `__finally` 已能在源回放中执行。对原 DLL 的 `NeedsCleanup`，输入 4 走正常路径，只在 `0x10c7` 执行一次清理，原生与源回放均返回 64。输入 0 先除零，再在 `0x11dd` 执行一次清理，进入外层 catch，两者均返回 144。此实现支持一层局部清理、外层恒定 catch，以及可核对的 32 位固定栈槽写入。依赖 `AbnormalTermination` 的分支、跨帧清理和清理期间的二次故障仍待建模。主仓 Debug 返回值和带原指令地址的轨迹见 `tmp/regionvm/local-c-finally-source-dev-01/`。
 
 普通 C 包装函数的一次同步回调可通过原始 DLL、两份 PDB、实际调用指令与返回续点绑定。主仓实跑中，回调收到 11、返回 23，包装函数返回 26，外层返回 28，与直接调用原 DLL 一致。源参考 API 的显式环境核验回放映像身份，内层调用和返回通过共享内存实际写入和读取返回槽；缺失或错位的映射会被拒绝。内层写故障保留在子轨迹，外层报告未建模。此路径当前限已证明的一次同步整数回调。严格产品请求报 `backend-not-ready` 并保全旧输出。主仓记录见 `tmp/regionvm/win64-callback-source-dev-01/`。

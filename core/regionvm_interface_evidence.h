@@ -39,6 +39,7 @@ struct SRetCalleeEvidence {
 
 struct SynchronousCalleeEvidence {
 	std::shared_ptr<const SourceRegionIR> source;
+	uint32_t image_size = 0;
 	uint32_t call_rva = 0;
 	uint32_t continuation_rva = 0;
 	uint32_t effect = uint32_t(-1);

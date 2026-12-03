@@ -181,7 +181,8 @@
         "tmp/regionvm/win64-aggregate-debug-source-01/native-reference.log",
         "tmp/regionvm/win64-aggregate-debug-source-01/xmm/result.json",
         "tmp/regionvm/win64-callback-source-dev-01/strict-result.json",
-        "tmp/regionvm/win64-callback-source-dev-01/reference-main.log"
+        "tmp/regionvm/win64-callback-source-dev-01/reference-main.log",
+        "tmp/regionvm/win64-callback-source-dev-01/cli/trace.json"
       ],
       "product_evidence": []
     },
