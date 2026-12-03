@@ -7,7 +7,7 @@
 | 阶段 | 状态 | 可核对结果与剩余条件 |
 | --- | --- | --- |
 | M0.1 基线环境 | Completed | 最初 Release x64 基线提交 `daa98b7`。依用户更新另以 Debug x64、指定的本地 INI 和同一基线源代码复跑。两配置分别记账。 |
-| M0.2 旧产品基线 | In Progress | 经普通 CLI 生成 Virtualization、Ultra、Mutation 对照。核对共同输入、执行结果、SDK 配置与公开样本。 |
+| M0.2 旧产品基线 | Completed | Debug x64 同一原生 PE、四种公开业务、23 个用例。注册配置 N/V/U/M 均逐例验证；未注册拒绝、未知超时、未执行分别留档。六份旧后端 PE 的实际构造和普通 CLI 产物散列一致。 |
 | M0.3 独立协议 | Pending | 依赖 M0.2 的有效对照。主 B 选择、独立判卷、隐藏样本承诺均待核实。 |
 | M1.1–M1.3 配置与入口 | Pending | 依赖 M0.1、M0.2。XML 往返、按来源选择、拒绝事务和 Lua 生命周期待测。 |
 | M2.1–M2.3 源语义 | Pending | 依赖 M1。所有权、提升、外调与回调绑定待验证。 |
@@ -51,6 +51,12 @@
 独立基线检出执行最后一条命令时另传入原仓库的 `-LibffiDirectory`。本地配置在位的 Debug Test 用时 104.642 秒，退出 0，核心 65/65、运行时 23/23、CLI 5/5。适用范围与下文的 GTest 限制相同。核过 Debug CRT 导入及本地配置文件一致性。该检出的 CLI SHA-256 为 `8370274f8268cf58a8b83023c48d4fec102536061e41ccc463359013b1d24bac`。同一基线源代码在另一独立检出生成的 Debug CLI 为 `a06917bd7ecbc7d4c0db1ed10d48f3c3754e7f51b613e03a11cc94106303acbc`；M0.2 的注册与未注册对照均使用后一份实际文件。两套证据分别绑定自己的工具。
 
 在主仓库单独执行 Debug Core 和默认 Console 部署，均退出 0，Console 对应的本地运行目录为 `tmp/regionvm/m0-debug-main-deploy/`。构建前后的源 INI 按字节比对一致。初始检查之后，Git 显示此跟踪文件相对基线已有修改；它保留在用户工作树，未纳入本次提交。
+
+## M0.2 旧产品行为与公开工程集
+
+当前 Debug 配置下，原生及三个用户配置的产品各 23/23 项通过，每项三次。逐例核对输出、退出码、适用的内存效果和真实读取现场。编译器运行中观察到未注册配置每次创建一个 Classic，用户指定的注册配置每次创建十个 Advanced。对未注册环境，完整运行观察到的业务用例通过数为 0；逐样本保留了系统拒绝、无通知超时和未运行结果。构建时间、进程运行时间和大小随对应 PE 记录。[Debug 实测与复跑](evidence/m0/legacy-baseline-debug.md) · [公开工程开发集](../../tests/regionvm/baseline/README.md) · [先前 Release 实测](evidence/m0/legacy-baseline.md)
+
+Debug 构建入口提交为 `f870a19`。M0.1 的 Debug 三份报告与日志位于 `tmp/regionvm/20261203T114219Z-m0.1-windows-debug-x64-dd40a83/`。M0.2 的 Debug 制品及三份报告位于 `tmp/regionvm/m02-legacy-debug-01/`，逐制品构造观察在 `tmp/regionvm/m02-debug-construction/`，停止重复启动的独立复验在 `tmp/regionvm/m02-debug-startup-stop-check/`。主代理复核的配置、实际类构造、输出散列与原始业务对照，均以同次输入和相应制品匹配；编译期创建的 VM 实例数不代表每个业务用例运行时命中了全部实例。
 
 ## M0.1 的 Release x64 基线
 

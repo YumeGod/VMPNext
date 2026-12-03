@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "dependencies": [
+    {
+      "name": "Microsoft Console Debugger",
+      "role": "compiler-side M0.2 VM construction observation",
+      "version": "10.0.29680.1004",
+      "package_version": "1.2611.4001.0",
+      "distribution": "https://windbg.download.prss.microsoft.com/dbazure/prod/1-2611-4001-0/windbg.msixbundle",
+      "nested_package": "windbg_win-x64.msix",
+      "build_options": "Upstream signed Windows x64 binaries",
+      "publisher": "Microsoft Corporation",
+      "files": [
+        {
+          "member": "amd64/cdb.exe",
+          "bytes": 177976,
+          "sha256": "7eae4369bfbcc39fb50bc3918b8073e9509d53aba3294071c1b084fe4fcab4f2"
+        },
+        {
+          "member": "amd64/dbgcore.dll",
+          "bytes": 300896,
+          "sha256": "2bdedb230042595619cab6e6200c35dfcbcc4577745f3bea0d6810c43bb28f1e"
+        },
+        {
+          "member": "amd64/dbgeng.dll",
+          "bytes": 11405112,
+          "sha256": "dba5a33c0b63f99e6ac871e31d247253376c4c548062c13cb7e85670a03c9b66"
+        },
+        {
+          "member": "amd64/dbghelp.dll",
+          "bytes": 702264,
+          "sha256": "6bac88114a904d6f41bdbf32948d205ff22c4437a4e35a8e1110b89b58c04556"
+        },
+        {
+          "member": "amd64/dbgmodel.dll",
+          "bytes": 1214304,
+          "sha256": "c04678a5e0245a47cdb3315e46d21fe950aaa7a09e38e88a42ae3c5a184ea4d2"
+        },
+        {
+          "member": "amd64/EngHost.exe",
+          "bytes": 42808,
+          "sha256": "cc858663c98d80b7b4be22256765b3b59ab835b9398b20a8f45d163bb0785bb0"
+        },
+        {
+          "member": "amd64/msdia140.dll",
+          "bytes": 2700640,
+          "sha256": "c2a4def0c7dc23fbb16b7915c0fbb556b4b4f0a5f83f801bb2c1e170f9dad7b2"
+        },
+        {
+          "member": "amd64/symsrv.dll",
+          "bytes": 2017120,
+          "sha256": "0ee2c5b6c74c9fcbecc6df52dd94c5b80bc6ebf0f37c10e34cbe4ffdd7d13844"
+        }
+      ]
+    }
+  ]
+}

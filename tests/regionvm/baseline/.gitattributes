@@ -1,0 +1,3 @@
+native.cpp text eol=lf
+cases.json text eol=lf
+run_baseline.py text eol=lf
