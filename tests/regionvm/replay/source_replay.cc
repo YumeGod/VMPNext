@@ -306,6 +306,85 @@ void PrintLeafFrames(const SourceRegionIR &source)
 	}
 }
 
+void PrintProofState(const SourceState &state)
+{
+	for (const auto id : state.registers)
+		std::cout << ' ' << id.index;
+	std::cout << ' ' << state.flags[static_cast<size_t>(SourceFlag::Zero)].index << ' ' << state.token.index;
+}
+
+// This is the checked source graph, including its phi bindings and memory
+// outcomes. The proof consumes these records separately from the native bytes.
+bool PrintSourceProofGraph(const SourceAnalysis &image, const SourceRegionIR &source)
+{
+	if (source.entries.size() != 1)
+		return false;
+	const auto &entry = source.entries.front();
+	const auto span = std::find_if(image.function_ranges.begin(), image.function_ranges.end(),
+		[&entry](const SourceFunctionRange &row) { return row.begin_rva == entry.rva; });
+	if (span == image.function_ranges.end() || image.input_sha256.empty() || image.map_sha256.empty())
+		return false;
+	std::cout << "source-proof-v1 " << image.input_sha256 << ' ' << image.map_sha256 << ' ' << image.preferred_image_base << '\n';
+	std::cout << "range " << span->begin_rva << ' ' << span->end_rva << ' ' << span->record_rva << ' '
+		<< span->unwind_rva << ' ' << static_cast<unsigned>(span->unwind_flags) << '\n';
+	std::cout << "entry " << entry.rva << ' ' << entry.edge.index;
+	PrintProofState(entry.state);
+	std::cout << '\n';
+	for (const auto &block : source.blocks) {
+		const auto &instruction = image.instructions.at(block.origin.instruction_rva);
+		std::cout << "block " << block.id.index << ' ' << instruction.rva << ' ' << instruction.file_offset << ' ' << std::hex;
+		for (uint8_t byte : instruction.bytes)
+			std::cout << std::setw(2) << std::setfill('0') << static_cast<unsigned>(byte);
+		std::cout << std::dec;
+		PrintProofState(block.input);
+		PrintProofState(block.output);
+		std::cout << '\n';
+		for (const auto &phi : block.phis) {
+			for (const auto &incoming : phi.incoming)
+				std::cout << "phi " << block.id.index << ' ' << phi.value.index << ' ' << incoming.edge.index << ' '
+					<< incoming.value.index << '\n';
+		}
+	}
+	for (size_t index = 0; index < source.values.size(); ++index) {
+		const auto &node = source.values[index];
+		std::cout << "value " << index << ' ' << static_cast<unsigned>(node.operation) << ' ' << node.bits << ' '
+			<< node.immediate << ' ' << node.point.block.index << ' ' << node.point.position;
+		for (const auto operand : node.operands)
+			std::cout << ' ' << operand.index;
+		std::cout << '\n';
+	}
+	for (const auto &effect : source.effects) {
+		const auto &contract = effect.contract;
+		std::cout << "effect " << effect.id.index << ' ' << effect.point.block.index << ' ' << effect.point.position << ' '
+			<< effect.origin.instruction_rva << ' ' << static_cast<unsigned>(effect.kind) << ' ' << contract.width << ' '
+			<< contract.required_alignment << ' ' << static_cast<unsigned>(contract.order) << ' ' << contract.reads_memory << ' '
+			<< contract.writes_memory << ' ' << contract.requires_write_access << ' ' << contract.may_fault << ' '
+			<< static_cast<unsigned>(contract.fault) << ' ' << effect.address.index << ' ' << effect.input_token.index;
+		for (const auto argument : effect.arguments)
+			std::cout << ' ' << argument.index;
+		std::cout << '\n';
+		for (const auto &outcome : effect.outcomes) {
+			std::cout << "outcome " << effect.id.index << ' ' << static_cast<unsigned>(outcome.kind) << ' '
+				<< outcome.condition.index << ' ' << outcome.token.index << ' ' << outcome.edge.index;
+			for (const auto value : outcome.results)
+				std::cout << ' ' << value.index;
+			std::cout << '\n';
+		}
+	}
+	for (const auto &edge : source.edges) {
+		std::cout << "edge " << edge.id.index << ' ' << edge.from.block.index << ' ' << edge.from.position << ' '
+			<< edge.to.block.index << ' ' << edge.to.exit.index << ' ' << edge.to.position << ' '
+			<< static_cast<unsigned>(edge.role) << ' ' << edge.guard.index << ' ' << edge.effect.index << '\n';
+	}
+	for (size_t index = 0; index < source.exits.size(); ++index) {
+		const auto &exit = source.exits[index];
+		std::cout << "exit " << index << ' ' << static_cast<unsigned>(exit.kind) << ' ' << exit.destination.index;
+		PrintProofState(exit.state);
+		std::cout << '\n';
+	}
+	return true;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -313,11 +392,12 @@ int main(int argc, char **argv)
 	if (argc > 1 && std::string(argv[1]) == "--reviewed")
 		return RunAbiReplay(argc, argv);
 	const bool describe_returns = argc > 1 && std::string(argv[1]) == "--describe-returns";
+	const bool describe_graph = argc > 1 && std::string(argv[1]) == "--describe-source-graph";
 	const bool private_replay_fixed = argc > 1 && std::string(argv[1]) == "--private-object";
 	const bool private_replay = private_replay_fixed || (argc > 1 && std::string(argv[1]) == "--private-object-fresh");
 	const bool predication_enabled = argc > 1 && std::string(argv[1]) == "--predication-enabled";
 	const bool predication_replay = predication_enabled || (argc > 1 && std::string(argv[1]) == "--predication-disabled");
-	const int input_index = describe_returns || private_replay || predication_replay ? 2 : 1;
+	const int input_index = describe_returns || describe_graph || private_replay || predication_replay ? 2 : 1;
 	PEFile image;
 	if (argc < input_index + 2 || image.Open(argv[input_index], foRead) != osSuccess || !image.arch_pe())
 		return 2;
@@ -354,6 +434,13 @@ int main(int argc, char **argv)
 	if (describe_returns) {
 		PrintPrivateReturns(regions.front());
 		PrintLeafFrames(regions.front());
+		return 0;
+	}
+	if (describe_graph) {
+		if (verification.status != SourceVerificationStatus::VerifiedStructure || !PrintSourceProofGraph(source, regions.front())) {
+			std::cerr << "The proof requires one checked source function with original range and identities\n";
+			return 3;
+		}
 		return 0;
 	}
 	if (private_replay)

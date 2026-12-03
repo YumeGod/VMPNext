@@ -17,6 +17,7 @@
     <PredicationCompare>$(RepositoryRoot)tests\regionvm\replay\verify_predication.py</PredicationCompare>
     <ReferenceExecutable>$(RepositoryRoot)bin\64\Debug\regionvm-source-replay.exe</ReferenceExecutable>
     <NativeManifest>$(RegionVMFixtureOutput)\native-effects\native-effects-manifest.json</NativeManifest>
+    <BusinessManifest>$(RegionVMFixtureOutput)\business\native-business-manifest.json</BusinessManifest>
     <OwnershipManifest>$(RegionVMFixtureOutput)\source-ownership\source-ownership-manifest.json</OwnershipManifest>
     <OwnershipImage>$(RegionVMFixtureOutput)\source-ownership\source-ownership.dll</OwnershipImage>
     <ProofCompare>$(RepositoryRoot)tests\regionvm\replay\verify_obligations.py</ProofCompare>
@@ -62,7 +63,7 @@
     <Error Condition="!Exists('$(RegionVMSolver)')" Text="Set RegionVMSolver to the z3.exe from tools/regionvm/dependencies.lock.json." />
     <Exec Command="&quot;$(ReferenceExecutable)&quot; --describe-returns &quot;$(OwnershipImage)&quot; M2Entry M2Alternate M2PrivateHelper &gt; &quot;$(RegionVMFixtureOutput)\reference\private-returns.txt&quot;"
           WorkingDirectory="$(RepositoryRoot)" />
-    <Exec Command="&quot;$(PythonExe)&quot; &quot;$(ProofCompare)&quot; --solver &quot;$(RegionVMSolver)&quot; --ownership &quot;$(OwnershipManifest)&quot; --effects &quot;$(NativeManifest)&quot; --control &quot;$(RegionVMFixtureOutput)\reference\private-returns.txt&quot; --trace &quot;$(RegionVMFixtureOutput)\reference\reference-trace.log&quot; --output &quot;$(RegionVMFixtureOutput)\proof&quot;"
+    <Exec Command="&quot;$(PythonExe)&quot; &quot;$(ProofCompare)&quot; --solver &quot;$(RegionVMSolver)&quot; --ownership &quot;$(OwnershipManifest)&quot; --effects &quot;$(NativeManifest)&quot; --control &quot;$(RegionVMFixtureOutput)\reference\private-returns.txt&quot; --trace &quot;$(RegionVMFixtureOutput)\reference\reference-trace.log&quot; --business &quot;$(BusinessManifest)&quot; --replay &quot;$(ReferenceExecutable)&quot; --output &quot;$(RegionVMFixtureOutput)\proof&quot;"
           WorkingDirectory="$(RepositoryRoot)" />
   </Target>
   <Target Name="Test" DependsOnTargets="Build;ReplayMutations">

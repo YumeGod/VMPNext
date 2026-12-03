@@ -9,6 +9,8 @@ import subprocess
 from functools import reduce
 from pathlib import Path
 
+import recursion_obligations
+
 
 HERE = Path(__file__).resolve().parent
 SOLVER_OPTIONS = {"smt_random_seed": 0, "sat_random_seed": 0, "timeout_ms": 10000}
@@ -244,7 +246,11 @@ def main():
     parser.add_argument("--control", type=Path, required=True)
     parser.add_argument("--trace", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--business", type=Path, help="The current ordinary business fixture manifest.")
+    parser.add_argument("--replay", type=Path, help="The current source-reference executable.")
     args = parser.parse_args()
+    if bool(args.business) != bool(args.replay):
+        parser.error("--business and --replay are required together")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     lock_path = HERE.parents[2] / "tools" / "regionvm" / "dependencies.lock.json"
@@ -254,8 +260,17 @@ def main():
     ownership = json.loads(args.ownership.read_bytes())
     effects = json.loads(args.effects.read_bytes())
     checks = [*templates(), *fixture_bound(ownership, effects, args.control, args.trace)]
+    first_recursive = len(checks)
+    if args.business:
+        recursive_checks, recursive_identity, native_instructions = recursion_obligations.prepare(
+            Obligation, args.business.resolve(), args.replay.resolve(), output)
+        checks.extend(recursive_checks)
     rows = [solve(item, binary, SOLVER_OPTIONS, output) for item in checks]
     matches = all(row["expected"] == row["result"] for row in rows)
+    recursive = {"status": "not_run", "reason": "original-recursive-business-inputs-absent"}
+    if args.business:
+        recursive = recursion_obligations.record(output, recursive_identity, native_instructions, rows[first_recursive:])
+        matches = matches and recursive["status"] == "pass"
     report = {"profile": "Debug x64", "scope": "source-templates-and-fixture-control", "solver": version,
               "solver_sha256": digest(binary), "solver_package_sha256": lock["archive_sha256"],
               "dependency_lock_sha256": digest(lock_path),
@@ -265,13 +280,16 @@ def main():
               "qualification": {
                   "private_return_guard_domain": "The saved RVA is assumed to equal an independently observed caller continuation.",
                   "leaf_frame_domain": "A true selected leaf uses one accessible qword continuation slot, preserves the source stack between push and read, and uses a 64-bit load base.",
-                  "still_unproved": ["Frame preservation through arbitrary nested calls", "Loaded-base translation outside the leaf-frame domain",
+                  "still_unproved": ["Frame preservation for other nested call shapes", "Loaded-base translation outside the proved frame domains",
                                      "Inductive preservation across arbitrary source and candidate loop iterations",
                                      "Whole-region source-to-candidate equivalence"]
               },
-              "proof": rows, "matches": matches}
+              "recursion": recursive, "proof": rows, "matches": matches}
     (output / "proof.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"RegionVM source obligations {sum(row['expected'] == row['result'] for row in rows)}/{len(rows)}")
+    if args.business:
+        print(f"RegionVM original recursion {recursive['status']}, {recursive['obligations']} obligations, "
+              f"{recursive['concrete_counterexamples']} concrete counterexamples")
     return int(not matches)
 
 
