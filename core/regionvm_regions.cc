@@ -88,6 +88,7 @@ private:
 	bool AddExplicitEntries();
 	bool AddMetadataEntries();
 	bool ClassifyEdges();
+	bool ClaimCleanup(const LocalSourceCatch &witness, const std::string &region);
 	void FindCycles();
 	void AddEntry(uint32_t rva, const SourceRoot *root, const uint32_t *outside);
 	bool IsOwnedTableSlot(const SourceRoot &root, const OwnedSourceInstruction &target) const;
@@ -167,7 +168,7 @@ bool OwnershipBuilder::CheckExceptionPath(const SelectedMember &member, const So
 			return Fail("unmodeled-source-exception-metadata", "The selected path reaches a Win64 function with unmodeled exception metadata",
 				rva, &member, &handler.unwind_rva);
 		for (const auto &scope : handler.scopes) {
-			if (&handler == local && rva == scope.handler_rva)
+			if (&handler == local && scope.kind != SourceExceptionScopeKind::Finally && rva == scope.handler_rva)
 				continue;
 			if (rva == scope.filter_rva || rva == scope.handler_rva)
 				return Fail("unmodeled-source-exception-transfer", "The selected path reaches an original MSVC C filter or handler entry",
@@ -178,8 +179,8 @@ bool OwnershipBuilder::CheckExceptionPath(const SelectedMember &member, const So
 				continue;
 			const char *detail = "The selected instruction is covered by an original MSVC C exception scope";
 			if (exceptions_ == SourceExceptionMode::LocalReplay) {
-				if (handler.scopes.size() != 1 || scope.kind == SourceExceptionScopeKind::Finally)
-					detail = "Local C exception replay requires one catch and no pending cleanup";
+				if (handler.scopes.size() > 1 || scope.kind == SourceExceptionScopeKind::Finally)
+					detail = "The pending C cleanup lacks a proved exceptional fixed-frame body";
 				else if (!scope.constant_accept)
 					detail = "The original C filter does not have a proved constant execute-handler result";
 				else
@@ -239,7 +240,8 @@ bool OwnershipBuilder::ClaimFrom(const SelectedMember &member, uint32_t entry_rv
 			}
 		}
 	}
-	const auto *local_scope = local ? &local->scopes.front() : nullptr;
+	const auto *local_scope = local ? &local->scopes.back() : nullptr;
+	const auto *cleanup = local && local->scopes.size() == 2 ? &local->scopes.front() : nullptr;
 	const SourceControlEdge *cross_frame = nullptr;
 	bool reached_scope = false;
 	std::deque<uint32_t> pending{entry_rva};
@@ -259,7 +261,10 @@ bool OwnershipBuilder::ClaimFrom(const SelectedMember &member, uint32_t entry_rv
 			return false;
 		if (local_scope && rva >= local_scope->begin_rva && rva < local_scope->end_rva) {
 			reached_scope = true;
-			const LocalSourceCatch witness{member.rva, local_scope->handler_rva, local_scope->record_rva, local->fixed_frame_bytes};
+			const uint32_t first_cleanup = cleanup && rva >= cleanup->begin_rva && rva < cleanup->end_rva ?
+				cleanup->cleanup_copies.front().exceptional_rva : 0;
+			const LocalSourceCatch witness{member.rva, local_scope->handler_rva, local_scope->record_rva,
+				local->fixed_frame_bytes, first_cleanup};
 			plan_.local_catches.emplace(rva, witness);
 			pending.push_back(local_scope->handler_rva);
 		}
@@ -509,6 +514,31 @@ void OwnershipBuilder::FindCycles()
 	}
 }
 
+bool OwnershipBuilder::ClaimCleanup(const LocalSourceCatch &witness, const std::string &region)
+{
+	const auto handler = std::find_if(source_.exception_handlers.begin(), source_.exception_handlers.end(),
+		[&](const SourceExceptionHandler &item) { return item.function_begin_rva == witness.function_rva; });
+	if (handler == source_.exception_handlers.end() || handler->scopes.size() != 2)
+		return true;
+	const auto &scope = handler->scopes.front();
+	for (size_t i = 0; i < scope.cleanup_copies.size(); ++i) {
+		const auto &copy = scope.cleanup_copies[i];
+		const bool last = i + 1 == scope.cleanup_copies.size();
+		const auto *normal = FindOwner(copy.normal_rva);
+		if (FindOwner(copy.exceptional_rva) || !IsVerifiedEntry(source_, copy.exceptional_rva))
+			return Fail("unmodeled-source-exception-cleanup", "The original C cleanup copies do not have exclusive ownership in the local frame",
+				copy.exceptional_rva, nullptr, &scope.record_rva);
+		plan_.instructions.emplace(copy.exceptional_rva, OwnedSourceInstruction{region, {witness.function_rva}});
+		const uint32_t next = last ? witness.handler_rva : scope.cleanup_copies[i + 1].exceptional_rva;
+		plan_.local_cleanups.emplace(copy.exceptional_rva,
+			LocalSourceCleanup{scope.record_rva, next, copy.frame_offset, copy.value, true, last});
+		if (normal && normal->region_id == region)
+			plan_.local_cleanups.emplace(copy.normal_rva,
+				LocalSourceCleanup{scope.record_rva, 0, copy.frame_offset, copy.value, false, last});
+	}
+	return true;
+}
+
 bool OwnershipBuilder::Build()
 {
 	for (const SelectedMember &member : selection_.members) {
@@ -550,6 +580,8 @@ bool OwnershipBuilder::Build()
 				return Fail("unmodeled-source-exception-frame", "Local C exception replay cannot enter through a different selected frame",
 					edge.source.from_rva, nullptr, &witness.function_rva);
 		}
+		if (!ClaimCleanup(witness, region))
+			return false;
 	}
 	for (auto &entry : public_entries_)
 		plan_.public_entries.push_back(std::move(entry.second));

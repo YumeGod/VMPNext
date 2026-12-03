@@ -103,6 +103,7 @@ private:
 	std::vector<ActiveFrame> frames_;
 	uint64_t effect_token_ = 0;
 	bool external_fault_ = false;
+	SourceCaughtFault pending_local_catch_;
 	SourceExecutionResult result_;
 };
 
@@ -647,6 +648,18 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 
 void Execution::ObserveTransition(const SourceEdge &edge)
 {
+	if (edge.role == SourceEdgeRole::CleanupContinuation) {
+		const auto &block = region_.blocks.at(edge.from.block.index);
+		const auto &cleanup = region_.local_cleanups.at(block.origin.instruction_rva);
+		const auto &target = region_.blocks.at(edge.to.block.index);
+		Require(pending_local_catch_.handler_rva && cleanup.exceptional && cleanup.next_rva == target.origin.instruction_rva,
+			"An exceptional C cleanup ran outside its original dispatch sequence");
+		if (cleanup.last) {
+			Require(cleanup.next_rva == pending_local_catch_.handler_rva, "An exceptional C cleanup ends outside its enclosing handler");
+			result_.caught_faults.push_back(pending_local_catch_);
+			pending_local_catch_ = {};
+		}
+	}
 	if (edge.role != SourceEdgeRole::PrivateCall && edge.role != SourceEdgeRole::PrivateReturn)
 		return;
 	const auto &from = region_.blocks.at(edge.from.block.index);
@@ -747,6 +760,11 @@ SourceEdgeId Execution::Perform(const SourceEffect &effect, const SourceBlock &b
 	trace.arguments = std::move(request.arguments);
 	trace.results = std::move(outputs);
 	trace.memory_fault = reply.memory_fault;
+	const auto cleanup = region_.local_cleanups.find(effect.origin.instruction_rva);
+	if (cleanup != region_.local_cleanups.end()) {
+		trace.cleanup_scope_rva = cleanup->second.scope_rva;
+		trace.exceptional_cleanup = cleanup->second.exceptional;
+	}
 	result_.effects.push_back(std::move(trace));
 	const auto &selected = region_.edges.at(outcome->edge.index);
 	Require(selected.effect == effect.id && selected.from.block == block.id,
@@ -764,7 +782,8 @@ void Execution::EnterLocalCatch(const SourceEffect &effect, const SourceEdge &ed
 		"Local C exception replay cannot unwind an active call frame", SourceExecutionStatus::Unmodeled);
 	const auto &block = region_.blocks.at(effect.point.block.index);
 	const auto &target = region_.blocks.at(edge.to.block.index);
-	Require(witness.handler_rva == target.origin.instruction_rva && !target.origin.substep &&
+	const uint32_t target_rva = witness.first_cleanup_rva ? witness.first_cleanup_rva : witness.handler_rva;
+	Require(target_rva == target.origin.instruction_rva && !target.origin.substep && !pending_local_catch_.handler_rva &&
 		transfer.state.registers[4] == block.input.registers[4] && Read(transfer.state.token).token == effect_token_,
 		"Local C exception transfer disagrees with the original handler, stack pointer or effect token");
 	const auto &entry_stack = frames_.front().stack;
@@ -772,8 +791,14 @@ void Execution::EnterLocalCatch(const SourceEffect &effect, const SourceEdge &ed
 	Require(witness.frame_bytes && entry_stack.defined_mask == WidthMask(64) && current_stack.defined_mask == WidthMask(64) &&
 		entry_stack.value >= witness.frame_bytes && current_stack.value == entry_stack.value - witness.frame_bytes,
 		"The faulting source stack pointer does not match the proved fixed Win64 frame", SourceExecutionStatus::Unmodeled);
-	result_.caught_faults.push_back({effect.origin, witness.handler_rva, witness.scope_rva, effect.contract.fault,
-		result_.effects.back().memory_fault});
+	const SourceCaughtFault caught{effect.origin, witness.handler_rva, witness.scope_rva, effect.contract.fault,
+		result_.effects.back().memory_fault};
+	if (witness.first_cleanup_rva) {
+		Require(transfer.state.registers[5] == block.input.registers[4], "A C cleanup lacks its original establisher frame binding");
+		pending_local_catch_ = caught;
+	} else {
+		result_.caught_faults.push_back(caught);
+	}
 }
 
 SourceEdgeId Execution::Step(const SourceBlock &block, SourceEdgeId incoming)
@@ -819,6 +844,8 @@ SourceEdgeId Execution::Step(const SourceBlock &block, SourceEdgeId incoming)
 			if (edge.role == SourceEdgeRole::Fault) {
 				result_.fault = effect->contract.fault;
 				result_.memory_fault = result_.effects.back().memory_fault;
+				Require(!pending_local_catch_.handler_rva, "A second fault during exceptional C cleanup has no admitted continuation",
+					SourceExecutionStatus::Unmodeled);
 				return selected;
 			}
 			Require(edge.role == SourceEdgeRole::EffectNormal && edge.to.block == block.id &&

@@ -805,7 +805,7 @@ public:
 		for (const auto &handler : analysis_.exception_handlers) {
 			if (handler.fixed_frame_bytes && std::any_of(selection.members.begin(), selection.members.end(),
 				[&](const SelectedMember &member) { return member.rva == handler.function_begin_rva; }))
-				pending_.insert(handler.scopes.front().handler_rva);
+				pending_.insert(handler.scopes.back().handler_rva);
 		}
 	}
 
@@ -1020,6 +1020,14 @@ bool NoRelocations(const std::set<uint32_t> &slots, uint32_t begin, uint64_t end
 	return slot == slots.end() || *slot >= end;
 }
 
+bool HasRbpSaveUnwind(const ImageView &image, const SourceFunctionRange &range, uint8_t push_end)
+{
+	const auto unwind = image.Backing(range.unwind_rva);
+	return !range.unwind_flags && unwind.available >= 8 && image.Byte(unwind.offset) == 1 &&
+		image.Byte(unwind.offset + 1) == push_end && image.Byte(unwind.offset + 2) == 1 && !image.Byte(unwind.offset + 3) &&
+		image.Byte(unwind.offset + 4) == push_end && image.Byte(unwind.offset + 5) == ((regEBP << 4) | UWOP_PUSH_NONVOL);
+}
+
 bool IsConstantAcceptFilter(const ImageView &image, const SourceFunctionRange &range,
 	const std::set<uint32_t> &slots)
 {
@@ -1028,14 +1036,8 @@ bool IsConstantAcceptFilter(const ImageView &image, const SourceFunctionRange &r
 	static constexpr uint8_t framed[] = {0x40, 0x55, 0x48, 0x8b, 0xea, 0xb8, 1, 0, 0, 0, 0x5d, 0xc3};
 	const auto size = range.end_rva - range.begin_rva;
 	const auto code = image.Backing(range.begin_rva);
-	if (range.unwind_flags || size < sizeof(framed) || size > sizeof(framed) + 15 || code.available < size ||
+	if (!HasRbpSaveUnwind(image, range, 2) || size < sizeof(framed) || size > sizeof(framed) + 15 || code.available < size ||
 		!NoRelocations(slots, range.begin_rva, range.end_rva))
-		return false;
-	const auto unwind = image.Backing(range.unwind_rva);
-	const unsigned rbp = 5;
-	if (unwind.available < 8 || image.Byte(unwind.offset) != 1 || image.Byte(unwind.offset + 1) != 2 ||
-		image.Byte(unwind.offset + 2) != 1 || image.Byte(unwind.offset + 3) || image.Byte(unwind.offset + 4) != 2 ||
-		image.Byte(unwind.offset + 5) != ((rbp << 4) | UWOP_PUSH_NONVOL))
 		return false;
 	for (uint32_t i = 0; i < size; ++i) {
 		if (image.Byte(code.offset + i) != (i < sizeof(framed) ? framed[i] : 0xcc))
@@ -1044,19 +1046,144 @@ bool IsConstantAcceptFilter(const ImageView &image, const SourceFunctionRange &r
 	return true;
 }
 
+const SourceFunctionRange *SourceFunctionAt(const SourceAnalysis &analysis, uint32_t rva)
+{
+	const auto range = std::lower_bound(analysis.function_ranges.begin(), analysis.function_ranges.end(), rva,
+		[](const SourceFunctionRange &item, uint32_t target) { return item.begin_rva < target; });
+	return range != analysis.function_ranges.end() && range->begin_rva == rva ? &*range : nullptr;
+}
+
+const SourceInstruction *NextSourceInstruction(const SourceAnalysis &analysis, uint32_t &rva, uint32_t end)
+{
+	const auto row = analysis.instructions.find(rva);
+	if (rva >= end || row == analysis.instructions.end() || row->second.bytes.empty() || row->second.bytes.size() > end - rva)
+		return nullptr;
+	rva += static_cast<uint32_t>(row->second.bytes.size());
+	return &row->second;
+}
+
+bool IsFrameRegister(const SourceOperand &operand, uint8_t reg)
+{
+	return operand.native_kind == otRegistr && operand.width == 64 && operand.reg == reg;
+}
+
+uint64_t CleanupFrameOffset(const SourceOperand &operand)
+{
+	return operand.native_kind & otValue ? operand.value : 0;
+}
+
+bool IsFrameCleanupStore(const SourceInstruction &instruction, uint8_t base, uint32_t frame_bytes)
+{
+	const auto &address = instruction.operands[0];
+	const auto &value = instruction.operands[1];
+	const auto kind = address.native_kind & ~otValue;
+	const bool single_register = (kind == (otMemory | otBaseRegistr) && address.base_reg == base) ||
+		(kind == (otMemory | otRegistr) && address.reg == base && !address.scale_shift);
+	return instruction.opcode == cmMov && instruction.segment != segFS && instruction.segment != segGS &&
+		single_register &&
+		address.address_width == 64 && address.width == 32 && !address.has_relocation && CleanupFrameOffset(address) <= frame_bytes - 4 &&
+		value.native_kind == otValue && !value.has_relocation;
+}
+
+bool ReadFrameCleanup(const ImageView &image, const SourceAnalysis &analysis, const std::set<uint32_t> &slots,
+	SourceExceptionScope &cleanup, const SourceExceptionScope &catch_scope, uint32_t frame_bytes)
+{
+	const auto *range = SourceFunctionAt(analysis, cleanup.handler_rva);
+	if (!range || !NoRelocations(slots, range->begin_rva, range->end_rva))
+		return false;
+	uint32_t exceptional = range->begin_rva;
+	const auto *push = NextSourceInstruction(analysis, exceptional, range->end_rva);
+	if (!push || push->opcode != cmPush || !IsFrameRegister(push->operands[0], regEBP) ||
+		!HasRbpSaveUnwind(image, *range, static_cast<uint8_t>(push->bytes.size())))
+		return false;
+	const auto *establish = NextSourceInstruction(analysis, exceptional, range->end_rva);
+	if (!establish || establish->opcode != cmMov || !IsFrameRegister(establish->operands[0], regEBP) ||
+		!IsFrameRegister(establish->operands[1], regEDX))
+		return false;
+
+	// The dispatcher owns the funclet's private stack. Admit only the actual
+	// frame-relative writes between its balanced save/restore and an ordinary RET.
+	std::vector<SourceCleanupCopy> copies;
+	const auto *body = NextSourceInstruction(analysis, exceptional, range->end_rva);
+	while (body && IsFrameCleanupStore(*body, regEBP, frame_bytes)) {
+		copies.push_back({0, body->rva, static_cast<uint32_t>(CleanupFrameOffset(body->operands[0])),
+			static_cast<uint32_t>(body->operands[1].value)});
+		body = NextSourceInstruction(analysis, exceptional, range->end_rva);
+	}
+	if (copies.empty() || !body || body->opcode != cmPop || !IsFrameRegister(body->operands[0], regEBP))
+		return false;
+	const auto *ret = NextSourceInstruction(analysis, exceptional, range->end_rva);
+	if (!ret || ret->bytes.size() != 1 || ret->bytes.front() != 0xc3)
+		return false;
+	const auto padding = image.Backing(exceptional);
+	for (uint32_t i = 0; i < range->end_rva - exceptional; ++i) {
+		if (i >= padding.available || image.Byte(padding.offset + i) != 0xcc)
+			return false;
+	}
+
+	std::map<uint32_t, uint32_t> linear_incoming;
+	uint32_t previous = establish->rva;
+	for (const auto &copy : copies) {
+		linear_incoming.emplace(copy.exceptional_rva, previous);
+		previous = copy.exceptional_rva;
+	}
+	for (const auto &edge : analysis.edges) {
+		const auto expected = linear_incoming.find(edge.target_rva);
+		if (edge.has_target && expected != linear_incoming.end() &&
+			(edge.from_rva != expected->second || edge.kind != SourceEdgeKind::Fallthrough))
+			return false;
+	}
+	for (const auto &root : analysis.roots) {
+		if (root.external_ingress && linear_incoming.count(root.rva))
+			return false;
+	}
+	// Optionally identify duplicate inline writes for reporting. Ordinary control
+	// executes its own code even when the compiler emits a different normal path.
+	uint32_t normal = cleanup.end_rva;
+	std::map<uint32_t, uint32_t> inline_incoming;
+	previous = 0;
+	for (auto &copy : copies) {
+		const auto *inline_store = NextSourceInstruction(analysis, normal, catch_scope.end_rva);
+		if (!inline_store || !NoRelocations(slots, inline_store->rva, normal) ||
+			!IsFrameCleanupStore(*inline_store, regESP, frame_bytes) || CleanupFrameOffset(inline_store->operands[0]) != copy.frame_offset ||
+			static_cast<uint32_t>(inline_store->operands[1].value) != copy.value)
+			break;
+		copy.normal_rva = inline_store->rva;
+		inline_incoming.emplace(copy.normal_rva, previous);
+		previous = copy.normal_rva;
+	}
+	const bool has_alternate_ingress = std::any_of(analysis.edges.begin(), analysis.edges.end(), [&](const SourceControlEdge &edge) {
+		const auto expected = inline_incoming.find(edge.target_rva);
+		if (!edge.has_target || expected == inline_incoming.end())
+			return false;
+		if (!expected->second)
+			return edge.from_rva < cleanup.begin_rva || edge.from_rva >= cleanup.end_rva;
+		return edge.from_rva != expected->second || edge.kind != SourceEdgeKind::Fallthrough;
+	});
+	if (inline_incoming.size() != copies.size() || has_alternate_ingress) {
+		for (auto &copy : copies)
+			copy.normal_rva = 0;
+	}
+	cleanup.cleanup_copies = std::move(copies);
+	return true;
+}
+
 void ReadLocalCatchEvidence(const ImageView &image, const SourceAnalysis &analysis,
 	const std::set<uint32_t> &slots, SourceExceptionHandler &handler)
 {
-	if (!handler.scopes_known || handler.scopes.size() != 1 || handler.unwind_flags != UNW_FLAG_EHANDLER)
+	if (!handler.scopes_known || handler.scopes.empty() || handler.scopes.size() > 2)
 		return;
-	auto &scope = handler.scopes.front();
+	auto *cleanup = handler.scopes.size() == 2 ? &handler.scopes.front() : nullptr;
+	auto &scope = handler.scopes.back();
+	if (handler.unwind_flags != (UNW_FLAG_EHANDLER | (cleanup ? UNW_FLAG_UHANDLER : 0)) ||
+		(cleanup && (cleanup->kind != SourceExceptionScopeKind::Finally || cleanup->begin_rva < scope.begin_rva ||
+			cleanup->end_rva >= scope.end_rva)))
+		return;
 	if (scope.kind == SourceExceptionScopeKind::Finally || scope.handler_rva < scope.end_rva)
 		return;
-	const auto filter = std::lower_bound(analysis.function_ranges.begin(), analysis.function_ranges.end(), scope.filter_rva,
-		[](const SourceFunctionRange &range, uint32_t rva) { return range.begin_rva < rva; });
+	const auto *filter = SourceFunctionAt(analysis, scope.filter_rva);
 	scope.constant_accept = scope.kind == SourceExceptionScopeKind::CatchAll ||
-		(filter != analysis.function_ranges.end() && filter->begin_rva == scope.filter_rva &&
-			IsConstantAcceptFilter(image, *filter, slots));
+		(filter && IsConstantAcceptFilter(image, *filter, slots));
 	if (!scope.constant_accept)
 		return;
 
@@ -1075,7 +1202,8 @@ void ReadLocalCatchEvidence(const ImageView &image, const SourceAnalysis &analys
 		!NoRelocations(slots, handler.function_begin_rva, prologue_end))
 		return;
 	const auto instruction = analysis.instructions.find(static_cast<uint32_t>(prologue_end - sub_rsp.size()));
-	if (instruction != analysis.instructions.end() && instruction->second.bytes == sub_rsp)
+	if (instruction != analysis.instructions.end() && instruction->second.bytes == sub_rsp &&
+		(!cleanup || ReadFrameCleanup(image, analysis, slots, *cleanup, scope, frame_bytes)))
 		handler.fixed_frame_bytes = frame_bytes;
 }
 

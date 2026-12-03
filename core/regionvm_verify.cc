@@ -100,6 +100,7 @@ struct Verification {
 	void CheckEffect(const SourceEffect &effect, const SourceBlock &block, SourceValueId &token);
 	void CheckLocalCatch(const SourceEffect &effect, const SourceEffectOutcome &outcome,
 		const SourceBlock &block, const LocalSourceCatch &witness) const;
+	void CheckLocalCleanup(const SourceBlock &block) const;
 	void CheckIntegerDivide(const SourceEffect &effect) const;
 	bool IsMemoryShiftLoad(const SourceEffect &effect, const SourceBlock &block) const;
 	void CheckState(const SourceState &state) const;
@@ -256,6 +257,7 @@ void Verification::CheckReturnEdge(const SourceEdge &edge) const
 
 void Verification::CheckEdge(const SourceEdge &edge)
 {
+	const bool local_dispatch = edge.role == SourceEdgeRole::LocalCatch || edge.role == SourceEdgeRole::CleanupContinuation;
 	Require(edge.to.block.valid() != edge.to.exit.valid(), "source-edge-target", "A source edge must have exactly one destination");
 	if (edge.role == SourceEdgeRole::Entry) {
 		Require(!edge.from.block.valid() && edge.to.block.valid() && !edge.to.position && !edge.effect.valid() && !edge.guard.valid(),
@@ -270,9 +272,11 @@ void Verification::CheckEdge(const SourceEdge &edge)
 	}
 	if (edge.to.block.valid()) {
 		const auto &target = ir.blocks.at(edge.to.block.index);
+		const auto cleanup = ownership.local_cleanups.find(target.origin.instruction_rva);
+		const bool protected_target = catch_targets.count(target.origin.instruction_rva) != 0 ||
+			(cleanup != ownership.local_cleanups.end() && cleanup->second.exceptional);
 		if (!edge.to.position)
-			Require((catch_targets.count(target.origin.instruction_rva) != 0) == (edge.role == SourceEdgeRole::LocalCatch),
-				"source-catch-entry", "A local handler entry requires its witnessed fault transfer");
+			Require(protected_target == local_dispatch, "source-catch-entry", "A local cleanup or catch requires its witnessed dispatch edge");
 		if (edge.role == SourceEdgeRole::EffectNormal) {
 			Require(edge.effect.valid() && edge.to.block == edge.from.block && edge.to.position == edge.from.position + 1,
 				"source-effect-continuation", "Normal effect continuation is not its next source point");
@@ -283,7 +287,7 @@ void Verification::CheckEdge(const SourceEdge &edge)
 			predecessors[edge.to.block].insert(edge.id);
 		}
 	} else {
-		Require(edge.role != SourceEdgeRole::LocalCatch, "source-catch-entry", "A local catch must enter a handler block");
+		Require(!local_dispatch, "source-catch-entry", "A local dispatch must enter an original handler or cleanup block");
 		const auto &exit = ir.exits.at(edge.to.exit.index);
 		Require((edge.role == SourceEdgeRole::Fault) == (exit.kind == SourceExitKind::Fault), "source-fault-target",
 			"A fault edge and source exit disagree about the observed outcome");
@@ -296,6 +300,14 @@ void Verification::CheckEdge(const SourceEdge &edge)
 		Require(ir.local_catches.count(edge.id) && std::any_of(effect.outcomes.begin(), effect.outcomes.end(),
 			[&](const SourceEffectOutcome &outcome) { return outcome.kind == SourceOutcome::Fault && outcome.edge == edge.id; }),
 			"source-catch-outcome", "A local catch must come from the fault outcome of its original effect");
+	}
+	if (edge.role == SourceEdgeRole::CleanupContinuation) {
+		const auto &from = ir.blocks.at(edge.from.block.index);
+		const auto cleanup = ownership.local_cleanups.find(from.origin.instruction_rva);
+		Require(cleanup != ownership.local_cleanups.end() && cleanup->second.exceptional && !edge.effect.valid() &&
+			!edge.guard.valid() && !from.origin.substep &&
+			ir.blocks.at(edge.to.block.index).origin.instruction_rva == cleanup->second.next_rva,
+			"source-cleanup-continuation", "A local cleanup must resume at its next original write or the enclosing catch");
 	}
 	if (edge.role == SourceEdgeRole::Unbound)
 		unbound = true;
@@ -463,11 +475,13 @@ void Verification::CheckLocalCatch(const SourceEffect &effect, const SourceEffec
 	const auto &edge = ir.edges.at(outcome.edge.index);
 	const auto &record = ir.local_catches.at(outcome.edge);
 	const auto &target = ir.blocks.at(edge.to.block.index);
+	const uint32_t target_rva = witness.first_cleanup_rva ? witness.first_cleanup_rva : witness.handler_rva;
 	Require(effect.contract.fault == SourceFaultKind::DivideError || effect.contract.fault == SourceFaultKind::Memory,
 		"source-catch-outcome", "A local catch can dispatch only a modeled synchronous source fault");
 	Require(record.witness.function_rva == witness.function_rva && record.witness.handler_rva == witness.handler_rva &&
 		record.witness.scope_rva == witness.scope_rva && record.witness.frame_bytes == witness.frame_bytes &&
-		target.origin.instruction_rva == witness.handler_rva && !target.origin.substep && !block.origin.substep,
+		record.witness.first_cleanup_rva == witness.first_cleanup_rva && target.origin.instruction_rva == target_rva &&
+		!target.origin.substep && !block.origin.substep,
 		"source-catch-witness", "The original source scope, fixed frame or landing block disagrees with its ownership witness");
 	CheckState(record.state);
 	std::set<SourceValueId> undefined;
@@ -475,13 +489,62 @@ void Verification::CheckLocalCatch(const SourceEffect &effect, const SourceEffec
 		const auto value = port.Value(record.state);
 		if (port.kind == MachinePort::Token)
 			Require(value == outcome.token, "source-catch-token", "A local handler lacks the original fault outcome's effect token");
-		else if (port.kind == MachinePort::Register && port.index == 4)
-			Require(value == port.Value(block.input), "source-catch-stack", "A local handler must use the faulting instruction's original stack pointer");
+		else if (port.kind == MachinePort::Register && (port.index == 4 || (witness.first_cleanup_rva && port.index == 5)))
+			Require(value == block.input.registers[4], "source-catch-stack", "Local dispatch must preserve the faulting instruction's original establisher frame");
 		else {
 			Require(ir.values.at(value.index).operation == SourceOp::Undefined && undefined.insert(value).second &&
 				std::count(block.values.begin(), block.values.end(), value) == 1,
 				"source-catch-state", "A local handler defines a machine input outside the proved fixed stack frame");
 			CheckDominates(value, effect.point, SourceValueKind::Bits);
+		}
+	});
+}
+
+void Verification::CheckLocalCleanup(const SourceBlock &block) const
+{
+	const auto witness = ownership.local_cleanups.find(block.origin.instruction_rva);
+	const auto record = ir.local_cleanups.find(block.origin.instruction_rva);
+	Require((witness == ownership.local_cleanups.end()) == (record == ir.local_cleanups.end()),
+		"source-cleanup-witness", "A local cleanup block disagrees with original ownership");
+	if (witness == ownership.local_cleanups.end())
+		return;
+	const auto &expected = witness->second;
+	const auto &actual = record->second;
+	Require(expected.scope_rva == actual.scope_rva && expected.exceptional == actual.exceptional && expected.last == actual.last &&
+		expected.next_rva == actual.next_rva && expected.frame_offset == actual.frame_offset && expected.value == actual.value &&
+		!block.origin.substep && block.effects.size() == 1,
+		"source-cleanup-witness", "A local cleanup must match the original frame-relative write");
+	const auto &store = ir.effects.at(block.effects.front().index);
+	Require(store.kind == SourceEffectKind::Store && store.contract.width == 32 && store.arguments.size() == 1,
+		"source-cleanup-effect", "A local cleanup write must use the original 32-bit store");
+	const auto &address = ir.values.at(store.address.index);
+	const auto &value = ir.values.at(store.arguments.front().index);
+	const unsigned base = actual.exceptional ? 5 : 4;
+	Require(address.operation == SourceOp::Add && address.operands.size() == 2 && address.operands[1] == block.input.registers[base] &&
+		value.operation == SourceOp::Constant && static_cast<uint32_t>(value.immediate) == actual.value,
+		"source-cleanup-effect", "A local cleanup changed the original frame base or stored value");
+	const auto &offset = ir.values.at(address.operands.front().index);
+	Require(offset.operation == SourceOp::Constant && offset.immediate == actual.frame_offset,
+		"source-cleanup-effect", "A local cleanup changed the original frame offset");
+	if (!actual.exceptional)
+		return;
+	const auto continuations = std::count_if(block.outgoing.begin(), block.outgoing.end(), [&](SourceEdgeId id) {
+		const auto &edge = ir.edges.at(id.index);
+		return edge.role == SourceEdgeRole::CleanupContinuation && edge.from.position > store.point.position;
+	});
+	Require(continuations == 1 && block.outgoing.size() == store.outcomes.size() + 1,
+		"source-cleanup-continuation", "The original cleanup write must complete exactly once before continuing");
+	ForMachinePort(block.output, ir.tracks_xmm, [&](MachinePort port) {
+		if (port.kind == MachinePort::Token)
+			return;
+		const auto id = port.Value(block.output);
+		if (actual.last && port.kind == MachinePort::Register && port.index == 5) {
+			const auto &undef = ir.values.at(id.index);
+			Require(undef.operation == SourceOp::Undefined && undef.point.block == block.id &&
+				undef.point.position > store.point.position && std::count(block.values.begin(), block.values.end(), id) == 1,
+				"source-cleanup-state", "The cleanup's dispatcher frame register must be undefined at the enclosing catch");
+		} else {
+			Require(id == port.Value(block.input), "source-cleanup-state", "An original cleanup store must preserve the other machine ports");
 		}
 	});
 }
@@ -597,6 +660,7 @@ void Verification::CheckBlock(const SourceBlock &block)
 		previous = effect.point.position;
 	}
 	Require(block.output.token == token, "source-output-token", "A block output bypasses its last effect token");
+	CheckLocalCleanup(block);
 	++result.checked_blocks;
 }
 

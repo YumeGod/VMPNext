@@ -132,6 +132,8 @@ struct SourceTraceEffect {
 	SourceCallbackTrace callback;
 	std::vector<SourceRuntimeBits> results;
 	SourceMemoryFault memory_fault;
+	uint32_t cleanup_scope_rva = 0;
+	bool exceptional_cleanup = false;
 };
 
 struct SourceCaughtFault {

@@ -458,6 +458,14 @@ std::string SourceOwnershipJson(const BuildResult &result, const std::string &id
 					",\"filter_rva\":" + optional_rva(scope.filter_rva) + ",\"handler_rva\":" + std::to_string(scope.handler_rva);
 				if (scope.constant_accept)
 					row += ",\"constant_accept\":true";
+				if (!scope.cleanup_copies.empty()) {
+					row += ",\"cleanup_writes\":";
+					AppendArray(row, scope.cleanup_copies, [&](std::string &write, const SourceCleanupCopy &copy) {
+						write += "{\"normal_rva\":" + optional_rva(copy.normal_rva) + ",\"exceptional_rva\":" +
+							std::to_string(copy.exceptional_rva) + ",\"frame_offset\":" + std::to_string(copy.frame_offset) +
+							",\"value\":" + std::to_string(copy.value) + "}";
+					});
+				}
 				row += '}';
 			});
 			text += '}';
@@ -623,17 +631,35 @@ std::string SourceLiftJson(const BuildResult &result, const std::string &id)
 				",\"effect\":" + SourceIdJson(edge.effect) + "}";
 		});
 		if (!region.local_catches.empty()) {
+			std::map<uint32_t, SourceBlockId> blocks;
+			for (const auto &block : region.blocks) {
+				if (!block.origin.substep)
+					blocks.emplace(block.origin.instruction_rva, block.id);
+			}
 			text += ",\"local_catches\":";
-			AppendArray(text, region.local_catches, [&region](std::string &entry, const auto &item) {
+			AppendArray(text, region.local_catches, [&region, &blocks](std::string &entry, const auto &item) {
 				const auto &edge = region.edges.at(item.first.index);
 				const auto &effect = region.effects.at(edge.effect.index);
 				const auto &witness = item.second.witness;
 				entry += "{\"edge\":" + SourceIdJson(item.first) + ",\"fault_rva\":" + std::to_string(effect.origin.instruction_rva) +
 					",\"fault_substep\":" + std::to_string(effect.origin.substep) + ",\"handler_rva\":" + std::to_string(witness.handler_rva) +
-					",\"handler_block\":" + SourceIdJson(edge.to.block) + ",\"scope_rva\":" + std::to_string(witness.scope_rva) +
+					",\"handler_block\":" + SourceIdJson(blocks.at(witness.handler_rva)) + ",\"scope_rva\":" + std::to_string(witness.scope_rva) +
 					",\"frame_bytes\":" + std::to_string(witness.frame_bytes) + ",\"state\":";
 				AppendSourceState(entry, item.second.state);
+				if (witness.first_cleanup_rva)
+					entry += ",\"cleanup_entry_rva\":" + std::to_string(witness.first_cleanup_rva) +
+						",\"cleanup_entry_block\":" + SourceIdJson(edge.to.block);
 				entry += '}';
+			});
+		}
+		if (!region.local_cleanups.empty()) {
+			text += ",\"local_cleanups\":";
+			AppendArray(text, region.local_cleanups, [](std::string &entry, const auto &item) {
+				const auto &cleanup = item.second;
+				entry += "{\"rva\":" + std::to_string(item.first) + ",\"scope_rva\":" + std::to_string(cleanup.scope_rva) +
+					",\"frame_offset\":" + std::to_string(cleanup.frame_offset) + ",\"value\":" + std::to_string(cleanup.value) +
+					",\"exceptional\":" + (cleanup.exceptional ? "true" : "false") +
+					",\"next_rva\":" + (cleanup.next_rva ? std::to_string(cleanup.next_rva) : "null") + "}";
 			});
 		}
 		text += ",\"effects\":";

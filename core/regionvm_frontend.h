@@ -85,6 +85,13 @@ struct SourceFunctionRange {
 enum class SourceExceptionScopeKind { Filter, CatchAll, Finally };
 enum class SourceExceptionMode { MetadataOnly, LocalReplay };
 
+struct SourceCleanupCopy {
+	uint32_t normal_rva = 0;
+	uint32_t exceptional_rva = 0;
+	uint32_t frame_offset = 0;
+	uint32_t value = 0;
+};
+
 struct SourceExceptionScope {
 	uint32_t begin_rva = 0;
 	uint32_t end_rva = 0;
@@ -93,6 +100,7 @@ struct SourceExceptionScope {
 	uint32_t handler_rva = 0;
 	SourceExceptionScopeKind kind = SourceExceptionScopeKind::Filter;
 	bool constant_accept = false;
+	std::vector<SourceCleanupCopy> cleanup_copies;
 };
 
 // Original unwind metadata with optional evidence for a fixed-frame local catch.

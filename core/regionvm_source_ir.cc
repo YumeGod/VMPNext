@@ -536,7 +536,7 @@ private:
 	SourceValueId Effect(SourceEffectKind kind, const SourceEffectContract &contract, SourceValueId address,
 		std::vector<SourceValueId> args = {}, SourceValueId normal_condition = {});
 	SourceState NewState(SourceOp op);
-	SourceState LocalCatchState();
+	SourceState LocalCatchState(bool enters_cleanup);
 	void AppendInputs(SourceBlock &block, SourceEdgeId edge, const SourceState &state);
 	void BeginBlocks();
 	void BuildEntries();
@@ -647,11 +647,12 @@ SourceState LiftBuilder::NewState(SourceOp op)
 	return result;
 }
 
-SourceState LiftBuilder::LocalCatchState()
+SourceState LiftBuilder::LocalCatchState(bool enters_cleanup)
 {
 	SourceState state;
 	for (size_t i = 0; i < state.registers.size(); ++i)
-		state.registers[i] = i == 4 ? block_->input.registers[4] : Value(SourceOp::Undefined, 64);
+		state.registers[i] = i == regESP || (enters_cleanup && i == regEBP) ?
+			block_->input.registers[regESP] : Value(SourceOp::Undefined, 64);
 	for (auto &flag : state.flags)
 		flag = Value(SourceOp::Undefined, 1);
 	state.rflags_rest = Value(SourceOp::Undefined, 64);
@@ -790,7 +791,7 @@ SourceValueId LiftBuilder::Effect(SourceEffectKind kind, const SourceEffectContr
 	SourceState catch_state;
 	if (has_local_catch) {
 		RequireLift(!IsRepeatedMove(*instruction_), "Local C exception replay cannot dispatch a fault during a repeated string instruction");
-		catch_state = LocalCatchState();
+		catch_state = LocalCatchState(local->second.first_cleanup_rva != 0);
 	}
 	const auto fault_condition = normal_condition.valid() ? Value(SourceOp::Not, 1, {normal_condition}) : SourceValueId();
 	SourceEffect effect;
@@ -827,7 +828,8 @@ SourceValueId LiftBuilder::Effect(SourceEffectKind kind, const SourceEffectContr
 		fault.token = Value(SourceOp::EffectToken, 0, {}, 0, SourceValueKind::EffectToken, false);
 		if (has_local_catch) {
 			SourceTarget target;
-			target.block = blocks_.at(local->second.handler_rva);
+			const auto target_rva = local->second.first_cleanup_rva ? local->second.first_cleanup_rva : local->second.handler_rva;
+			target.block = blocks_.at(target_rva);
 			catch_state.token = fault.token;
 			fault.edge = AddEdge(effect.point, target, SourceEdgeRole::LocalCatch, fault.condition, effect.id);
 			AppendInputs(region_.blocks.at(target.block.index), fault.edge, catch_state);
@@ -905,6 +907,9 @@ void LiftBuilder::BeginBlocks()
 		if (range != source_.function_ranges.begin() && owned.first < std::prev(range)->end_rva)
 			block.origin.unwind_rva = std::prev(range)->unwind_rva;
 		blocks_.emplace(owned.first, block.id);
+		const auto cleanup = ownership_.local_cleanups.find(owned.first);
+		if (cleanup != ownership_.local_cleanups.end())
+			region_.local_cleanups.emplace(*cleanup);
 		const auto &instruction = source_.instructions.at(owned.first);
 		if (mode_ == SourceLiftMode::ScalarXmm &&
 			(instruction.opcode == cmMovss || instruction.opcode == cmMovsd || IsLowXmmQwordToGpr(instruction)))
@@ -1556,6 +1561,13 @@ void LiftBuilder::LiftInstruction()
 void LiftBuilder::BindTerminator()
 {
 	const uint32_t rva = instruction_->rva;
+	const auto cleanup = region_.local_cleanups.find(rva);
+	if (cleanup != region_.local_cleanups.end() && cleanup->second.exceptional) {
+		if (cleanup->second.last)
+			state_.registers[regEBP] = Value(SourceOp::Undefined, 64);
+		AddControl(blocks_.at(cleanup->second.next_rva), SourceEdgeRole::CleanupContinuation);
+		return;
+	}
 	const auto opcode = static_cast<IntelCommandType>(instruction_->opcode);
 	const auto &outgoing = outgoing_[rva];
 	RequireLift(!outgoing.empty(), "No verified source transfer leaves the instruction");

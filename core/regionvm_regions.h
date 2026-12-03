@@ -40,6 +40,16 @@ struct LocalSourceCatch {
 	uint32_t handler_rva = 0;
 	uint32_t scope_rva = 0;
 	uint32_t frame_bytes = 0;
+	uint32_t first_cleanup_rva = 0;
+};
+
+struct LocalSourceCleanup {
+	uint32_t scope_rva = 0;
+	uint32_t next_rva = 0;
+	uint32_t frame_offset = 0;
+	uint32_t value = 0;
+	bool exceptional = false;
+	bool last = false;
 };
 
 struct RegionOwnershipPlan {
@@ -51,6 +61,7 @@ struct RegionOwnershipPlan {
 	std::vector<SourceDiagnostic> diagnostics;
 	// Source-only transfer witness indexed by the protected original instruction.
 	std::map<uint32_t, LocalSourceCatch> local_catches;
+	std::map<uint32_t, LocalSourceCleanup> local_cleanups;
 };
 
 bool BuildRegionOwnership(const SourceAnalysis &source, const SelectionPlan &selection,

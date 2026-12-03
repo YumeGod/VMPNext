@@ -88,7 +88,7 @@ struct SourcePhi {
 	std::vector<SourcePhiInput> incoming;
 };
 
-enum class SourceEdgeRole { Entry, Direct, Taken, NotTaken, PrivateCall, PrivateReturn, EffectNormal, Fault, Exit, Unbound, LocalCatch };
+enum class SourceEdgeRole { Entry, Direct, Taken, NotTaken, PrivateCall, PrivateReturn, EffectNormal, Fault, Exit, Unbound, LocalCatch, CleanupContinuation };
 enum class SourceExitKind { Return, Fault, ExternalJump, ExternalCall, UnknownReturn };
 
 struct SourceTarget {
@@ -189,6 +189,7 @@ struct SourceRegionIR {
 	std::vector<SourceDiagnostic> diagnostics;
 	bool tracks_xmm = false;
 	std::map<SourceEdgeId, SourceCatchTransfer> local_catches;
+	std::map<uint32_t, LocalSourceCleanup> local_cleanups;
 };
 
 enum class SourceLiftMode { Integer, ScalarXmm, SynchronousCallback };

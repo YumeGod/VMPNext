@@ -351,6 +351,8 @@ void PrintCase(const std::string &case_id, const SourceExecutionResult &result, 
 		std::cout << " | " << effect.origin.instruction_rva << ':' << effect.origin.substep << ':'
 			<< static_cast<unsigned>(effect.kind) << ':' << effect.contract.width << ':' << effect.address << ':'
 			<< static_cast<unsigned>(effect.outcome) << ':' << effect.input_token << ':' << effect.output_token;
+		if (effect.cleanup_scope_rva)
+			std::cout << ":finally-" << (effect.exceptional_cleanup ? "exceptional" : "normal") << ':' << effect.cleanup_scope_rva;
 	}
 	for (const auto &caught : result.caught_faults) {
 		std::cout << " | catch:" << caught.origin.instruction_rva << ':' << caught.origin.substep << ':' << caught.handler_rva
