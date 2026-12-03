@@ -29,3 +29,4 @@ EXPORTS
     M22ConditionalRead
     M22ObservePageEffect
     M22ObserveMemoryShift
+    M22ObserveSignedDivide

@@ -34,6 +34,7 @@ enum class SourceOp : uint8_t {
 };
 
 enum class SourceArithmetic : uint8_t { Add, Subtract, Logic };
+enum class SourceDivision : uint8_t { Unsigned, Signed };
 
 struct SourcePoint {
 	SourceBlockId block;

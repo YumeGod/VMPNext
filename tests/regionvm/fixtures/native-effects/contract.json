@@ -1,5 +1,5 @@
 {
-  "version": "m2.2-native-effects-v5",
+  "version": "m2.2-native-effects-v6",
   "register_cases": [
     {"id": "add8-overflow", "symbol": "M22Add8", "inputs": ["0x112233445566777f", "0x1"], "value": "0x1122334455667780", "flags": {"CF": 0, "PF": 0, "AF": 1, "ZF": 0, "SF": 1, "OF": 1}},
     {"id": "add8-carry", "symbol": "M22Add8", "inputs": ["0x11223344556677ff", "0x1"], "value": "0x1122334455667700", "flags": {"CF": 1, "PF": 1, "AF": 1, "ZF": 1, "SF": 0, "OF": 0}},
@@ -39,6 +39,12 @@
     {"id": "divide-with-remainder", "inputs": [17, 5], "quotient": "0x3", "remainder": "0x2"},
     {"id": "divide-zero", "inputs": [17, 0], "exception_code": "0xc0000094", "fault_symbol": "M22DivideSite"}
   ],
+  "signed_divisions": {
+    "widths": [8, 16, 32, 64],
+    "operand_offset": 7,
+    "register_patterns": ["0xfeedcafebaad3119", "0xdbfedeadf00d1a5e"],
+    "divisor_memory": ["read_only", "no_access"]
+  },
   "store_cases": [
     {"id": "store8", "symbol": "M22Store8", "width": 8, "value": "0xa1", "bytes_after": "00a12233445566778899aabbccddeeff"},
     {"id": "store16", "symbol": "M22Store16", "width": 16, "value": "0xb2a1", "bytes_after": "00a1b233445566778899aabbccddeeff"},

@@ -37,6 +37,10 @@ def line(case):
     mode = {"read_only": "ro", "no_access": "na"}.get(case.get("page"), "rw")
     if "inputs" in case:
         args = [*map(number, case["inputs"]), OUT, 0]
+    elif "signed_division" in case:
+        divisor = number(case["divisor"]) & ((1 << 64) - 1)
+        args = [number(case["input_rax"]), number(case["input_rdx"]),
+                divisor if case["page"] == "register" else BUFFER + case["operand_offset"], OUT]
     elif "memory_shift" in case:
         args = [BUFFER + case["operand_offset"], number(case["input_rax"]), case["raw_count"], OUT]
     elif member == "M22Direction":
@@ -159,7 +163,23 @@ for case in records:
         check(case, "memory_bits", number(observed["memory_after"]), int.from_bytes(bytes.fromhex(bytes_after[:16]), "little"))
     transitions = [(effect[-2], effect[-1]) for effect in ordered_effects[case["id"]]]
     check(case, "effect_token_sequence", [(i, i + 1) for i in range(len(transitions))], transitions)
-    if "memory_shift" in case:
+    if "signed_division" in case:
+        site, = case["effect_sites"]
+        rva = manifest["native_effects"]["instruction_sites"][site]["rva"]
+        actual = [effect[2:6] for effect in ordered_effects[case["id"]] if effect[0] == rva]
+        read_fault = access == "read"
+        expected = []
+        if case["page"] != "register":
+            expected.append((0, case["width"], BUFFER + case["operand_offset"], int(read_fault)))
+        if not read_fault:
+            expected.append((6, case["width"], 0, int(failure)))
+        check(case, "signed_divisor_read_precedes_arithmetic", expected, actual)
+        if failure:
+            expected_exception = "0xc0000005" if read_fault else ("0xc0000094" if int(case["divisor"]) == 0 else "0xc0000095")
+            check(case, "signed_native_exception_kind", expected_exception, observed["exception_code"])
+        else:
+            check(case, "signed_full_remainder_register_defined", 0xffffffffffffffff, mask2)
+    elif "memory_shift" in case:
         site, = case["effect_sites"]
         rva = manifest["native_effects"]["instruction_sites"][site]["rva"]
         offset = case["operand_offset"]

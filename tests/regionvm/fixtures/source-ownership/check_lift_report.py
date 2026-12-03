@@ -67,6 +67,8 @@ def check(native_path, capture_path):
     sites = native["native_effects"]["instruction_sites"]
     memory_shifts = {case["symbol"] + "Effect": case["width"]
                      for case in native["native_effects"]["records"] if "memory_shift" in case}
+    signed_divisions = {case["symbol"] + "Effect": (case["width"], case["page"] != "register")
+                        for case in native["native_effects"]["records"] if "signed_division" in case}
     for label, witness in sites.items():
         rva = witness["rva"]
         original = owned.get(rva)
@@ -78,6 +80,10 @@ def check(native_path, capture_path):
         if label in memory_shifts:
             width = memory_shifts[label]
             expected = [("load", width, True, False, True), ("store", width, False, True, True)]
+        elif label in signed_divisions:
+            width, memory = signed_divisions[label]
+            expected = [("load", width, True, False, False)] if memory else []
+            expected.append(("integer-divide", width, False, False, False))
         elif ordinary is not None:
             expected = [(*ordinary, ordinary[-1])]
         else:
@@ -104,6 +110,20 @@ def check(native_path, capture_path):
                    (store["address"], store["input_token"], load["position"] < store["position"],
                     load["ordering"], store["ordering"]),
                    (load["address"], load["outcomes"][0]["token"], True, 0, 0))
+        if label in signed_divisions:
+            divide = emitted[-1]
+            normal, fault = divide["outcomes"]
+            verify(label + " has separately guarded normal and arithmetic fault outcomes",
+                   normal["condition"] is not None and fault["condition"] is not None and normal["condition"] != fault["condition"], True)
+            ids = [normal["condition"], *normal["results"]]
+            nodes = [region["values"][value] for value in ids if value is not None]
+            verify(label + " signed guard and both results share the original operands",
+                   [(node["immediate"], node["operands"]) for node in nodes], [("1", divide["arguments"])] * 3)
+            if len(emitted) == 2:
+                load = emitted[0]
+                verify(label + " checked divisor read precedes arithmetic",
+                       (divide["input_token"], load["position"] < divide["position"], [divide["arguments"][-1]]),
+                       (load["outcomes"][0]["token"], True, load["outcomes"][0]["results"]))
         if label == "M22ConditionalReadEffect":
             verify("CMOV source read does not use the selection predicate as a load guard",
                    [row["condition"] for row in emitted[0]["outcomes"]], [None, None])

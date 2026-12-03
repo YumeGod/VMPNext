@@ -153,3 +153,87 @@ extern "C" bool M22ObserveMemoryShift(uint32_t operation, DWORD protection, uint
     return operation < sizeof(instructions) / sizeof(*instructions) &&
         ObservePageInstruction(instructions[operation], protection, memory_initial, initial_rax, count, &result->page, result->bytes_after);
 }
+
+struct SignedDivideObservation {
+    Observation instruction;
+    uint64_t fault_rax;
+    uint64_t fault_rdx;
+    uintptr_t fault_address;
+    uintptr_t access;
+    uint32_t completed;
+    uint8_t bytes_after[16];
+};
+
+static_assert(offsetof(SignedDivideObservation, bytes_after) == 92, "signed divide memory offset");
+static_assert(sizeof(SignedDivideObservation) == 112, "signed divide observation size");
+
+using SignedDivideInstruction = void (*)(uint64_t, uint64_t, uint64_t, Observation *);
+#define DECLARE_SIGNED_DIVIDE(name) extern "C" void name(uint64_t, uint64_t, uint64_t, Observation *);
+DECLARE_SIGNED_DIVIDE(M22SignedDivide8)
+DECLARE_SIGNED_DIVIDE(M22SignedDivide16)
+DECLARE_SIGNED_DIVIDE(M22SignedDivide32)
+DECLARE_SIGNED_DIVIDE(M22SignedDivide64)
+DECLARE_SIGNED_DIVIDE(M22SignedDivideMemory8)
+DECLARE_SIGNED_DIVIDE(M22SignedDivideMemory16)
+DECLARE_SIGNED_DIVIDE(M22SignedDivideMemory32)
+DECLARE_SIGNED_DIVIDE(M22SignedDivideMemory64)
+#undef DECLARE_SIGNED_DIVIDE
+
+static LONG RecordSignedDivideFault(EXCEPTION_POINTERS *exception, SignedDivideObservation *result)
+{
+    const auto &record = *exception->ExceptionRecord;
+    if (record.ExceptionCode != EXCEPTION_INT_DIVIDE_BY_ZERO && record.ExceptionCode != EXCEPTION_INT_OVERFLOW &&
+        (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters != 2))
+        return EXCEPTION_CONTINUE_SEARCH;
+    result->instruction.exception_code = record.ExceptionCode;
+    result->instruction.exception_pc = reinterpret_cast<uintptr_t>(record.ExceptionAddress);
+    result->instruction.fault_flags = exception->ContextRecord->EFlags;
+    result->fault_rax = exception->ContextRecord->Rax;
+    result->fault_rdx = exception->ContextRecord->Rdx;
+    if (record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+        result->fault_address = record.ExceptionInformation[1];
+        result->access = record.ExceptionInformation[0];
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+extern "C" bool M22ObserveSignedDivide(uint32_t form, DWORD protection, uint64_t rax, uint64_t rdx, uint64_t divisor,
+                                      SignedDivideObservation *result)
+{
+    const SignedDivideInstruction forms[] = {
+        M22SignedDivide8, M22SignedDivide16, M22SignedDivide32, M22SignedDivide64,
+        M22SignedDivideMemory8, M22SignedDivideMemory16, M22SignedDivideMemory32, M22SignedDivideMemory64
+    };
+    if (form >= sizeof(forms) / sizeof(*forms))
+        return false;
+    constexpr size_t page_size = 4096;
+    constexpr size_t operand_offset = 7;
+    uint8_t *page = nullptr;
+    if (form >= 4) {
+        page = static_cast<uint8_t *>(VirtualAlloc(nullptr, page_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!page)
+            return false;
+        uint8_t *operand = page + operand_offset;
+        std::memcpy(operand, &divisor, sizeof(divisor));
+        DWORD previous;
+        if (!VirtualProtect(page, page_size, protection, &previous)) {
+            VirtualFree(page, 0, MEM_RELEASE);
+            return false;
+        }
+        divisor = reinterpret_cast<uintptr_t>(operand);
+    }
+    __try {
+        forms[form](rax, rdx, divisor, &result->instruction);
+        result->completed = 1;
+    } __except (RecordSignedDivideFault(GetExceptionInformation(), result)) {
+    }
+    const bool fault_matches = result->instruction.exception_code != EXCEPTION_ACCESS_VIOLATION || result->fault_address == divisor;
+    if (!page)
+        return fault_matches;
+    DWORD previous;
+    const bool restored = VirtualProtect(page, page_size, PAGE_READWRITE, &previous) != 0;
+    if (restored)
+        std::memcpy(result->bytes_after, page, sizeof(result->bytes_after));
+    const bool released = VirtualFree(page, 0, MEM_RELEASE) != 0;
+    return restored && released && fault_matches;
+}

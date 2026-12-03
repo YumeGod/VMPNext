@@ -241,30 +241,54 @@ bool ShiftFlag(const SourceValue &node, const std::vector<SourceRuntimeBits> &ar
 
 bool DivideValue(const SourceValue &node, const std::vector<SourceRuntimeBits> &args, SourceRuntimeBits &result)
 {
-	if (args.size() != 3 || args[0].bits != args[1].bits || args[0].bits != args[2].bits)
+	if (args.size() != 3 || !IntegerWidth(args[0].bits) || args[0].bits != args[1].bits || args[0].bits != args[2].bits ||
+		node.immediate > static_cast<uint64_t>(SourceDivision::Signed))
 		return false;
 	const unsigned width = args[0].bits;
+	const bool guard = node.operation == SourceOp::DivideValid;
+	if (node.bits != (guard ? 1 : width))
+		return false;
 	const uint64_t mask = Mask(width);
-	const uint64_t low = args[0].value & mask;
+	const uint64_t sign = Sign(width);
+	const bool signed_divide = node.immediate == static_cast<uint64_t>(SourceDivision::Signed);
+	uint64_t low = args[0].value & mask;
 	uint64_t remainder = args[1].value & mask;
-	const uint64_t divisor = args[2].value & mask;
-	const bool succeeds = divisor && remainder < divisor;
+	uint64_t divisor = args[2].value & mask;
+	const bool negative_dividend = signed_divide && (remainder & sign);
+	const bool negative_divisor = signed_divide && (divisor & sign);
+	const bool negative_quotient = negative_dividend != negative_divisor;
+	if (negative_dividend) {
+		// Negate the double-width dividend as two words, including the most negative dividend.
+		low = -low & mask;
+		remainder = (~remainder + (low == 0)) & mask;
+	}
+	if (negative_divisor)
+		divisor = -divisor & mask;
+	bool succeeds = divisor && remainder < divisor;
 	const bool defined = FullyDefined(args[0]) && FullyDefined(args[1]) && FullyDefined(args[2]);
-	if (node.operation == SourceOp::DivideValid && node.bits == 1) {
-		result = {1, succeeds, FullyDefined(args[1]) && FullyDefined(args[2])};
+	uint64_t quotient = 0;
+	if (succeeds && (signed_divide || !guard)) {
+		for (unsigned i = width; i-- > 0;) {
+			const bool overflow = (remainder & sign) != 0;
+			remainder = ((remainder << 1) | ((low >> i) & 1)) & mask;
+			if (overflow || remainder >= divisor) {
+				remainder = (remainder - divisor) & mask;
+				quotient |= uint64_t(1) << i;
+			}
+		}
+		if (signed_divide)
+			succeeds = quotient <= (negative_quotient ? sign : sign - 1);
+	}
+	if (guard) {
+		result = {1, succeeds, signed_divide ? defined : FullyDefined(args[1]) && FullyDefined(args[2])};
 		return true;
 	}
-	if (!succeeds || node.bits != width)
+	if (!succeeds)
 		return false;
-	uint64_t quotient = 0;
-	for (unsigned i = width; i-- > 0;) {
-		const bool overflow = (remainder & Sign(width)) != 0;
-		remainder = ((remainder << 1) | ((low >> i) & 1)) & mask;
-		if (overflow || remainder >= divisor) {
-			remainder = (remainder - divisor) & mask;
-			quotient |= uint64_t(1) << i;
-		}
-	}
+	if (negative_quotient)
+		quotient = -quotient & mask;
+	if (negative_dividend)
+		remainder = -remainder & mask;
 	result = {node.bits, node.operation == SourceOp::DivideQuotient ? quotient : remainder, defined ? mask : 0};
 	return true;
 }
@@ -499,7 +523,7 @@ private:
 	void ShiftInstruction(IntelCommandType opcode);
 	void RotateInstruction(IntelCommandType opcode);
 	void Atomic(IntelCommandType opcode);
-	void Divide();
+	void Divide(IntelCommandType opcode);
 	void Multiply(IntelCommandType opcode);
 	void SetArithmeticFlags(SourceArithmetic formula, SourceValueId lhs, SourceValueId rhs, SourceValueId output,
 		SourceValueId carry, bool preserve_carry = false);
@@ -1007,7 +1031,7 @@ void LiftBuilder::Atomic(IntelCommandType opcode)
 	state_.registers[regEAX] = Value(SourceOp::Select, 64, {equal, accumulator, state_.registers[regEAX]});
 }
 
-void LiftBuilder::Divide()
+void LiftBuilder::Divide(IntelCommandType opcode)
 {
 	const auto &operand = instruction_->operands[0];
 	const uint16_t width = operand.width;
@@ -1015,14 +1039,15 @@ void LiftBuilder::Divide()
 	const RegisterView low(regEAX, width);
 	const RegisterView high(width == 8 ? regEAX : regEDX, width, width == 8 ? 8 : 0);
 	const std::vector<SourceValueId> args{ReadRegister(low), ReadRegister(high), divisor};
-	const auto valid = Value(SourceOp::DivideValid, 1, args);
+	const auto interpretation = static_cast<uint64_t>(opcode == cmIdiv ? SourceDivision::Signed : SourceDivision::Unsigned);
+	const auto valid = Value(SourceOp::DivideValid, 1, args, interpretation);
 	SourceEffectContract contract;
 	contract.width = width;
 	contract.may_fault = true;
 	contract.fault = SourceFaultKind::DivideError;
 	Effect(SourceEffectKind::IntegerDivide, contract, {}, args, valid);
-	const auto quotient = Value(SourceOp::DivideQuotient, width, args);
-	const auto remainder = Value(SourceOp::DivideRemainder, width, args);
+	const auto quotient = Value(SourceOp::DivideQuotient, width, args, interpretation);
+	const auto remainder = Value(SourceOp::DivideRemainder, width, args, interpretation);
 	region_.effects.back().outcomes.front().results = {quotient, remainder};
 	WriteRegister(low, quotient);
 	WriteRegister(high, remainder);
@@ -1255,8 +1280,8 @@ void LiftBuilder::LiftInstruction()
 	case cmXchg: case cmXadd: case cmCmpxchg:
 		Atomic(opcode);
 		return;
-	case cmDiv:
-		Divide();
+	case cmDiv: case cmIdiv:
+		Divide(opcode);
 		return;
 	case cmImul:
 	case cmMul:

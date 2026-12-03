@@ -147,6 +147,34 @@ M22DivideSite::
     ret
 M22Divide ENDP
 
+SIGNED_DIVIDE_FORM MACRO routine, effect, divisor_operand
+PUBLIC routine, effect
+routine PROC
+    mov rax, rcx
+    xor r10d, r10d
+    cld
+    stc
+    RECORD_PRE_FLAGS r9
+effect::
+    idiv divisor_operand
+    pushfq
+    pop r10
+    mov qword ptr [r9], rax
+    mov qword ptr [r9+8], rdx
+    mov qword ptr [r9+16], r10
+    ret
+routine ENDP
+ENDM
+
+SIGNED_DIVIDE_FORM M22SignedDivide8, M22SignedDivide8Effect, r8b
+SIGNED_DIVIDE_FORM M22SignedDivide16, M22SignedDivide16Effect, r8w
+SIGNED_DIVIDE_FORM M22SignedDivide32, M22SignedDivide32Effect, r8d
+SIGNED_DIVIDE_FORM M22SignedDivide64, M22SignedDivide64Effect, r8
+SIGNED_DIVIDE_FORM M22SignedDivideMemory8, M22SignedDivideMemory8Effect, <byte ptr [r8]>
+SIGNED_DIVIDE_FORM M22SignedDivideMemory16, M22SignedDivideMemory16Effect, <word ptr [r8]>
+SIGNED_DIVIDE_FORM M22SignedDivideMemory32, M22SignedDivideMemory32Effect, <dword ptr [r8]>
+SIGNED_DIVIDE_FORM M22SignedDivideMemory64, M22SignedDivideMemory64Effect, <qword ptr [r8]>
+
 STORE_FORM MACRO routine, effect, word_size, source_reg
 PUBLIC routine, effect
 routine PROC

@@ -30,6 +30,12 @@ class MemoryShiftObservation(ct.Structure):
     _fields_ = [("page", PageObservation), ("bytes_after", ct.c_ubyte * 16)]
 
 
+class SignedDivideObservation(ct.Structure):
+    _fields_ = [("instruction", Observation), ("fault_rax", ct.c_uint64), ("fault_rdx", ct.c_uint64),
+                ("fault_address", ct.c_size_t), ("access", ct.c_size_t), ("completed", ct.c_uint32),
+                ("bytes_after", ct.c_ubyte * 16)]
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
@@ -166,6 +172,10 @@ def witnesses(image, map_file, disassembly, contract):
     if "memory_shifts" in contract:
         for operation, _, symbol, _ in memory_shift_forms(contract["memory_shifts"]):
             sites[symbol + "Effect"] = operation
+    if "signed_divisions" in contract:
+        for width in contract["signed_divisions"]["widths"]:
+            for form in ("", "Memory"):
+                sites[f"M22SignedDivide{form}{width}Effect"] = "idiv"
     for case in contract["store_cases"]:
         sites[case["symbol"] + "Effect"] = "mov"
     for case in contract["alias_cases"]:
@@ -275,6 +285,103 @@ def observe_memory_shifts(library, contract, sites):
                 yield {**access, "observed": observed}
 
 
+def signed_division_vectors(width):
+    limit = 1 << (width - 1)
+    double_limit = 1 << (width * 2 - 1)
+    return [
+        ("positive-positive", 17, 5), ("positive-negative", 17, -5),
+        ("negative-positive", -17, 5), ("negative-negative", -17, -5),
+        ("zero-result-with-negative-remainder", -1, 5), ("zero-dividend", 0, -1),
+        ("max-quotient", limit - 1, 1), ("min-quotient", -limit, 1),
+        ("near-max-with-remainder", limit * 3 - 1, 3), ("near-min-with-remainder", -limit * 3 - 2, 3),
+        ("positive-overflow", limit * 3, 3), ("negative-overflow", -(limit + 1) * 3, 3),
+        ("negate-narrow-min", -limit, -1), ("wide-dividend-max", double_limit - 1, 1),
+        ("wide-dividend-min", -double_limit, 1), ("wide-negative-quotient", limit * limit, -limit),
+        ("wide-negative-dividend", -(limit * (limit - 1)) - 1, limit - 1),
+        ("divisor-min", limit, -limit), ("divisor-zero", -17, 0),
+    ]
+
+
+def signed_division_words(width, dividend, rax, rdx):
+    mask = (1 << width) - 1
+    low, high = dividend & mask, (dividend >> width) & mask
+    if width == 8:
+        return (rax & ~0xffff) | low | (high << 8), rdx
+    return (rax & ~mask) | low, (rdx & ~mask) | high
+
+
+def signed_division_result(width, dividend, divisor, rax, rdx):
+    quotient = abs(dividend) // abs(divisor)
+    if (dividend < 0) != (divisor < 0):
+        quotient = -quotient
+    limit = 1 << (width - 1)
+    if not -limit <= quotient < limit:
+        return None
+    mask = (1 << width) - 1
+    low, high = quotient & mask, (dividend - quotient * divisor) & mask
+    if width == 8:
+        return (rax & ~0xffff) | low | (high << 8), rdx
+    if width == 16:
+        return (rax & ~mask) | low, (rdx & ~mask) | high
+    return low, high
+
+
+def observe_signed_divides(library, contract, sites):
+    protections = {"register": 0, "read_only": 2, "no_access": 1}
+    call = library.M22ObserveSignedDivide
+    call.argtypes = (ct.c_uint32, ct.c_uint32, ct.c_uint64, ct.c_uint64, ct.c_uint64, ct.POINTER(SignedDivideObservation))
+    call.restype = ct.c_bool
+    initial = (SENTINEL, SENTINEL, SENTINEL)
+    patterns = [int(value, 0) for value in contract["register_patterns"]]
+    offset = contract["operand_offset"]
+    require(0 <= offset <= 8, "the signed divisor leaves its observed byte range")
+    for index, width in enumerate(contract["widths"]):
+        for page in ("register", *contract["divisor_memory"]):
+            member = f"M22SignedDivide{'' if page == 'register' else 'Memory'}{width}"
+            site = member + "Effect"
+            inputs = signed_division_vectors(width) if page != "no_access" else [
+                ("valid", 17, -5), ("divisor-zero", -17, 0), ("quotient-overflow", 1 << (width - 1), 1)
+            ]
+            for name, dividend, divisor in inputs:
+                label = f"idiv{width}-{page}-{name}"
+                rax, rdx = signed_division_words(width, dividend, *patterns)
+                result = SignedDivideObservation(Observation(*initial))
+                form = index if page == "register" else index + len(contract["widths"])
+                encoded_divisor = divisor & VALUE_MASK
+                require(call(form, protections[page], rax, rdx, encoded_divisor, ct.byref(result)),
+                        f"{label} did not use or release its original operand")
+                outputs = result.instruction
+                observed = {"output_slots": output_slots(initial, outputs), "exception_code": hex(outputs.exception_code),
+                            "pre_instruction_flags": classify_flags(outputs.pre_flags, INPUT_FLAGS)}
+                if page != "register":
+                    before = bytes(offset) + encoded_divisor.to_bytes(8, "little") + bytes(8 - offset)
+                    actual = bytes(result.bytes_after)
+                    require(actual == before, f"{label} modified the divisor or its neighbors")
+                    observed.update({"bytes_before": before.hex(), "bytes_after": actual.hex()})
+                expected = signed_division_result(width, dividend, divisor, rax, rdx) if divisor and page != "no_access" else None
+                if expected is not None:
+                    require(result.completed and outputs.exception_code == 0 and (outputs.value, outputs.auxiliary) == expected,
+                            f"{label} returned a different quotient, remainder or preserved register part")
+                    observed.update(snapshot(outputs, {"DF": 0}))
+                else:
+                    status = 0xc0000005 if page == "no_access" else (0xc0000094 if divisor == 0 else 0xc0000095)
+                    rva = outputs.exception_pc - library._handle
+                    memory_fault = bool(result.fault_address) and result.access == 0
+                    require(not result.completed and outputs.exception_code == status and rva == sites[site]["rva"] and
+                            (outputs.value, outputs.auxiliary, outputs.flags) == initial and
+                            (result.fault_rax, result.fault_rdx) == (rax, rdx) and
+                            (memory_fault if page == "no_access" else not result.fault_address),
+                            f"{label} did not preserve state at the original divide or memory fault")
+                    observed.update({"fault_rva": rva, "fault_context_rax": hex(result.fault_rax), "fault_context_rdx": hex(result.fault_rdx),
+                                     "fault_flags": instruction_fault_flags(outputs, INPUT_FLAGS),
+                                     "divide_error": {0xc0000094: "zero-divisor", 0xc0000095: "quotient-overflow"}.get(status)})
+                    if memory_fault:
+                        observed.update({"fault_access": "read", "fault_address_confirmed": True})
+                yield {"id": label, "symbol": member, "signed_division": True, "width": width, "page": page,
+                       "dividend": str(dividend), "divisor": str(divisor), "input_rax": hex(rax), "input_rdx": hex(rdx),
+                       "operand_offset": offset, "effect_sites": [site], "observed": observed}
+
+
 def observe_native_effects(dll, map_file, disassembly, contract_file, image_type):
     contract = json.loads(contract_file.read_text(encoding="utf-8"))
     library = ct.WinDLL(str(dll))
@@ -372,6 +479,8 @@ def observe_native_effects(dll, map_file, disassembly, contract_file, image_type
     records.extend(observe_page_cases(library, contract["page_cases"], sites))
     if "memory_shifts" in contract:
         records.extend(observe_memory_shifts(library, contract["memory_shifts"], sites))
+    if "signed_divisions" in contract:
+        records.extend(observe_signed_divides(library, contract["signed_divisions"], sites))
     require(len({row["id"] for row in records}) == len(records), "duplicate effect observation ID")
     return {"fixture_version": contract["version"], "loaded_base": hex(library._handle), "case_count": len(records),
             "records": records, "instruction_sites": sites, "divide_instruction": divide_site}

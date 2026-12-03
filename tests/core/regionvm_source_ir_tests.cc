@@ -127,6 +127,83 @@ TEST(RegionVMSourceIRTest, UnsignedDivideChecksZeroAndOverflowBeforeComputingRes
 	EXPECT_EQ(0u, Evaluate(SourceOp::DivideValid, 1, 0, {{64, 4, ~0ull}, {64, 0, ~0ull}, {64, 0, ~0ull}}).value);
 }
 
+TEST(RegionVMSourceIRTest, SignedDivideRespectsFullDividendAndAsymmetricQuotientRange)
+{
+	const auto signed_form = static_cast<uint64_t>(SourceDivision::Signed);
+	for (uint16_t width : {8, 16, 32, 64}) {
+		SCOPED_TRACE(width);
+		const uint64_t sign = uint64_t(1) << (width - 1);
+		const uint64_t mask = sign | (sign - 1);
+		const auto word = [&](uint64_t value) { return SourceRuntimeBits(width, value & mask, mask); };
+		const std::vector<SourceRuntimeBits> negative{word(-uint64_t(17)), word(mask), word(5)};
+		EXPECT_EQ(1u, Evaluate(SourceOp::DivideValid, 1, signed_form, negative).value);
+		EXPECT_EQ(mask - 2, Evaluate(SourceOp::DivideQuotient, width, signed_form, negative).value);
+		EXPECT_EQ(mask - 1, Evaluate(SourceOp::DivideRemainder, width, signed_form, negative).value);
+		const std::vector<SourceRuntimeBits> min_quotient{word(0), word(sign >> 1), word(sign)};
+		EXPECT_EQ(1u, Evaluate(SourceOp::DivideValid, 1, signed_form, min_quotient).value);
+		EXPECT_EQ(sign, Evaluate(SourceOp::DivideQuotient, width, signed_form, min_quotient).value);
+		EXPECT_EQ(0u, Evaluate(SourceOp::DivideRemainder, width, signed_form, min_quotient).value);
+		EXPECT_EQ(0u, Evaluate(SourceOp::DivideValid, 1, signed_form, {word(sign), word(mask), word(mask)}).value);
+		EXPECT_EQ(0u, Evaluate(SourceOp::DivideValid, 1, signed_form, {word(0), word(0), word(0)}).value);
+		const auto unknown_low = Evaluate(SourceOp::DivideValid, 1, signed_form, {{width, 0, 0}, word(0), word(1)});
+		EXPECT_EQ(0u, unknown_low.defined_mask);
+	}
+}
+
+TEST(RegionVMSourceIRTest, SignedDivideVerificationBindsBothOutputsAndTheGuardToTheSameInputs)
+{
+	SourceAnalysis source;
+	SourceInstruction division;
+	division.rva = 0x1000;
+	division.opcode = cmIdiv;
+	division.bytes = {0x48, 0xf7, 0xf9};
+	division.operands[0].native_kind = otRegistr;
+	division.operands[0].width = 64;
+	division.operands[0].reg = regECX;
+	source.instructions.emplace(division.rva, division);
+	SourceInstruction ret;
+	ret.rva = 0x1003;
+	ret.opcode = cmRet;
+	ret.bytes = {0xc3};
+	source.instructions.emplace(ret.rva, ret);
+	RegionOwnershipPlan ownership;
+	ownership.accepted = true;
+	const OwnedSourceInstruction owner{"signed-divide", {division.rva}};
+	ownership.instructions.emplace(division.rva, owner);
+	ownership.instructions.emplace(ret.rva, owner);
+	ownership.public_entries.push_back({"signed-divide", division.rva});
+	ownership.edges.push_back({{division.rva, ret.rva, true, SourceEdgeKind::Fallthrough}, RegionEdgeKind::PrivateControl,
+		"signed-divide", "signed-divide"});
+	ownership.edges.push_back({{ret.rva, 0, false, SourceEdgeKind::Return}, RegionEdgeKind::Return, "signed-divide", {}});
+	std::vector<SourceRegionIR> regions;
+	ProjectError error;
+	ASSERT_TRUE(LiftSourceRegions(source, ownership, regions, error)) << error.detail;
+	ASSERT_EQ(1u, regions.size());
+	const auto &region = regions.front();
+	const auto &effect = region.effects.front();
+	ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(region, ownership).status);
+	const auto &normal = effect.outcomes.at(0);
+	const auto &failed = region.edges.at(effect.outcomes.at(1).edge.index);
+	const auto &fault_input = region.exits.at(failed.to.exit.index).state;
+	EXPECT_EQ(region.blocks.front().input.registers, fault_input.registers);
+	EXPECT_EQ(region.blocks.front().input.flags, fault_input.flags);
+	const std::pair<const char *, SourceValueId> checked[] = {
+		{"guard", normal.condition}, {"quotient", normal.results.at(0)}, {"remainder", normal.results.at(1)}
+	};
+	for (const auto &node : checked) {
+		auto wrong = region;
+		wrong.values.at(node.second.index).immediate = static_cast<uint64_t>(SourceDivision::Unsigned);
+		const auto mode = VerifySourceStructure(wrong, ownership);
+		EXPECT_EQ("source-divide-contract", mode.reason);
+		RecordProperty(std::string(node.first) + "_unsigned", mode.reason);
+		wrong = region;
+		wrong.values.at(node.second.index).operands[0] = effect.arguments.at(1);
+		const auto operand = VerifySourceStructure(wrong, ownership);
+		EXPECT_EQ("source-divide-contract", operand.reason);
+		RecordProperty(std::string(node.first) + "_changed_operand", operand.reason);
+	}
+}
+
 TEST(RegionVMSourceIRTest, ComputesBothMultiplyHalvesAndSignedOverflow)
 {
 	const std::vector<SourceRuntimeBits> unsigned_max{{64, ~0ull, ~0ull}, {64, ~0ull, ~0ull}};

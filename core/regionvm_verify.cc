@@ -41,6 +41,7 @@ struct Verification {
 	void CheckBlock(const SourceBlock &block);
 	void CheckValue(const SourceValue &value, SourceValueId id) const;
 	void CheckEffect(const SourceEffect &effect, const SourceBlock &block, SourceValueId &token);
+	void CheckIntegerDivide(const SourceEffect &effect) const;
 	bool IsMemoryShiftLoad(const SourceEffect &effect, const SourceBlock &block) const;
 	void CheckState(const SourceState &state) const;
 	void CheckDominates(SourceValueId id, SourcePoint use, SourceValueKind kind, uint16_t width = 0) const;
@@ -144,6 +145,7 @@ void Verification::CheckValue(const SourceValue &value, SourceValueId id) const
 		break;
 	case SourceOp::DivideValid: case SourceOp::DivideQuotient: case SourceOp::DivideRemainder:
 		typed = count == 3 && width(0) == width(1) && width(0) == width(2) &&
+			ScalarWidth(width(0)) && value.immediate <= static_cast<uint64_t>(SourceDivision::Signed) &&
 			value.bits == (value.operation == SourceOp::DivideValid ? 1 : width(0));
 		break;
 	}
@@ -255,6 +257,35 @@ bool Verification::IsMemoryShiftLoad(const SourceEffect &effect, const SourceBlo
 	}
 }
 
+void Verification::CheckIntegerDivide(const SourceEffect &effect) const
+{
+	const auto &contract = effect.contract;
+	Require(effect.arguments.size() == 3 && ScalarWidth(contract.width) &&
+		contract.fault == SourceFaultKind::DivideError && !contract.reads_memory && !contract.writes_memory && !effect.address.valid(),
+		"source-divide-contract", "An integer divide must use one double-width dividend, divisor and arithmetic fault");
+	const auto normal = std::find_if(effect.outcomes.begin(), effect.outcomes.end(), [](const SourceEffectOutcome &outcome) {
+		return outcome.kind == SourceOutcome::Normal;
+	});
+	const auto fault = std::find_if(effect.outcomes.begin(), effect.outcomes.end(), [](const SourceEffectOutcome &outcome) {
+		return outcome.kind == SourceOutcome::Fault;
+	});
+	Require(normal != effect.outcomes.end() && fault != effect.outcomes.end() && normal->results.size() == 2 &&
+		normal->condition.index < ir.values.size() && fault->condition.index < ir.values.size() &&
+		normal->results[0].index < ir.values.size() && normal->results[1].index < ir.values.size(),
+		"source-divide-contract", "An integer divide must have its guarded quotient, remainder and complementary fault");
+	const auto &guard = ir.values.at(normal->condition.index);
+	const auto &failure = ir.values.at(fault->condition.index);
+	const auto &quotient = ir.values.at(normal->results[0].index);
+	const auto &remainder = ir.values.at(normal->results[1].index);
+	Require(guard.operation == SourceOp::DivideValid && guard.bits == 1 && guard.operands == effect.arguments &&
+		failure.operation == SourceOp::Not && failure.bits == 1 && failure.operands.size() == 1 &&
+		failure.operands.front() == normal->condition && quotient.operation == SourceOp::DivideQuotient &&
+		remainder.operation == SourceOp::DivideRemainder && quotient.immediate == guard.immediate &&
+		remainder.immediate == guard.immediate && quotient.bits == contract.width && remainder.bits == contract.width &&
+		quotient.operands == effect.arguments && remainder.operands == effect.arguments,
+		"source-divide-contract", "The divide guard, quotient and remainder must use the same operands and signedness");
+}
+
 void Verification::CheckEffect(const SourceEffect &effect, const SourceBlock &block, SourceValueId &token)
 {
 	const auto &contract = effect.contract;
@@ -274,6 +305,8 @@ void Verification::CheckEffect(const SourceEffect &effect, const SourceBlock &bl
 		CheckDominates(effect.call_state.rflags_rest, effect.point, SourceValueKind::Bits, 64);
 		CheckDominates(effect.call_state.token, effect.point, SourceValueKind::EffectToken);
 	}
+	if (effect.kind == SourceEffectKind::IntegerDivide)
+		CheckIntegerDivide(effect);
 	Require(!memory || (ScalarWidth(contract.width) && effect.address.valid() && contract.fault == SourceFaultKind::Memory &&
 		contract.requires_write_access == (contract.writes_memory || IsMemoryShiftLoad(effect, block))),
 		"source-effect-contract", "A memory effect has incompatible access, fault or width information");
