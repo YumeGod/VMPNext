@@ -41,6 +41,10 @@ struct LocalSourceCatch {
 	uint32_t scope_rva = 0;
 	uint32_t frame_bytes = 0;
 	uint32_t first_cleanup_rva = 0;
+	uint32_t private_call_rva = 0;
+	uint32_t private_continuation_rva = 0;
+	uint32_t callee_rva = 0;
+	uint32_t callee_stack_bytes = 0;
 };
 
 struct LocalSourceCleanup {

@@ -78,6 +78,11 @@ struct SourceState {
 	std::array<SourceXmmRegister, 16> xmm;
 };
 
+constexpr bool IsWin64SourceNonvolatileGpr(size_t index)
+{
+	return index == 3 || (index >= 5 && index <= 7) || (index >= 12 && index < 16);
+}
+
 struct SourcePhiInput {
 	SourceEdgeId edge;
 	SourceValueId value;

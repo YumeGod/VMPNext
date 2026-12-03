@@ -443,7 +443,11 @@ std::string SourceOwnershipJson(const BuildResult &result, const std::string &id
 	AppendArray(json, source.function_ranges, [](std::string &text, const SourceFunctionRange &range) {
 		text += "{\"begin_rva\":" + std::to_string(range.begin_rva) + ",\"end_rva\":" + std::to_string(range.end_rva) +
 			",\"unwind_rva\":" + std::to_string(range.unwind_rva) + ",\"record_rva\":" + std::to_string(range.record_rva) +
-			",\"unwind_flags\":" + (range.unwind_flags != 0xff ? std::to_string(range.unwind_flags) : "null") + "}";
+			",\"unwind_flags\":" + (range.unwind_flags != 0xff ? std::to_string(range.unwind_flags) : "null");
+		if (range.fixed_frame_bytes)
+			text += ",\"fixed_frame_bytes\":" + std::to_string(range.fixed_frame_bytes) +
+				",\"prologue_end_rva\":" + std::to_string(range.prologue_end_rva);
+		text += '}';
 	});
 	if (!source.exception_handlers.empty()) {
 		json += ",\n  \"exception_handlers\":";
@@ -665,6 +669,11 @@ std::string SourceLiftJson(const BuildResult &result, const std::string &id)
 				if (witness.first_cleanup_rva)
 					entry += ",\"cleanup_entry_rva\":" + std::to_string(witness.first_cleanup_rva) +
 						",\"cleanup_entry_block\":" + SourceIdJson(edge.to.block) + ",\"abnormal_termination\":true";
+				if (witness.private_call_rva)
+					entry += ",\"private_call_rva\":" + std::to_string(witness.private_call_rva) +
+						",\"private_continuation_rva\":" + std::to_string(witness.private_continuation_rva) +
+						",\"callee_rva\":" + std::to_string(witness.callee_rva) +
+						",\"callee_stack_bytes_at_fault\":" + std::to_string(witness.callee_stack_bytes);
 				entry += '}';
 			});
 		}

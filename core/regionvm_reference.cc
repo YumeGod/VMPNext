@@ -66,11 +66,12 @@ struct RuntimeValue {
 };
 
 struct ActiveFrame {
-	ActiveFrame(uint32_t rva, SourceRuntimeBits stack, uint64_t destination = 0)
-		: rva(rva), stack(stack), destination(destination) {}
+	ActiveFrame(uint32_t rva, SourceRuntimeBits stack, uint64_t destination = 0, SourceBlockId caller = {})
+		: rva(rva), stack(stack), destination(destination), caller(caller) {}
 	uint32_t rva;
 	SourceRuntimeBits stack;
 	uint64_t destination;
+	SourceBlockId caller;
 };
 
 class Execution {
@@ -90,6 +91,7 @@ private:
 	SourceEdgeId Step(const SourceBlock &block, SourceEdgeId incoming);
 	SourceEdgeId Perform(const SourceEffect &effect, const SourceBlock &block);
 	void EnterLocalCatch(const SourceEffect &effect, const SourceEdge &edge);
+	void UnwindPrivateFrame(const SourceCatchTransfer &transfer, const SourceBlock &fault);
 	SourceEdgeId PerformReviewedCall(const SourceEffect &effect);
 	SourceMachineState ReadState(const SourceState &state) const;
 	void ObserveTransition(const SourceEdge &edge);
@@ -686,7 +688,7 @@ void Execution::ObserveTransition(const SourceEdge &edge)
 			push.outcome == SourceOutcome::Normal && push.has_address && push.address == stack.value &&
 			push.arguments.size() == 1 && push.arguments.front().bits == 64 && push.arguments.front().defined_mask == WidthMask(64),
 			"A private continuation was not stored to the new source frame");
-		frames_.emplace_back(target.origin.instruction_rva, stack, push.arguments.front().value);
+		frames_.emplace_back(target.origin.instruction_rva, stack, push.arguments.front().value, from.id);
 	} else {
 		Require(frames_.size() > 1 && CheckedAddress(input_.image_base, target.origin.instruction_rva,
 			"A private return address overflows") == frames_.back().destination,
@@ -785,30 +787,81 @@ SourceEdgeId Execution::Perform(const SourceEffect &effect, const SourceBlock &b
 	return outcome->edge;
 }
 
+bool MatchesFixedStack(const SourceRuntimeBits &entry, const SourceRuntimeBits &current, uint32_t bytes)
+{
+	return entry.bits == 64 && current.bits == 64 && entry.defined_mask == WidthMask(64) && current.defined_mask == WidthMask(64) &&
+		entry.value >= bytes && current.value == entry.value - bytes;
+}
+
+void Execution::UnwindPrivateFrame(const SourceCatchTransfer &transfer, const SourceBlock &fault)
+{
+	const auto &witness = transfer.witness;
+	Require(frames_.size() == 2 && frames_.front().rva == witness.function_rva && frames_.back().rva == witness.callee_rva &&
+		frames_.back().caller.valid(), "The original private CALL activation is absent at its source fault", SourceExecutionStatus::Unmodeled);
+	const auto &callee = frames_.back();
+	const auto &caller = region_.blocks.at(callee.caller.index);
+	const auto expected_return = CheckedAddress(input_.image_base, witness.private_continuation_rva, "The original private continuation overflows");
+	Require(caller.origin.instruction_rva == witness.private_call_rva && callee.destination == expected_return,
+		"The active private CALL does not identify the witnessed original continuation", SourceExecutionStatus::Unmodeled);
+	const auto &fault_stack = Read(fault.input.registers[4]).bits;
+	const auto &restored = Read(transfer.state.registers[4]).bits;
+	const auto &before_call = Read(caller.input.registers[4]).bits;
+	Require(MatchesFixedStack(callee.stack, fault_stack, witness.callee_stack_bytes) && MatchesFixedStack(restored, callee.stack, 8) &&
+		MatchesFixedStack(before_call, restored, 0), "Private Win64 unwind could not restore the exact caller stack pointer",
+		SourceExecutionStatus::Unmodeled);
+	SourceRuntimeBits saved_return;
+	// This is a dispatch witness, outside the original instruction effect stream.
+	Require(environment_.InspectCallStack(callee.stack.value, 64, saved_return) && saved_return.bits == 64 &&
+		saved_return.defined_mask == WidthMask(64) && saved_return.value == expected_return,
+		"The private return slot is unreadable, undefined, or no longer matches the original CALL continuation", SourceExecutionStatus::Unmodeled);
+	const auto same_port = [&](SourceValueId saved, SourceValueId actual) {
+		const auto &left = Read(saved).bits;
+		const auto &right = Read(actual).bits;
+		Require(left.bits == right.bits && left.defined_mask == right.defined_mask && !((left.value ^ right.value) & left.defined_mask),
+			"Private Win64 unwind could not preserve an original nonvolatile machine port", SourceExecutionStatus::Unmodeled);
+	};
+	for (size_t i = 0; i < caller.input.registers.size(); ++i) {
+		if (IsWin64SourceNonvolatileGpr(i))
+			same_port(caller.input.registers[i], transfer.state.registers[i]);
+	}
+	if (region_.tracks_xmm) {
+		for (size_t i = 6; i < caller.input.xmm.size(); ++i) {
+			same_port(caller.input.xmm[i].low, transfer.state.xmm[i].low);
+			same_port(caller.input.xmm[i].high, transfer.state.xmm[i].high);
+		}
+	}
+	frames_.pop_back();
+}
+
 void Execution::EnterLocalCatch(const SourceEffect &effect, const SourceEdge &edge)
 {
 	const auto &transfer = region_.local_catches.at(edge.id);
 	const auto &witness = transfer.witness;
 	Require(effect.contract.fault == SourceFaultKind::Memory || effect.contract.fault == SourceFaultKind::DivideError,
 		"Local C exception replay requires a modeled synchronous fault");
-	Require(frames_.size() == 1 && frames_.back().rva == witness.function_rva,
-		"Local C exception replay cannot unwind an active call frame", SourceExecutionStatus::Unmodeled);
 	const auto &block = region_.blocks.at(effect.point.block.index);
+	result_.state = ReadState(block.input);
+	result_.fault = effect.contract.fault;
+	result_.memory_fault = result_.effects.back().memory_fault;
 	const auto &target = region_.blocks.at(edge.to.block.index);
 	const uint32_t target_rva = witness.first_cleanup_rva ? witness.first_cleanup_rva : witness.handler_rva;
 	Require(target_rva == target.origin.instruction_rva && !target.origin.substep && !pending_local_catch_.handler_rva &&
-		transfer.state.registers[4] == block.input.registers[4] && Read(transfer.state.token).token == effect_token_,
+		Read(transfer.state.token).token == effect_token_,
 		"Local C exception transfer disagrees with the original handler, stack pointer or effect token");
-	const auto &entry_stack = frames_.front().stack;
 	const auto &current_stack = Read(transfer.state.registers[4]).bits;
-	Require(witness.frame_bytes && entry_stack.defined_mask == WidthMask(64) && current_stack.defined_mask == WidthMask(64) &&
-		entry_stack.value >= witness.frame_bytes && current_stack.value == entry_stack.value - witness.frame_bytes,
+	Require(witness.frame_bytes && MatchesFixedStack(frames_.front().stack, current_stack, witness.frame_bytes),
 		"The faulting source stack pointer does not match the proved fixed Win64 frame", SourceExecutionStatus::Unmodeled);
+	if (witness.private_call_rva) {
+		UnwindPrivateFrame(transfer, block);
+	} else {
+		Require(frames_.size() == 1 && frames_.back().rva == witness.function_rva && transfer.state.registers[4] == block.input.registers[4],
+			"Local C exception replay has no witnessed unwind of the active call frame", SourceExecutionStatus::Unmodeled);
+	}
 	const SourceCaughtFault caught{effect.origin, witness.handler_rva, witness.scope_rva, effect.contract.fault,
-		result_.effects.back().memory_fault};
+		result_.effects.back().memory_fault, witness.private_call_rva, witness.private_continuation_rva};
 	if (witness.first_cleanup_rva) {
 		const auto &abnormal = Read(transfer.state.registers[1]).bits;
-		Require(transfer.state.registers[2] == block.input.registers[4] && transfer.state.registers[5] == block.input.registers[4],
+		Require(transfer.state.registers[2] == transfer.state.registers[4],
 			"A C cleanup lacks its original establisher frame binding");
 		Require(abnormal.bits == 64 && abnormal.defined_mask == 0xff && (abnormal.value & 0xff) == 1,
 			"A C cleanup lacks its Win64 abnormal-termination BOOLEAN");
@@ -816,6 +869,8 @@ void Execution::EnterLocalCatch(const SourceEffect &effect, const SourceEdge &ed
 	} else {
 		result_.caught_faults.push_back(caught);
 	}
+	result_.fault = SourceFaultKind::None;
+	result_.memory_fault = {};
 }
 
 SourceEdgeId Execution::Step(const SourceBlock &block, SourceEdgeId incoming)

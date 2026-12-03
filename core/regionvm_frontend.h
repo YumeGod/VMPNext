@@ -80,6 +80,8 @@ struct SourceFunctionRange {
 	uint32_t record_rva = 0;
 	uint8_t unwind_flags = 0xff;
 	uint32_t chained_unwind_rva = 0;
+	uint32_t fixed_frame_bytes = 0;
+	uint32_t prologue_end_rva = 0;
 };
 
 enum class SourceExceptionScopeKind { Filter, CatchAll, Finally };
@@ -112,6 +114,7 @@ struct SourceExceptionScope {
 	bool constant_accept = false;
 	std::vector<SourceCleanupCopy> cleanup_copies;
 	std::vector<SourceCleanupStep> cleanup_body;
+	uint32_t cleanup_setup_rva = 0;
 };
 
 // Original unwind metadata with optional evidence for a fixed-frame local catch.

@@ -142,6 +142,8 @@ struct SourceCaughtFault {
 	uint32_t scope_rva = 0;
 	SourceFaultKind fault = SourceFaultKind::None;
 	SourceMemoryFault memory_fault;
+	uint32_t private_call_rva = 0;
+	uint32_t private_continuation_rva = 0;
 };
 
 struct SourceExecutionResult {

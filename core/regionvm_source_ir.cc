@@ -536,7 +536,7 @@ private:
 	SourceValueId Effect(SourceEffectKind kind, const SourceEffectContract &contract, SourceValueId address,
 		std::vector<SourceValueId> args = {}, SourceValueId normal_condition = {});
 	SourceState NewState(SourceOp op);
-	SourceState LocalCatchState(bool enters_cleanup);
+	SourceState LocalCatchState(const LocalSourceCatch *fault);
 	void AppendInputs(SourceBlock &block, SourceEdgeId edge, const SourceState &state);
 	void BeginBlocks();
 	void BuildEntries();
@@ -647,12 +647,19 @@ SourceState LiftBuilder::NewState(SourceOp op)
 	return result;
 }
 
-SourceState LiftBuilder::LocalCatchState(bool enters_cleanup)
+SourceState LiftBuilder::LocalCatchState(const LocalSourceCatch *fault)
 {
 	SourceState state;
+	const bool enters_cleanup = fault && fault->first_cleanup_rva;
+	const bool crosses_frame = fault && fault->private_call_rva;
+	const bool preserve_nonvolatile = !fault || crosses_frame;
+	const auto rsp = block_->input.registers[regESP];
+	const auto parent_stack = crosses_frame ? Value(SourceOp::Add, 64, {rsp, Constant(64, fault->callee_stack_bytes + 8)}) : rsp;
 	for (size_t i = 0; i < state.registers.size(); ++i) {
-		if (i == regESP || (enters_cleanup && (i == regEBP || i == regEDX))) {
-			state.registers[i] = block_->input.registers[regESP];
+		if (i == regESP || (enters_cleanup && i == regEDX)) {
+			state.registers[i] = parent_stack;
+		} else if (preserve_nonvolatile && IsWin64SourceNonvolatileGpr(i)) {
+			state.registers[i] = block_->input.registers[i];
 		} else {
 			const auto unknown = Value(SourceOp::Undefined, 64);
 			// PTERMINATION_HANDLER takes a BOOLEAN in CL and the establisher
@@ -664,9 +671,11 @@ SourceState LiftBuilder::LocalCatchState(bool enters_cleanup)
 		flag = Value(SourceOp::Undefined, 1);
 	state.rflags_rest = Value(SourceOp::Undefined, 64);
 	if (region_.tracks_xmm) {
-		for (auto &reg : state.xmm) {
-			reg.low = Value(SourceOp::Undefined, 64);
-			reg.high = Value(SourceOp::Undefined, 64);
+		for (size_t i = 0; i < state.xmm.size(); ++i) {
+			if (preserve_nonvolatile && i >= 6)
+				state.xmm[i] = block_->input.xmm[i];
+			else
+				state.xmm[i] = {Value(SourceOp::Undefined, 64), Value(SourceOp::Undefined, 64)};
 		}
 	}
 	return state;
@@ -715,11 +724,19 @@ SourceValueId LiftBuilder::Address(const SourceOperand &operand)
 	}
 	RequireLift(!operand.has_relocation, "Unsupported relocation in the effective address");
 	auto value = Constant(width, operand.native_kind & otValue ? operand.value : 0);
+	const auto cleanup = region_.local_cleanups.find(instruction_->rva);
+	const auto frame_register = [&](uint8_t reg) -> uint8_t {
+		// The proved funclet setup copies the establisher frame into physical RBP.
+		// Keep the caller's virtual RBP intact while addressing that frame.
+		if (reg == regEBP && cleanup != region_.local_cleanups.end() && cleanup->second.exceptional)
+			return regESP;
+		return reg;
+	};
 	if (base)
-		value = Value(SourceOp::Add, width, {value, ReadRegister({operand.base_reg, width})});
+		value = Value(SourceOp::Add, width, {value, ReadRegister({frame_register(operand.base_reg), width})});
 	if (index) {
 		RequireLift(operand.scale_shift <= 3, "Unsupported effective-address scale");
-		auto reg = ReadRegister({operand.reg, width});
+		auto reg = ReadRegister({frame_register(operand.reg), width});
 		if (operand.scale_shift)
 			reg = Value(SourceOp::MulLow, width, {reg, Constant(width, uint64_t(1) << operand.scale_shift)});
 		value = Value(SourceOp::Add, width, {value, reg});
@@ -798,7 +815,7 @@ SourceValueId LiftBuilder::Effect(SourceEffectKind kind, const SourceEffectContr
 	SourceState catch_state;
 	if (has_local_catch) {
 		RequireLift(!IsRepeatedMove(*instruction_), "Local C exception replay cannot dispatch a fault during a repeated string instruction");
-		catch_state = LocalCatchState(local->second.first_cleanup_rva != 0);
+		catch_state = LocalCatchState(&local->second);
 	}
 	const auto fault_condition = normal_condition.valid() ? Value(SourceOp::Not, 1, {normal_condition}) : SourceValueId();
 	SourceEffect effect;
@@ -1572,7 +1589,7 @@ void LiftBuilder::BindTerminator()
 	const auto cleanup = region_.local_cleanups.find(rva);
 	if (cleanup != region_.local_cleanups.end() && cleanup->second.last) {
 		const auto token = state_.token;
-		state_ = LocalCatchState(false);
+		state_ = LocalCatchState(nullptr);
 		state_.token = token;
 		AddControl(blocks_.at(cleanup->second.next_rva), SourceEdgeRole::CleanupContinuation);
 		return;

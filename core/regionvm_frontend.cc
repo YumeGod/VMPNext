@@ -1028,24 +1028,6 @@ bool HasRbpSaveUnwind(const ImageView &image, const SourceFunctionRange &range, 
 		image.Byte(unwind.offset + 4) == push_end && image.Byte(unwind.offset + 5) == ((regEBP << 4) | UWOP_PUSH_NONVOL);
 }
 
-bool IsConstantAcceptFilter(const ImageView &image, const SourceFunctionRange &range,
-	const std::set<uint32_t> &slots)
-{
-	// MSVC's framed filter saves RBP in the dispatcher's stack frame, uses the
-	// supplied establisher frame as RBP, restores RBP and returns one in EAX.
-	static constexpr uint8_t framed[] = {0x40, 0x55, 0x48, 0x8b, 0xea, 0xb8, 1, 0, 0, 0, 0x5d, 0xc3};
-	const auto size = range.end_rva - range.begin_rva;
-	const auto code = image.Backing(range.begin_rva);
-	if (!HasRbpSaveUnwind(image, range, 2) || size < sizeof(framed) || size > sizeof(framed) + 15 || code.available < size ||
-		!NoRelocations(slots, range.begin_rva, range.end_rva))
-		return false;
-	for (uint32_t i = 0; i < size; ++i) {
-		if (image.Byte(code.offset + i) != (i < sizeof(framed) ? framed[i] : 0xcc))
-			return false;
-	}
-	return true;
-}
-
 const SourceFunctionRange *SourceFunctionAt(const SourceAnalysis &analysis, uint32_t rva)
 {
 	const auto range = std::lower_bound(analysis.function_ranges.begin(), analysis.function_ranges.end(), rva,
@@ -1067,6 +1049,113 @@ bool IsFrameRegister(const SourceOperand &operand, uint8_t reg)
 	return operand.native_kind == otRegistr && operand.width == 64 && operand.reg == reg;
 }
 
+bool IsStackAdjustment(const SourceInstruction &instruction, IntelCommandType opcode, uint32_t bytes)
+{
+	const auto &amount = instruction.operands[1];
+	return instruction.opcode == opcode && IsFrameRegister(instruction.operands[0], regESP) &&
+		amount.native_kind == otValue && !amount.has_relocation && amount.value == bytes &&
+		(amount.value_width != 8 || bytes < 128);
+}
+
+void ReadFixedStackFrames(const ImageView &image, SourceAnalysis &analysis, const std::set<uint32_t> &slots)
+{
+	for (auto &range : analysis.function_ranges) {
+		if (range.unwind_flags & ~(UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER))
+			continue;
+		const auto info = image.Backing(range.unwind_rva);
+		if (info.available < 8 || (image.Byte(info.offset) & 7) != 1 || image.Byte(info.offset + 2) != 1 || image.Byte(info.offset + 3))
+			continue;
+		const auto prologue_size = image.Byte(info.offset + 1);
+		const auto alloc = image.Byte(info.offset + 5);
+		if (!prologue_size || prologue_size >= range.end_rva - range.begin_rva || image.Byte(info.offset + 4) != prologue_size ||
+			(alloc & 15) != UWOP_ALLOC_SMALL)
+			continue;
+		const uint32_t frame_bytes = ((alloc >> 4) + 1) * 8;
+		const uint32_t end = range.begin_rva + prologue_size;
+		const auto next = analysis.instructions.lower_bound(end);
+		if (next == analysis.instructions.begin() || !NoRelocations(slots, range.begin_rva, end))
+			continue;
+		const auto &adjust = std::prev(next)->second;
+		if (adjust.rva >= range.begin_rva && uint64_t(adjust.rva) + adjust.bytes.size() == end && IsStackAdjustment(adjust, cmSub, frame_bytes)) {
+			range.fixed_frame_bytes = frame_bytes;
+			range.prologue_end_rva = end;
+		}
+	}
+}
+
+struct CFuncletFrame {
+	uint32_t setup_rva = 0;
+	uint32_t body_rva = 0;
+	uint32_t private_bytes = 0;
+};
+
+bool ReadCFuncletFrame(const ImageView &image, const SourceAnalysis &analysis, const std::set<uint32_t> &slots,
+	const SourceFunctionRange &range, CFuncletFrame &frame)
+{
+	if (!NoRelocations(slots, range.begin_rva, range.end_rva))
+		return false;
+	uint32_t pc = range.begin_rva;
+	const auto *push = NextSourceInstruction(analysis, pc, range.end_rva);
+	if (!push || push->opcode != cmPush || !IsFrameRegister(push->operands[0], regEBP))
+		return false;
+	const auto push_end = static_cast<uint8_t>(pc - range.begin_rva);
+	const auto *setup = NextSourceInstruction(analysis, pc, range.end_rva);
+	if (setup && setup->opcode == cmSub) {
+		const auto info = image.Backing(range.unwind_rva);
+		const auto end = pc - range.begin_rva;
+		if (range.unwind_flags || info.available < 8 || image.Byte(info.offset) != 1 || image.Byte(info.offset + 1) != end ||
+			image.Byte(info.offset + 2) != 2 || image.Byte(info.offset + 3) || image.Byte(info.offset + 4) != end ||
+			(image.Byte(info.offset + 5) & 15) != UWOP_ALLOC_SMALL || image.Byte(info.offset + 6) != push_end ||
+			image.Byte(info.offset + 7) != ((regEBP << 4) | UWOP_PUSH_NONVOL))
+			return false;
+		frame.private_bytes = ((image.Byte(info.offset + 5) >> 4) + 1) * 8;
+		if (!IsStackAdjustment(*setup, cmSub, frame.private_bytes))
+			return false;
+		setup = NextSourceInstruction(analysis, pc, range.end_rva);
+	} else if (!HasRbpSaveUnwind(image, range, push_end)) {
+		return false;
+	}
+	if (!setup || setup->opcode != cmMov || !IsFrameRegister(setup->operands[0], regEBP) || !IsFrameRegister(setup->operands[1], regEDX))
+		return false;
+	frame.setup_rva = setup->rva;
+	frame.body_rva = pc;
+	return true;
+}
+
+bool CheckCFuncletReturn(const ImageView &image, const SourceAnalysis &analysis, const SourceFunctionRange &range,
+	const CFuncletFrame &frame, uint32_t pc)
+{
+	const auto *pop = NextSourceInstruction(analysis, pc, range.end_rva);
+	if (frame.private_bytes) {
+		if (!pop || !IsStackAdjustment(*pop, cmAdd, frame.private_bytes))
+			return false;
+		pop = NextSourceInstruction(analysis, pc, range.end_rva);
+	}
+	if (!pop || pop->opcode != cmPop || !IsFrameRegister(pop->operands[0], regEBP))
+		return false;
+	const auto *ret = NextSourceInstruction(analysis, pc, range.end_rva);
+	if (!ret || ret->opcode != cmRet || ret->operands[0].native_kind || ret->bytes.size() != 1)
+		return false;
+	const auto padding = image.Backing(pc);
+	for (uint32_t i = 0; i < range.end_rva - pc; ++i) {
+		if (i >= padding.available || image.Byte(padding.offset + i) != 0xcc)
+			return false;
+	}
+	return true;
+}
+
+bool IsConstantAcceptFilter(const ImageView &image, const SourceAnalysis &analysis, const SourceFunctionRange &range,
+	const std::set<uint32_t> &slots)
+{
+	CFuncletFrame frame;
+	if (!ReadCFuncletFrame(image, analysis, slots, range, frame))
+		return false;
+	uint32_t pc = frame.body_rva;
+	const auto *one = NextSourceInstruction(analysis, pc, range.end_rva);
+	return one && one->opcode == cmMov && one->operands[0].native_kind == otRegistr && one->operands[0].reg == regEAX &&
+		one->operands[0].width == 32 && one->operands[1].native_kind == otValue && one->operands[1].value == 1 &&
+		CheckCFuncletReturn(image, analysis, range, frame, pc);
+}
 uint64_t CleanupFrameOffset(const SourceOperand &operand)
 {
 	return operand.native_kind & otValue ? operand.value : 0;
@@ -1112,6 +1201,8 @@ bool CleanupDataStep(const SourceInstruction &instruction, uint32_t frame_bytes,
 			const bool gpr = operand.native_kind == otRegistr && operand.reg < 16 && operand.reg != regESP && operand.reg != regEBP;
 			const bool immediate = operand.native_kind == otValue && i;
 			if ((!gpr && !immediate) || operand.has_relocation)
+				return false;
+			if (moves && !i && operand.reg > regEDX && (operand.reg < regR8 || operand.reg > regR11))
 				return false;
 		}
 	}
@@ -1166,24 +1257,17 @@ bool ReadFrameCleanup(const ImageView &image, const SourceAnalysis &analysis, co
 	SourceExceptionScope &cleanup, const SourceExceptionScope &catch_scope, uint32_t frame_bytes)
 {
 	const auto *range = SourceFunctionAt(analysis, cleanup.handler_rva);
-	if (!range || !NoRelocations(slots, range->begin_rva, range->end_rva))
+	CFuncletFrame frame;
+	if (!range || !ReadCFuncletFrame(image, analysis, slots, *range, frame))
 		return false;
-	uint32_t exceptional = range->begin_rva;
-	const auto *push = NextSourceInstruction(analysis, exceptional, range->end_rva);
-	if (!push || push->opcode != cmPush || !IsFrameRegister(push->operands[0], regEBP) ||
-		!HasRbpSaveUnwind(image, *range, static_cast<uint8_t>(push->bytes.size())))
-		return false;
-	const auto *establish = NextSourceInstruction(analysis, exceptional, range->end_rva);
-	if (!establish || establish->opcode != cmMov || !IsFrameRegister(establish->operands[0], regEBP) ||
-		!IsFrameRegister(establish->operands[1], regEDX))
-		return false;
+	uint32_t exceptional = frame.body_rva;
 
 	// The dispatcher owns the funclet's private stack. The body uses only the
 	// established frame, scalar values and forward control within the funclet.
 	std::vector<SourceCleanupCopy> copies;
 	std::map<uint32_t, const SourceInstruction *> instructions;
 	const auto *body = NextSourceInstruction(analysis, exceptional, range->end_rva);
-	while (body && body->opcode != cmPop) {
+	while (body && body->opcode != (frame.private_bytes ? cmAdd : cmPop)) {
 		instructions.emplace(body->rva, body);
 		if (IsFrameCleanupStore(*body, regEBP, frame_bytes)) {
 			copies.push_back({0, body->rva, static_cast<uint32_t>(CleanupFrameOffset(body->operands[0])),
@@ -1191,21 +1275,12 @@ bool ReadFrameCleanup(const ImageView &image, const SourceAnalysis &analysis, co
 		}
 		body = NextSourceInstruction(analysis, exceptional, range->end_rva);
 	}
-	if (instructions.empty() || !body || !IsFrameRegister(body->operands[0], regEBP))
+	if (instructions.empty() || !body || !CheckCFuncletReturn(image, analysis, *range, frame, body->rva))
 		return false;
 	const bool linear_stores = copies.size() == instructions.size();
 	instructions.emplace(body->rva, body);
-	const auto *ret = NextSourceInstruction(analysis, exceptional, range->end_rva);
-	if (!ret || ret->bytes.size() != 1 || ret->bytes.front() != 0xc3)
-		return false;
-	const auto padding = image.Backing(exceptional);
-	for (uint32_t i = 0; i < range->end_rva - exceptional; ++i) {
-		if (i >= padding.available || image.Byte(padding.offset + i) != 0xcc)
-			return false;
-	}
-
 	std::vector<SourceCleanupStep> steps;
-	if (!ReadCleanupBody(analysis, frame_bytes, establish->rva, instructions, steps))
+	if (!ReadCleanupBody(analysis, frame_bytes, frame.setup_rva, instructions, steps))
 		return false;
 	// Optionally identify duplicate inline writes for reporting. Ordinary control
 	// executes its own code even when the compiler emits a different normal path.
@@ -1238,6 +1313,7 @@ bool ReadFrameCleanup(const ImageView &image, const SourceAnalysis &analysis, co
 	}
 	cleanup.cleanup_copies = std::move(copies);
 	cleanup.cleanup_body = std::move(steps);
+	cleanup.cleanup_setup_rva = frame.setup_rva;
 	return true;
 }
 
@@ -1256,28 +1332,14 @@ void ReadLocalCatchEvidence(const ImageView &image, const SourceAnalysis &analys
 		return;
 	const auto *filter = SourceFunctionAt(analysis, scope.filter_rva);
 	scope.constant_accept = scope.kind == SourceExceptionScopeKind::CatchAll ||
-		(filter && IsConstantAcceptFilter(image, *filter, slots));
+		(filter && IsConstantAcceptFilter(image, analysis, *filter, slots));
 	if (!scope.constant_accept)
 		return;
 
-	const auto info = image.Offset(handler.unwind_rva, 8);
-	const auto prologue_size = image.Byte(info + 1);
-	const auto alloc = image.Byte(info + 5);
-	if (image.Byte(info + 2) != 1 || image.Byte(info + 3) || image.Byte(info + 4) != prologue_size ||
-		(alloc & 15) != UWOP_ALLOC_SMALL)
-		return;
-	const uint32_t frame_bytes = ((alloc >> 4) + 1) * 8;
-	const std::vector<uint8_t> sub_rsp = frame_bytes < 128 ?
-		std::vector<uint8_t>{0x48, 0x83, 0xec, static_cast<uint8_t>(frame_bytes)} :
-		std::vector<uint8_t>{0x48, 0x81, 0xec, 0x80, 0, 0, 0};
-	const uint64_t prologue_end = uint64_t(handler.function_begin_rva) + prologue_size;
-	if (prologue_size < sub_rsp.size() || prologue_end > scope.begin_rva ||
-		!NoRelocations(slots, handler.function_begin_rva, prologue_end))
-		return;
-	const auto instruction = analysis.instructions.find(static_cast<uint32_t>(prologue_end - sub_rsp.size()));
-	if (instruction != analysis.instructions.end() && instruction->second.bytes == sub_rsp &&
-		(!cleanup || ReadFrameCleanup(image, analysis, slots, *cleanup, scope, frame_bytes)))
-		handler.fixed_frame_bytes = frame_bytes;
+	const auto *range = SourceFunctionAt(analysis, handler.function_begin_rva);
+	if (range && range->fixed_frame_bytes && range->prologue_end_rva <= scope.begin_rva &&
+		(!cleanup || ReadFrameCleanup(image, analysis, slots, *cleanup, scope, range->fixed_frame_bytes)))
+		handler.fixed_frame_bytes = range->fixed_frame_bytes;
 }
 
 void ReadExceptionScopes(const ImageView &image, const std::set<uint32_t> &slots, SourceAnalysis &analysis)
@@ -1589,6 +1651,7 @@ bool AnalyzeSourceImage(IArchitecture &source, const SourceImageSnapshot &snapsh
 		ControlReader decoder(image, snapshot.bytes, *file, facts);
 		decoder.EnqueueRoots();
 		decoder.ReadQueued();
+		ReadFixedStackFrames(image, facts, slots);
 		ReadExceptionScopes(image, slots, facts);
 		if (exceptions == SourceExceptionMode::LocalReplay) {
 			decoder.EnqueueLocalCatchTargets(selection);

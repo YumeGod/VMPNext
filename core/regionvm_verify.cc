@@ -41,6 +41,11 @@ struct MachinePort {
 	Kind kind;
 	size_t index = 0;
 
+	bool Nonvolatile() const
+	{
+		return (kind == Register && IsWin64SourceNonvolatileGpr(index)) || ((kind == XmmLow || kind == XmmHigh) && index >= 6);
+	}
+
 	SourceValueId Value(const SourceState &state) const
 	{
 		switch (kind) {
@@ -504,16 +509,32 @@ void Verification::CheckLocalCatch(const SourceEffect &effect, const SourceEffec
 	Require(record.witness.function_rva == witness.function_rva && record.witness.handler_rva == witness.handler_rva &&
 		record.witness.scope_rva == witness.scope_rva && record.witness.frame_bytes == witness.frame_bytes &&
 		record.witness.first_cleanup_rva == witness.first_cleanup_rva && target.origin.instruction_rva == target_rva &&
+		record.witness.private_call_rva == witness.private_call_rva && record.witness.private_continuation_rva == witness.private_continuation_rva &&
+		record.witness.callee_rva == witness.callee_rva && record.witness.callee_stack_bytes == witness.callee_stack_bytes &&
 		!target.origin.substep && !block.origin.substep,
 		"source-catch-witness", "The original source scope, fixed frame or landing block disagrees with its ownership witness");
 	CheckState(record.state);
+	const auto stack = record.state.registers[4];
+	if (witness.private_call_rva) {
+		const auto &restore = ir.values.at(stack.index);
+		Require(restore.operation == SourceOp::Add && restore.operands.size() == 2 && restore.operands[0] == block.input.registers[4],
+			"source-catch-stack", "The private unwind must restore RSP from the original callee frame");
+		const auto &distance = ir.values.at(restore.operands[1].index);
+		Require(distance.operation == SourceOp::Constant && distance.immediate == witness.callee_stack_bytes + 8,
+			"source-catch-stack", "The original unwind allocation and saved return slot must determine the caller RSP");
+		CheckDominates(stack, effect.point, SourceValueKind::Bits, 64);
+	} else {
+		Require(stack == block.input.registers[4], "source-catch-stack", "A same-frame catch must preserve the original stack pointer");
+	}
 	std::set<SourceValueId> undefined;
 	ForMachinePort(record.state, ir.tracks_xmm, [&](MachinePort port) {
 		const auto value = port.Value(record.state);
 		if (port.kind == MachinePort::Token)
 			Require(value == outcome.token, "source-catch-token", "A local handler lacks the original fault outcome's effect token");
-		else if (port.kind == MachinePort::Register && (port.index == 4 || (witness.first_cleanup_rva && (port.index == 2 || port.index == 5))))
-			Require(value == block.input.registers[4], "source-catch-stack", "Local dispatch must preserve the faulting instruction's original establisher frame");
+		else if (port.kind == MachinePort::Register && (port.index == 4 || (witness.first_cleanup_rva && port.index == 2)))
+			Require(value == stack, "source-catch-stack", "Local dispatch must use the original establisher frame");
+		else if (witness.private_call_rva && port.Nonvolatile())
+			Require(value == port.Value(block.input), "source-catch-nonvolatile", "Private unwind must preserve the original nonvolatile ports");
 		else if (port.kind == MachinePort::Register && port.index == 1 && witness.first_cleanup_rva) {
 			const auto &insert = ir.values.at(value.index);
 			Require(insert.operation == SourceOp::Insert && !insert.immediate && insert.operands.size() == 2,
@@ -556,8 +577,7 @@ void Verification::CheckLocalCleanup(const SourceBlock &block) const
 		Require(effect.kind == kind && effect.contract.width == actual.width,
 			"source-cleanup-effect", "A local cleanup access must preserve its original width and direction");
 		const auto &address = ir.values.at(effect.address.index);
-		const unsigned base = actual.exceptional ? 5 : 4;
-		Require(address.operation == SourceOp::Add && address.operands.size() == 2 && address.operands[1] == block.input.registers[base],
+		Require(address.operation == SourceOp::Add && address.operands.size() == 2 && address.operands[1] == block.input.registers[4],
 			"source-cleanup-effect", "A local cleanup changed the original frame base");
 		const auto &offset = ir.values.at(address.operands.front().index);
 		Require(offset.operation == SourceOp::Constant && offset.immediate == actual.frame_offset,
@@ -571,6 +591,10 @@ void Verification::CheckLocalCleanup(const SourceBlock &block) const
 	}
 	if (!actual.exceptional)
 		return;
+	ForMachinePort(block.output, ir.tracks_xmm, [&](MachinePort port) {
+		if (port.Nonvolatile())
+			Require(port.Value(block.output) == port.Value(block.input), "source-cleanup-state", "A C cleanup lost the parent's nonvolatile state");
+	});
 	if (!actual.last) {
 		const auto proved = cleanup_control.find(block.origin.instruction_rva);
 		Require(proved != cleanup_control.end() && block.outgoing.size() == effect_edges + proved->second.size(),
@@ -594,7 +618,7 @@ void Verification::CheckLocalCleanup(const SourceBlock &block) const
 	std::set<SourceValueId> undefined;
 	ForMachinePort(block.output, ir.tracks_xmm, [&](MachinePort port) {
 		const auto id = port.Value(block.output);
-		if (port.kind == MachinePort::Token || (port.kind == MachinePort::Register && port.index == 4)) {
+		if (port.kind == MachinePort::Token || (port.kind == MachinePort::Register && port.index == 4) || port.Nonvolatile()) {
 			Require(id == port.Value(block.input), "source-cleanup-state", "A local cleanup must carry its original stack and last effect token to the catch");
 		} else {
 			const auto &undef = ir.values.at(id.index);
@@ -696,6 +720,13 @@ void Verification::CheckBlock(const SourceBlock &block)
 		owner->second.member_rvas == block.origin.member_rvas, "source-block-ownership", "Source block has inconsistent original ownership");
 	CheckState(block.input);
 	CheckState(block.output);
+	const auto unwind = ownership.local_catches.find(result.rva);
+	if (unwind != ownership.local_catches.end() && unwind->second.private_call_rva) {
+		ForMachinePort(block.output, ir.tracks_xmm, [&](MachinePort port) {
+			if (port.Nonvolatile() && port.Value(block.output) != port.Value(block.input))
+				throw InvalidSource("source-private-unwind-nonvolatile", "The private callee changes " + port.Name() + " without an admitted unwind restore");
+		});
+	}
 	const auto &edges = predecessors[block.id];
 	Require(!edges.empty(), "source-block-predecessor", "A source block has no predecessor or admitted entry");
 	CheckPhiBindings(block, edges);

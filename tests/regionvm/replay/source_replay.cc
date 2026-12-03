@@ -171,6 +171,14 @@ public:
 		Install(output_buffer, initial_output);
 	}
 
+	bool InspectCallStack(uint64_t address, uint16_t width, SourceRuntimeBits &value) const override
+	{
+		if (width != 64 || !HasFixtureBytes(address, width / 8) || FindAccessFault(address, width / 8, false).has_address)
+			return false;
+		value = Read(address, width);
+		return true;
+	}
+
 	SourceRuntimeBits Read(uint64_t address, uint16_t width) const
 	{
 		if (!width || width > 64 || width % 8)
@@ -554,6 +562,8 @@ void PrintCase(const std::string &case_id, const SourceExecutionResult &result, 
 	for (const auto &caught : result.caught_faults) {
 		std::cout << " | catch:" << caught.origin.instruction_rva << ':' << caught.origin.substep << ':' << caught.handler_rva
 			<< ':' << caught.scope_rva << ':' << static_cast<unsigned>(caught.fault);
+		if (caught.private_call_rva)
+			std::cout << ":private:" << caught.private_call_rva << ':' << caught.private_continuation_rva;
 		if (fault_details && caught.fault == SourceFaultKind::Memory) {
 			std::cout << ':' << static_cast<unsigned>(caught.memory_fault.access) << ':';
 			if (caught.memory_fault.has_address)
