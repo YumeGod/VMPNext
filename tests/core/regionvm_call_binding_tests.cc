@@ -655,6 +655,133 @@ TEST(RegionVMCallBindingTest, RejectsUnknownXmmWidthThroughStackAndIntegerCopies
 	EXPECT_EQ("unproved-call-argument-width", fixture.error.reason);
 }
 
+struct XmmStackSliceFixture : FrameFixture {
+	XmmStackSliceFixture()
+	{
+		source.instructions.erase(source.instructions.upper_bound(0x1100), source.instructions.end());
+		ownership.instructions.erase(ownership.instructions.upper_bound(0x1100), ownership.instructions.end());
+		source.edges.clear();
+		ownership.edges.clear();
+	}
+
+	void Edge(uint32_t from, uint32_t to, SourceEdgeKind kind = SourceEdgeKind::Fallthrough)
+	{
+		Control(from, to, kind, RegionEdgeKind::PrivateControl);
+	}
+
+	void Spill(uint32_t rva)
+	{
+		auto slot = StackAddress(0x28);
+		slot.width = 64;
+		SourceOperand xmm;
+		xmm.native_kind = otXMMRegistr;
+		xmm.width = 128;
+		xmm.reg = 1;
+		Original(rva, {0xf2, 0x0f, 0x11, 0x4c, 0x24, 0x28}, cmMovsd, slot, xmm);
+	}
+
+	void WriteConstant(uint32_t rva, uint8_t displacement, uint16_t width)
+	{
+		auto slot = StackAddress(displacement);
+		slot.width = width;
+		const auto bytes = width == 8 ? std::vector<uint8_t>{0xc6, 0x44, 0x24, displacement, 0x2a} :
+			std::vector<uint8_t>{0xc7, 0x44, 0x24, displacement, 0x2a, 0, 0, 0};
+		Original(rva, bytes, cmMov, slot, Immediate(42));
+	}
+
+	void ReadAndCall(uint32_t rva, uint8_t displacement, uint16_t width)
+	{
+		auto slot = StackAddress(displacement);
+		slot.width = width;
+		const auto bytes = width == 32 ? std::vector<uint8_t>{0x8b, 0x4c, 0x24, displacement} :
+			std::vector<uint8_t>{0x48, 0x8b, 0x4c, 0x24, displacement};
+		Original(rva, bytes, cmMov, Register(regECX, width), slot);
+		const uint32_t call = rva + static_cast<uint32_t>(bytes.size());
+		const uint32_t continuation = call + 6;
+		const uint32_t rel = 0x3000 - continuation;
+		Original(call, {0xff, 0x15, uint8_t(rel), uint8_t(rel >> 8), uint8_t(rel >> 16), uint8_t(rel >> 24)}, cmCall, {}, {});
+		Original(continuation, {0x48, 0x83, 0xc4, 0x48}, cmAdd, Register(regESP, 64), Immediate(0x48));
+		Original(continuation + 4, {0xc3}, cmRet, {}, {});
+		Edge(rva, call);
+		Control(call, 0x3000, SourceEdgeKind::ImportCall, RegionEdgeKind::ExternalCall);
+		Edge(call, continuation, SourceEdgeKind::CallContinuation);
+		project.interfaces.calls.front().signature.arguments = {Argument(width == 32 ? InterfaceType::I32 : InterfaceType::I64)};
+	}
+};
+
+TEST(RegionVMCallBindingTest, KeepsUnknownXmmWidthOnStackSlicesUntilTheyAreOverwritten)
+{
+	const struct {
+		uint8_t read_offset;
+		uint16_t read_width;
+		uint8_t write_offset;
+		uint16_t write_width;
+		bool proved;
+	} cases[] = {
+		{0x2c, 32, 0, 0, false},
+		{0x28, 32, 0, 0, false},
+		{0x2c, 32, 0x28, 32, false},
+		{0x2c, 32, 0x2c, 8, false},
+		{0x28, 32, 0x2c, 32, false},
+		{0x28, 64, 0x2c, 32, false},
+		{0x2c, 32, 0x2c, 32, true},
+	};
+	for (const auto &item : cases) {
+		SCOPED_TRACE(::testing::Message() << "read " << unsigned(item.read_offset) << "/" << item.read_width
+			<< ", write " << unsigned(item.write_offset) << "/" << item.write_width);
+		XmmStackSliceFixture fixture;
+		fixture.Spill(0x1104);
+		fixture.Edge(0x1100, 0x1104);
+		uint32_t read = 0x110a;
+		fixture.Edge(0x1104, read);
+		if (item.write_width) {
+			fixture.WriteConstant(read, item.write_offset, item.write_width);
+			const uint32_t next = read + (item.write_width == 8 ? 5 : 8);
+			fixture.Edge(read, next);
+			read = next;
+		}
+		fixture.ReadAndCall(read, item.read_offset, item.read_width);
+		const bool proved = fixture.Prove();
+		EXPECT_EQ(item.proved, proved);
+		if (item.proved && proved) {
+			ASSERT_EQ(1u, fixture.frames.size());
+			ASSERT_EQ(1u, fixture.frames.front().arguments.size());
+			EXPECT_EQ(32u, fixture.frames.front().arguments[0].machine_write_width);
+			EXPECT_EQ(read, fixture.frames.front().arguments[0].definition_rva);
+		} else if (!item.proved)
+			EXPECT_EQ("unproved-call-argument-width", fixture.error.reason);
+	}
+}
+
+TEST(RegionVMCallBindingTest, RequiresEveryPathToOverwriteTheObservedXmmStackSlice)
+{
+	for (bool overwrites_on_spill_path : {false, true}) {
+		SCOPED_TRACE(overwrites_on_spill_path);
+		XmmStackSliceFixture fixture;
+		fixture.Original(0x1104, {0x85, 0xc0}, cmTest, Register(regEAX, 32), Register(regEAX, 32));
+		fixture.Original(0x1106, {0x74, 0x10}, cmJmpWithFlag, {}, {});
+		fixture.Spill(0x1108);
+		if (overwrites_on_spill_path)
+			fixture.WriteConstant(0x110e, 0x2c, 32);
+		else
+			fixture.Original(0x110e, {0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0}, cmNop, {}, {});
+		fixture.Original(0x1116, {0xeb, 8}, cmJmp, {}, {});
+		fixture.WriteConstant(0x1118, 0x2c, 32);
+		fixture.Edge(0x1100, 0x1104);
+		fixture.Edge(0x1104, 0x1106);
+		fixture.Edge(0x1106, 0x1108, SourceEdgeKind::BranchNotTaken);
+		fixture.Edge(0x1106, 0x1118, SourceEdgeKind::BranchTaken);
+		fixture.Edge(0x1108, 0x110e);
+		fixture.Edge(0x110e, 0x1116);
+		fixture.Edge(0x1116, 0x1120, SourceEdgeKind::DirectJump);
+		fixture.Edge(0x1118, 0x1120);
+		fixture.ReadAndCall(0x1120, 0x2c, 32);
+		EXPECT_EQ(overwrites_on_spill_path, fixture.Prove());
+		if (!overwrites_on_spill_path)
+			EXPECT_EQ("unproved-call-argument-width", fixture.error.reason);
+	}
+}
+
 TEST(RegionVMCallBindingTest, MergesOriginalBranchesWithNullableCallerAddress)
 {
 	JoinedFrameFixture fixture;

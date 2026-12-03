@@ -295,6 +295,8 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 ## 源语义与外部调用
 
+调用帧现在按字节保留局部栈中尚未证明宽度的 XMM 来源。旧实现在只读槽的一部分、覆盖另一半或两条分支仅有一条写入时，曾误认参数宽度已得到证明。主仓 Debug 中七个此类试次均被拒绝，两例覆盖全部读取字节的试次均获证。原始 DLL 中经分支和局部变量传参的调用也仍在 `0x106d` 完成调用帧核对。见 `tmp/regionvm/win64-scalar-source-dev-01/stack-source-bytes.xml` 和 `stack-source-bytes-real-join/result.json`。
+
 Debug 控制台现能从 MSVC 变参函数的实际 PDB 读出省略号和固定参数前缀。普通整数尾部的两个项目中，编译器分别认出两项固定参数加变参，以及四项固定参数。更换前缀数量、类型或变参模式均在签名匹配处失败。源码调用 `ConsumeVariadic(12, 2.5) + 1` 的原始 DLL 返回 74。在该 DLL 的实际调用点 `0x1016`，控制台核对了固定参数 `int`、调用点上的 `double` 和 XMM1 到 RDX 的实际复制，未认证外调副作用。源参考用这份真实签名和调用帧回放，以明确给定的外调应答 73 得到 74。严格请求仍在 XMM 后端能力检查退出 1，旧输出的内容和修改时间保持原样。该次主仓 Debug 增量构建耗时 35.08 秒，控制台为 27,098,624 字节。复跑结果分别见 `tmp/regionvm/win64-scalar-source-dev-01/varargs-signature-main-01/result.json`、`varargs-float-bound-main-01/result.json` 和 `varargs-main-reference.log`。
 
 普通 MSVC C 函数的 PDB 即使模块级 `TypeInfo` 为零，也可在准确导出地址带有完整的函数类型。主仓 Debug CLI 在未改源码的 `ConsumeScalars` 上读到三个参数和返回类型，核对签名后到达 XMM 后端能力检查。绑定仍要求匹配 PDB 摘要和 RSDS 标识。错 PDB、剥离类型、错摘要、错导出位置、同宽错参数、同宽错返回六种输入均在签名检查阶段被拒。原 DLL 返回 74。各次诊断及正确签名的实际文件摘要见 `tmp/regionvm/win64-scalar-source-dev-01/simple-c-pdb-main-01/result.json`。

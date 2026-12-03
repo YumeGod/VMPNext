@@ -135,6 +135,7 @@ public:
 private:
 	bool StackAddress(const SourceOperand &operand, int64_t &offset) const;
 	bool CallerMemory(const SourceOperand &operand) const;
+	bool StackXmmWidthUnproved(int64_t offset, uint16_t width) const;
 	Value Read(const SourceOperand &operand) const;
 	bool Move(const SourceInstruction &instruction, bool leaf);
 	bool MoveScalarXmm(const SourceInstruction &instruction, bool leaf);
@@ -154,6 +155,9 @@ private:
 	// Each GPR records which current XMM low qwords are proved to be its copies.
 	std::array<uint8_t, 16> xmm_copies_{};
 	std::map<int64_t, Value> stack_slots_;
+	// Exact-slot witnesses can be forgotten even when some of their bytes
+	// retain an unproved XMM source. Track those bytes across stores and joins.
+	std::set<int64_t> unproved_xmm_stack_bytes_;
 };
 
 FrameState::FrameState(uint16_t caller_objects) : caller_objects_(caller_objects)
@@ -222,6 +226,12 @@ bool FrameState::CallerMemory(const SourceOperand &operand) const
 		registers_[operand.reg].offset_limit <= (uint64_t(INT64_MAX) >> operand.scale_shift));
 }
 
+bool FrameState::StackXmmWidthUnproved(int64_t offset, uint16_t width) const
+{
+	const auto byte = unproved_xmm_stack_bytes_.lower_bound(offset);
+	return byte != unproved_xmm_stack_bytes_.end() && *byte < offset + width / 8;
+}
+
 Value FrameState::Read(const SourceOperand &operand) const
 {
 	if (operand.native_kind == otRegistr && operand.reg < registers_.size()) {
@@ -247,26 +257,28 @@ Value FrameState::Read(const SourceOperand &operand) const
 		value.offset_limit = value.bounded_offset ? operand.value : 0;
 		return value;
 	}
+	Value unknown;
 	int64_t offset = 0;
 	if (StackAddress(operand, offset)) {
+		unknown.xmm_width_unproved = StackXmmWidthUnproved(offset, operand.width);
 		const auto prior = stack_slots_.find(offset);
-		if (prior != stack_slots_.end() && prior->second.width == operand.width)
-			return prior->second;
+		if (prior != stack_slots_.end() && prior->second.width == operand.width) {
+			Value value = prior->second;
+			value.xmm_width_unproved |= unknown.xmm_width_unproved;
+			return value;
+		}
 		for (const auto &slot : stack_slots_) {
 			if (slot.second.local_dependency && Overlaps(offset, operand.width / 8, slot.first, slot.second.width / 8)) {
-				Value unknown;
 				unknown.local_dependency = true;
 				return unknown;
 			}
 		}
 		if (!incoming_stack_modified_ && operand.width == 64 && offset >= first_incoming_stack_argument && offset % 8 == 0) {
-			Value incoming;
-			incoming.origin = Win64ValueOrigin::IncomingStackValue;
-			incoming.stack_offset = offset;
-			return incoming;
+			unknown.origin = Win64ValueOrigin::IncomingStackValue;
+			unknown.stack_offset = offset;
+			return unknown;
 		}
 	}
-	Value unknown;
 	unknown.local_dependency = local_value_lost_;
 	return unknown;
 }
@@ -286,8 +298,19 @@ void FrameState::ForgetStack(int64_t start, int64_t size)
 
 void FrameState::Store(int64_t stack_offset, const Value &value)
 {
-	incoming_stack_modified_ |= stack_offset + value.width / 8 > first_incoming_stack_argument;
-	ForgetStack(stack_offset, value.width / 8);
+	const int64_t bytes = value.width / 8;
+	const int64_t end = stack_offset + bytes;
+	incoming_stack_modified_ |= end > first_incoming_stack_argument;
+	ForgetStack(stack_offset, bytes);
+	// Only a definite write clears these byte facts. A call that may clobber
+	// a slot discards its exact witness without proving that the bytes changed.
+	if (value.xmm_width_unproved) {
+		for (int64_t byte = stack_offset; byte < end; ++byte)
+			unproved_xmm_stack_bytes_.insert(byte);
+	} else {
+		unproved_xmm_stack_bytes_.erase(unproved_xmm_stack_bytes_.lower_bound(stack_offset),
+			unproved_xmm_stack_bytes_.lower_bound(end));
+	}
 	stack_slots_[stack_offset] = value;
 }
 
@@ -582,6 +605,7 @@ bool FrameState::Observe(const SourceInstruction &instruction, const std::map<ui
 			value = prior->second;
 		else
 			value.local_dependency = local_value_lost_;
+		value.xmm_width_unproved |= StackXmmWidthUnproved(stack_, 64);
 		value.width = 64;
 		value.definition_rva = instruction.rva;
 		SetRegister(destination.reg, value);
@@ -605,14 +629,15 @@ Value FrameState::Argument(const Win64Argument &where) const
 		return registers_.at(argument_registers.at(where.register_index));
 	if (where.location == Win64ArgumentLocation::VectorRegister)
 		return volatile_xmm_.at(where.register_index);
-	if (where.location == Win64ArgumentLocation::StackSlot) {
-		const auto slot = stack_slots_.find(stack_ + where.stack_offset);
-		if (slot != stack_slots_.end())
-			return slot->second;
-	}
-	Value unknown;
-	unknown.local_dependency = local_value_lost_;
-	return unknown;
+	const int64_t offset = stack_ + where.stack_offset;
+	const auto slot = stack_slots_.find(offset);
+	Value value;
+	if (slot != stack_slots_.end())
+		value = slot->second;
+	else
+		value.local_dependency = local_value_lost_;
+	value.xmm_width_unproved |= StackXmmWidthUnproved(offset, where.width);
+	return value;
 }
 
 const Value *FrameState::IntegerDuplicate(const Win64Argument &where) const
@@ -630,6 +655,9 @@ bool FrameState::Merge(const FrameState &incoming, bool &changed)
 	changed |= !incoming_stack_modified_ && incoming.incoming_stack_modified_;
 	incoming_stack_modified_ |= incoming.incoming_stack_modified_;
 	local_value_lost_ |= incoming.local_value_lost_;
+	const size_t unproved_bytes = unproved_xmm_stack_bytes_.size();
+	unproved_xmm_stack_bytes_.insert(incoming.unproved_xmm_stack_bytes_.begin(), incoming.unproved_xmm_stack_bytes_.end());
+	changed |= unproved_bytes != unproved_xmm_stack_bytes_.size();
 	for (size_t i = 0; i < registers_.size(); ++i) {
 		const Value combined = MergeValue(registers_[i], incoming.registers_[i]);
 		changed |= !SameValue(registers_[i], combined);
