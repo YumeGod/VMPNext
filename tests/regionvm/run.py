@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 from fnmatch import fnmatchcase
+import json
 import os
 from pathlib import Path
 import platform
@@ -281,10 +282,14 @@ def replay_arguments(argv):
     return replay
 
 
+def run_identity(root):
+    return {"schema_version": 1, "run_id": root.name,
+            "git_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPOSITORY, text=True).strip(),
+            "spec_sha256": sha256(REPOSITORY / SPEC)}
+
+
 def engineering(args, root, argv):
-    common = {"schema_version": 1, "run_id": root.name,
-              "git_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPOSITORY, text=True).strip(),
-              "spec_sha256": sha256(REPOSITORY / SPEC)}
+    common = run_identity(root)
     source = [{"uri": path, "sha256": sha256(REPOSITORY / path)} for path in IMPLEMENTATION]
     standard_dir = root / "standard-test"
     commands = []
@@ -421,7 +426,11 @@ def engineering(args, root, argv):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--phase", choices=("unit", "product", "all"), default="all")
+    parser.add_argument("--phase", choices=("unit", "product", "all", "security"), default="all")
+    parser.add_argument("--action", choices=("prepare", "collect", "score"))
+    parser.add_argument("--protocol", type=Path)
+    parser.add_argument("--protocol-sha256", help="Expected identity of the protocol bytes for a replay.")
+    parser.add_argument("--submissions", type=Path)
     parser.add_argument("--run-id", type=run_id)
     parser.add_argument("--out-root", type=Path, default=REPOSITORY / "tmp" / "regionvm")
     parser.add_argument("--libffi-directory", type=Path)
@@ -429,21 +438,48 @@ def main(argv=None):
     parser.add_argument("--product-observation-seconds", type=positive_seconds, default=3600)
     argv = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(argv)
-    explicit_libffi = args.libffi_directory is not None
-    args.libffi_directory = (args.libffi_directory or REPOSITORY / ".deps" / "libffi").resolve()
-    if explicit_libffi and not all((args.libffi_directory / name).is_file() for name in ("include/ffi.h", "debug/lib/ffi.lib")):
-        parser.error("libffi must contain include/ffi.h and debug/lib/ffi.lib")
-    if args.regionvm_solver:
-        args.regionvm_solver = args.regionvm_solver.resolve()
-        if not args.regionvm_solver.is_file():
-            parser.error("solver must name an existing executable")
-    name = args.run_id or f"engineering-{uuid4().hex}"
+    security = args.phase == "security"
+    if security:
+        if not args.action:
+            parser.error("--phase security requires --action")
+        if (args.action == "prepare") != (args.protocol is not None):
+            parser.error("--action prepare requires --protocol, which is only used by prepare")
+        if args.protocol_sha256 is not None and (args.action != "prepare" or
+                                                not re.fullmatch(r"[0-9a-f]{64}", args.protocol_sha256)):
+            parser.error("--protocol-sha256 requires prepare and a lowercase SHA-256 digest")
+        if args.submissions is not None and args.action != "collect":
+            parser.error("--submissions is only used by collect")
+        if args.action != "prepare":
+            if not args.run_id:
+                parser.error(f"--action {args.action} requires an existing --run-id")
+            print(json.dumps({"phase": "security", "action": args.action, "run_id": args.run_id,
+                              "status": "not_run", "reason": "action-not-implemented", "exit_code": 3}))
+            return 3
+    else:
+        if args.action or args.protocol is not None or args.protocol_sha256 is not None or args.submissions is not None:
+            parser.error("Protocol and submission options require --phase security")
+        explicit_libffi = args.libffi_directory is not None
+        args.libffi_directory = (args.libffi_directory or REPOSITORY / ".deps" / "libffi").resolve()
+        if explicit_libffi and not all((args.libffi_directory / name).is_file() for name in ("include/ffi.h", "debug/lib/ffi.lib")):
+            parser.error("libffi must contain include/ffi.h and debug/lib/ffi.lib")
+        if args.regionvm_solver:
+            args.regionvm_solver = args.regionvm_solver.resolve()
+            if not args.regionvm_solver.is_file():
+                parser.error("solver must name an existing executable")
+    prefix = "security" if security else "engineering"
+    name = args.run_id or f"{prefix}-{uuid4().hex}"
     root = args.out_root.resolve() / name
     try:
         root.mkdir(parents=True)
     except OSError as exc:
         parser.error(f"cannot create new acceptance run directory: {exc}")
-    print(f"RegionVM engineering run {name} at {root}", flush=True)
+    print(f"RegionVM {prefix} run {name} at {root}", flush=True)
+    if security:
+        from security_prepare import prepare_protocol
+
+        common = run_identity(root)
+        return prepare_protocol(args.protocol, root, REPOSITORY, common, security_record(common), replay_arguments(argv),
+                                args.protocol_sha256)
     return engineering(args, root, argv)
 
 
