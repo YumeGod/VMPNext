@@ -541,6 +541,8 @@ void Execution::Finish(const SourceExit &exit)
 	switch (exit.kind) {
 	case SourceExitKind::Return:
 		Require(frames_.size() == 1, "An active private frame cannot return directly to the host", SourceExecutionStatus::Unmodeled);
+		Require(result_.destination.bits == 64 && result_.destination.defined_mask == WidthMask(64),
+			"Return observes an undefined destination", SourceExecutionStatus::UndefinedObservation);
 		result_.status = SourceExecutionStatus::Returned;
 		break;
 	case SourceExitKind::Fault:

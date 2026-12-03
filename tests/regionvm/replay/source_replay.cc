@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <iomanip>
 #include <iostream>
+#include <set>
 #include <stdexcept>
 
 int RunAbiReplay(int argc, char **argv);
@@ -44,7 +45,7 @@ public:
 		for (uint64_t address = stack_pointer - 512; address < stack_pointer + 256; ++address)
 			memory_[address] = Known(8, 0);
 		Store(stack_pointer, Known(64, 0x4b0000));
-		if (mode == "stock")
+		if (mode == "stock" || mode == "mini-na")
 			Store(stack_pointer + 40, Known(64, output_buffer));
 		Install(input_buffer, bytes);
 		Install(output_buffer, initial_output);
@@ -81,7 +82,8 @@ public:
 			(mode_ == "rep-backward" && address < input_buffer + 3));
 		const bool rep_write_fault = mode_ == "rep-write" && contract.requires_write_access &&
 			address >= output_buffer + 2 && address < output_buffer + 8;
-		if ((guarded && (mode_ == "na" || (mode_ == "ro" && contract.requires_write_access))) || rep_read_fault || rep_write_fault) {
+		if ((guarded && (mode_ == "na" || mode_ == "mini-na" || (mode_ == "ro" && contract.requires_write_access))) ||
+			rep_read_fault || rep_write_fault) {
 			reply.outcome = SourceOutcome::Fault;
 			fault_ = contract.requires_write_access ? "write" : "read";
 			return reply;
@@ -223,6 +225,72 @@ void PrintPrivateReturns(const SourceRegionIR &source)
 	}
 }
 
+bool StackMotion(const SourceRegionIR &source, const SourceBlock &block, SourceOp operation, SourceValueId result)
+{
+	const auto &value = source.values.at(result.index);
+	if (value.operation != operation || value.bits != 64 || value.operands.size() != 2 ||
+		value.operands.front() != block.input.registers[4])
+		return false;
+	const auto &bytes = source.values.at(value.operands.back().index);
+	return bytes.bits == 64 && bytes.operation == SourceOp::Constant && bytes.immediate == 8;
+}
+
+const SourceBlock *StackPreservingLeafReturn(const SourceRegionIR &source, SourceBlockId entry)
+{
+	std::set<SourceBlockId> seen;
+	while (seen.insert(entry).second) {
+		const auto &block = source.blocks.at(entry.index);
+		unsigned private_returns = 0;
+		SourceBlockId successor;
+		for (const auto id : block.outgoing) {
+			const auto &edge = source.edges.at(id.index);
+			if (edge.role == SourceEdgeRole::PrivateReturn)
+				++private_returns;
+			if (edge.role == SourceEdgeRole::Direct) {
+				if (successor.valid() || edge.guard.valid())
+					return nullptr;
+				successor = edge.to.block;
+			}
+		}
+		if (private_returns) {
+			if (block.effects.size() != 1 ||
+				!StackMotion(source, block, SourceOp::Add, block.output.registers[4]))
+				return nullptr;
+			const auto &load = source.effects.at(block.effects.front().index);
+			return load.kind == SourceEffectKind::Load && load.contract.width == 64 &&
+				load.address == block.input.registers[4] ? &block : nullptr;
+		}
+		if (!successor.valid() || block.outgoing.size() != 1 || !block.effects.empty() ||
+			block.input.registers[4] != block.output.registers[4])
+			return nullptr;
+		entry = successor;
+	}
+	return nullptr;
+}
+
+void PrintLeafFrames(const SourceRegionIR &source)
+{
+	for (const auto &edge : source.edges) {
+		if (edge.role != SourceEdgeRole::PrivateCall)
+			continue;
+		const auto &caller = source.blocks.at(edge.from.block.index);
+		if (caller.effects.size() != 1)
+			continue;
+		const auto &store = source.effects.at(caller.effects.front().index);
+		if (store.kind != SourceEffectKind::Store || store.contract.width != 64 ||
+			store.arguments.size() != 1 || store.address != caller.output.registers[4] ||
+			!StackMotion(source, caller, SourceOp::Subtract, store.address))
+			continue;
+		const auto &saved = source.values.at(store.arguments.front().index);
+		const auto *leaf = StackPreservingLeafReturn(source, edge.to.block);
+		if (saved.operation != SourceOp::ImageAddress || saved.bits != 64 || !leaf)
+			continue;
+		const auto &callee = source.blocks.at(edge.to.block.index);
+		std::cout << "leaf " << caller.origin.instruction_rva << ' ' << callee.origin.instruction_rva << ' '
+			<< leaf->origin.instruction_rva << ' ' << saved.immediate << " 8 8\n";
+	}
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -266,6 +334,7 @@ int main(int argc, char **argv)
 	}
 	if (describe_returns) {
 		PrintPrivateReturns(regions.front());
+		PrintLeafFrames(regions.front());
 		return 0;
 	}
 	std::string case_id, symbol, mode, bytes, initial_output;

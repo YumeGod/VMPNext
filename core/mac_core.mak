@@ -19,9 +19,11 @@ SOURCES := \
 	regionvm_abi_win64.cc \
 	regionvm_call_binding.cc \
 	regionvm_config.cc \
+	regionvm_encoding.cc \
 	regionvm_frontend.cc \
 	regionvm_interface_evidence.cc \
 	regionvm_interfaces.cc \
+	regionvm_native.cc \
 	regionvm_pdb_signature.cc \
 	regionvm_product.cc \
 	regionvm_project_xml.cc \
@@ -31,6 +33,7 @@ SOURCES := \
 	regionvm_reviewed_contracts.cc \
 	regionvm_selection.cc \
 	regionvm_source_ir.cc \
+	regionvm_transition.cc \
 	regionvm_verify.cc \
 	script.cc \
 	streams.cc) \

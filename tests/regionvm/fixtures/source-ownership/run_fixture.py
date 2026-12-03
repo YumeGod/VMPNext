@@ -453,6 +453,10 @@ def console_suite(name, manifest, console, output):
         from check_frontend import check_console
 
         return check_console(manifest, console, output, identity, PeBytes)
+    if name == "business":
+        from run_business_console import observe
+
+        return observe(console, manifest.parent, output)
     from replay_product import replay
 
     if name == "native-effects":
@@ -482,10 +486,19 @@ def console_suite(name, manifest, console, output):
     return status
 
 
+def business_suite(output, tool, toolchain):
+    from build_business import build
+    from verify_business import verify
+
+    build(output, tool, toolchain)
+    return verify(output)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
-    suites = {"source-ownership": ownership_suite, "native-effects": effects_suite, "stack-borrow": stack_borrow_suite}
+    suites = {"source-ownership": ownership_suite, "native-effects": effects_suite, "stack-borrow": stack_borrow_suite,
+              "business": business_suite}
     parser.add_argument("--suite", choices=(*suites, "all"), default="source-ownership")
     parser.add_argument("--console", type=Path, help="Verify the selected fixtures against the ordinary Debug x64 console")
     parser.add_argument("--manifest", type=Path, help="Reuse the native manifest for one suite with --console")

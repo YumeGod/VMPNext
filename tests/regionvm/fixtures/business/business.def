@@ -1,0 +1,11 @@
+LIBRARY "region-business"
+EXPORTS
+    FixtureProcessBatch
+    FixtureMini
+    FixtureMiniNested
+    FixtureProbeMini
+    FixtureControl
+    FixtureControlAlternate
+    FixtureCircuit
+    FixtureDiamond
+    FixturePrivateObject

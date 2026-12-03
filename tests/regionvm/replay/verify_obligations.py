@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import subprocess
+from functools import reduce
 from pathlib import Path
 
 
@@ -101,7 +102,11 @@ def fixture_bound(ownership, effects, control, trace):
             by_target.setdefault(edge["target_rva"], set()).add(edge["continuation_rva"])
     callers = sorted(next(group for group in by_target.values() if len(group) >= 2))
     locations = {}
+    leaf_frames = []
     for raw in control.read_text(encoding="utf-8").splitlines():
+        if raw.startswith("leaf "):
+            leaf_frames.append(tuple(map(int, raw.split()[1:])))
+            continue
         source_rva, guard_rva, continuation_rva = map(int, raw.split())
         locations.setdefault(source_rva, []).append((guard_rva, continuation_rva))
     routes = next(route for route in locations.values() if {rva for _, rva in route} == set(callers))
@@ -116,6 +121,9 @@ def fixture_bound(ownership, effects, control, trace):
                      f"(or (not (or {' '.join(guards)})) {' '.join(overlap)} {' '.join(wrong)})")
     yield Obligation("miswired-private-return-mutation", "fixture-control-negative", "QF_BV", decl, known_returns[0],
                      f"(distinct saved_return (_ bv{callers[1]} 32))", "sat", ("saved_return",))
+    if not leaf_frames:
+        raise ValueError("The source graph does not witness a stack-preserving private leaf")
+    yield from leaf_call_obligations(native_edges, locations, leaf_frames)
 
     observed_trace = {}
     for raw in trace.read_text(encoding="utf-8").splitlines():
@@ -134,6 +142,41 @@ def fixture_bound(ownership, effects, control, trace):
                          f"(distinct instruction (_ bv{source_rva} 32))")
         yield Obligation(f"fault-site-{case_id}-mutation", "fixture-effect-negative", "QF_BV", declaration, domain,
                          f"(distinct instruction (_ bv{source_rva + 1} 32))", "sat", ("instruction",))
+
+
+def leaf_call_obligations(native_edges, locations, frames):
+    calls = {edge["source"]["rva"]: edge for edge in native_edges if edge["operation"] == "call"}
+    for call, entry, ret, saved_rva, push_size, pop_size in frames:
+        original = calls[call]
+        if (entry != original["target_rva"] or (saved_rva, original["continuation_rva"]) not in locations[ret]
+                or push_size != 8 or pop_size != 8):
+            raise ValueError(f"The source leaf witness disagrees with the original caller at {call:#x}")
+        prefix = f"leaf-{call:x}"
+        declarations = vectors(64, "load_base", "stack") + ("(declare-const incoming (Array (_ BitVec 64) (_ BitVec 8)))",)
+        old_address = "stack"
+        pushed = f"(bvsub stack (_ bv{push_size} 64))"
+        return_address = f"(bvadd load_base (_ bv{saved_rva} 64))"
+        native_address = f"(bvadd load_base (_ bv{original['continuation_rva']} 64))"
+        memory = "incoming"
+        for offset in range(8):
+            byte = f"((_ extract {8 * offset + 7} {8 * offset}) {return_address})"
+            memory = f"(store {memory} (bvadd {pushed} (_ bv{offset} 64)) {byte})"
+
+        def load(slot):
+            reads = [f"(select {memory} (bvadd {slot} (_ bv{offset} 64)))" for offset in reversed(range(8))]
+            return reduce(lambda high, low: f"(concat {high} {low})", reads)
+
+        precondition = "(and (bvuge load_base #x0000000100000000) (bvult load_base #x00007fffffff0000)" \
+                       " (bvuge stack #x0000000000001000) (bvult stack #x00007ffffffff000)" \
+                       " (= ((_ extract 3 0) stack) #x0))"
+        loaded = load(pushed)
+        yield Obligation(prefix + "-full-return", "fixture-leaf-frame", "QF_ABV", declarations, precondition,
+                         f"(or (distinct {loaded} {native_address}) (distinct (bvadd {pushed} (_ bv{pop_size} 64)) stack))")
+        yield Obligation(prefix + "-wrong-stack-mutation", "fixture-leaf-frame-negative", "QF_ABV", declarations, precondition,
+                         f"(distinct {load(old_address)} {native_address})", "sat", ("load_base", "stack"))
+        yield Obligation(prefix + "-truncated-return-mutation", "fixture-leaf-frame-negative", "QF_ABV", declarations, precondition,
+                         f"(distinct ((_ zero_extend 32) ((_ extract 31 0) {loaded})) {native_address})",
+                         "sat", ("load_base", "stack"))
 
 
 def solve(obligation, solver, options, output):
@@ -221,7 +264,8 @@ def main():
               "options": SOLVER_OPTIONS,
               "qualification": {
                   "private_return_guard_domain": "The saved RVA is assumed to equal an independently observed caller continuation.",
-                  "still_unproved": ["Frame preservation through arbitrary nested calls", "Full-width loaded-base translation",
+                  "leaf_frame_domain": "A true selected leaf uses one accessible qword continuation slot, preserves the source stack between push and read, and uses a 64-bit load base.",
+                  "still_unproved": ["Frame preservation through arbitrary nested calls", "Loaded-base translation outside the leaf-frame domain",
                                      "Inductive preservation across arbitrary source and candidate loop iterations",
                                      "Whole-region source-to-candidate equivalence"]
               },

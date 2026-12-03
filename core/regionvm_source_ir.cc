@@ -79,6 +79,50 @@ SourceRuntimeBits Shift(SourceOp operation, const SourceRuntimeBits &a, const So
 	return {a.bits, bits, defined};
 }
 
+SourceRuntimeBits Rotate(SourceOp operation, const SourceRuntimeBits &a, const SourceRuntimeBits &b)
+{
+	const unsigned width = a.bits;
+	const uint64_t mask = Mask(width);
+	const uint64_t count_mask = width - 1;
+	const unsigned count = static_cast<unsigned>(b.value & count_mask);
+	const auto apply = [&](uint64_t value) {
+		value &= mask;
+		if (!count)
+			return value;
+		const unsigned left = operation == SourceOp::RotateLeft ? count : width - count;
+		return ((value << left) | (value >> (width - left))) & mask;
+	};
+	const uint64_t known = ((b.defined_mask & count_mask) == count_mask) ? apply(a.defined_mask) : 0;
+	return {a.bits, apply(a.value), known};
+}
+
+bool RotateFlag(const SourceValue &node, const std::vector<SourceRuntimeBits> &args, uint64_t choice, SourceRuntimeBits &result)
+{
+	if (node.bits != 1 || args.size() != 3 || args[2].bits != 1 || (args[0].bits != 32 && args[0].bits != 64))
+		return false;
+	const unsigned width = args[0].bits;
+	const unsigned count = static_cast<unsigned>(args[1].value & (width - 1));
+	const bool known = (args[1].defined_mask & (width - 1)) == width - 1;
+	const bool left = static_cast<SourceOp>(node.immediate >> 8) == SourceOp::RotateLeft;
+	if (!count) {
+		result = {1, args[2].value & 1, known ? args[2].defined_mask & 1 : 0};
+		return true;
+	}
+	const unsigned carry_bit = left ? 0 : width - 1;
+	const auto &rotated = args[0];
+	if (static_cast<SourceFlag>(node.immediate & 255) == SourceFlag::Carry) {
+		result = {1, (rotated.value >> carry_bit) & 1, known ? (rotated.defined_mask >> carry_bit) & 1 : 0};
+	} else if (count == 1) {
+		const unsigned other_bit = left ? carry_bit : width - 2;
+		const uint64_t required = Sign(width) | (uint64_t(1) << other_bit);
+		result = {1, ((rotated.value >> (width - 1)) ^ (rotated.value >> other_bit)) & 1,
+			known && (rotated.defined_mask & required) == required};
+	} else {
+		result = {1, choice & 1, 0};
+	}
+	return true;
+}
+
 SourceRuntimeBits ResultFlag(SourceFlag flag, const SourceRuntimeBits &result)
 {
 	const uint64_t mask = Mask(result.bits);
@@ -264,6 +308,8 @@ bool EvaluateSourceValue(const SourceValue &node, const std::vector<SourceRuntim
 		return node.bits == 1 && ArithmeticFlag(node, args, undefined_choice, result);
 	if (node.operation == SourceOp::ShiftFlag)
 		return node.bits == 1 && ShiftFlag(node, args, undefined_choice, result);
+	if (node.operation == SourceOp::RotateFlag)
+		return RotateFlag(node, args, undefined_choice, result);
 	if (node.operation == SourceOp::DivideValid || node.operation == SourceOp::DivideQuotient || node.operation == SourceOp::DivideRemainder)
 		return DivideValue(node, args, result);
 	if (node.operation == SourceOp::Slice)
@@ -303,6 +349,12 @@ bool EvaluateSourceValue(const SourceValue &node, const std::vector<SourceRuntim
 		if (args.size() != 2 || a.bits != node.bits)
 			return false;
 		result = Shift(node.operation, a, b);
+		return true;
+	}
+	if (node.operation == SourceOp::RotateLeft || node.operation == SourceOp::RotateRight) {
+		if (args.size() != 2 || a.bits != node.bits || (node.bits != 32 && node.bits != 64))
+			return false;
+		result = Rotate(node.operation, a, b);
 		return true;
 	}
 	if (a.bits != b.bits)
@@ -441,6 +493,7 @@ private:
 	void LiftInstruction();
 	void Arithmetic(IntelCommandType opcode);
 	void ShiftInstruction(IntelCommandType opcode);
+	void RotateInstruction(IntelCommandType opcode);
 	void Atomic(IntelCommandType opcode);
 	void Divide();
 	void Multiply(IntelCommandType opcode);
@@ -883,6 +936,24 @@ void LiftBuilder::ShiftInstruction(IntelCommandType opcode)
 	WriteRegister(RegisterOperand(destination), result);
 }
 
+void LiftBuilder::RotateInstruction(IntelCommandType opcode)
+{
+	const auto &operand = instruction_->operands[0];
+	const uint16_t width = operand.width;
+	RequireLift((width == 32 || width == 64) && operand.native_kind == otRegistr,
+		"Rotate requires a 32-bit or 64-bit integer register destination");
+	const auto current = ReadOperand(operand);
+	const auto count = ReadOperand(instruction_->operands[1], 8);
+	const SourceOp operation = opcode == cmRol ? SourceOp::RotateLeft : SourceOp::RotateRight;
+	const auto rotated = Value(operation, width, {current, count});
+	for (const auto flag : {SourceFlag::Carry, SourceFlag::Overflow}) {
+		auto &state = state_.flags[static_cast<size_t>(flag)];
+		state = Value(SourceOp::RotateFlag, 1, {rotated, count, state},
+			(static_cast<uint64_t>(operation) << 8) | static_cast<uint64_t>(flag));
+	}
+	WriteRegister(RegisterOperand(operand), rotated);
+}
+
 void LiftBuilder::Atomic(IntelCommandType opcode)
 {
 	const auto &a = instruction_->operands[0];
@@ -1163,6 +1234,9 @@ void LiftBuilder::LiftInstruction()
 	}
 	case cmShl: case cmShr: case cmSar: case cmSal:
 		ShiftInstruction(opcode);
+		return;
+	case cmRol: case cmRor:
+		RotateInstruction(opcode);
 		return;
 	case cmXchg: case cmXadd: case cmCmpxchg:
 		Atomic(opcode);

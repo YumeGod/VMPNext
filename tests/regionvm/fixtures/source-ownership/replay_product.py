@@ -15,15 +15,16 @@ def identity(path):
     return {"file": path.name, "bytes": path.stat().st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
 
 
-def run_case(output, console, image, projects, row):
+def run_case(output, console, image, projects, row, project_entry=False):
     folder = output / row["name"]
     folder.mkdir()
     project = projects / row["project"]
-    existing = folder / "previous.dll"
+    existing = folder / ("previous" + image.suffix)
     existing.write_bytes(image.read_bytes())
     before = {"artifact": identity(existing), "mtime_ns": existing.stat().st_mtime_ns}
     inputs = {key: identity(file) for key, file in (("image", image), ("map", image.with_suffix(".map")), ("project", project))}
-    argv = [str(file) for file in (console, image, existing, "-pf", project, "-rvm-report", folder / "reports")]
+    inputs_cli = (project, existing) if project_entry else (image, existing, "-pf", project)
+    argv = [str(file) for file in (console, *inputs_cli, "-rvm-report", folder / "reports")]
     start = perf_counter_ns()
     actual_exit = None
     tags = []

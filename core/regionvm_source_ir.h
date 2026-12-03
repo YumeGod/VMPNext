@@ -30,7 +30,7 @@ enum class SourceOp : uint8_t {
 	Slice, Insert, ZeroExtend, SignExtend, Add, Subtract, And, Or, Xor, Not,
 	MulLow, MulHighUnsigned, MulHighSigned, SignedMultiplyOverflow,
 	ShiftLeft, ShiftRight, ShiftArithmetic, Equal, Select, ArithmeticFlag, ShiftFlag,
-	DivideValid, DivideQuotient, DivideRemainder
+	DivideValid, DivideQuotient, DivideRemainder, RotateLeft, RotateRight, RotateFlag
 };
 
 enum class SourceArithmetic : uint8_t { Add, Subtract, Logic };

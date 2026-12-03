@@ -50,7 +50,7 @@
       "required_negative_cases": [
         "Unknown edge or middle-of-instruction entry"
       ],
-      "implementation": ["core/regionvm_frontend.cc", "core/regionvm_regions.cc", "core/regionvm_product.cc"],
+      "implementation": ["core/regionvm_frontend.cc", "core/regionvm_regions.cc", "core/regionvm_product.cc", "core/regionvm_encoding.cc", "core/regionvm_transition.cc", "core/regionvm_native.cc"],
       "positive_tests": [
         "tests/regionvm/fixtures/source-ownership/projects/loop-private-call.vmp",
         "tests/regionvm/fixtures/source-ownership/projects/one-owner-shared-tail.vmp",
@@ -60,7 +60,8 @@
         "tests/regionvm/fixtures/source-ownership/contract.json",
         "tests/core/regionvm_regions_tests.cc"
       ],
-      "source_analysis_evidence": ["tmp/regionvm/m2-ownership-debug-main/fixture/console/source-ownership-console.json", "tmp/regionvm/m2-ownership-debug-main-business/public-ownership-check.json"],
+      "source_analysis_evidence": ["tmp/regionvm/m2-ownership-debug-main/fixture/console/source-ownership-console.json", "tmp/regionvm/m2-ownership-debug-main-business/public-ownership-check.json", "tmp/regionvm/native-region-integration-main-clean/business-reference/business-reference.json"],
+      "native_fragment_evidence": ["tmp/regionvm/native-region-integration-main-clean/native-fragments.xml"],
       "product_evidence": []
     },
     {

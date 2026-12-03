@@ -39,7 +39,13 @@
     <ClCompile Include="..\core\regionvm_config.cc">
       <Filter>src</Filter>
     </ClCompile>
+    <ClCompile Include="..\core\regionvm_encoding.cc">
+      <Filter>src</Filter>
+    </ClCompile>
     <ClCompile Include="..\core\regionvm_interfaces.cc">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\core\regionvm_native.cc">
       <Filter>src</Filter>
     </ClCompile>
     <ClCompile Include="..\core\regionvm_pdb_signature.cc">
@@ -76,6 +82,9 @@
       <Filter>src</Filter>
     </ClCompile>
     <ClCompile Include="..\core\regionvm_transaction.cc">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\core\regionvm_transition.cc">
       <Filter>src</Filter>
     </ClCompile>
     <ClCompile Include="..\core\regionvm_verify.cc">
@@ -155,7 +164,13 @@
     <ClInclude Include="..\core\regionvm_config.h">
       <Filter>src</Filter>
     </ClInclude>
+    <ClInclude Include="..\core\regionvm_encoding.h">
+      <Filter>src</Filter>
+    </ClInclude>
     <ClInclude Include="..\core\regionvm_interfaces.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="..\core\regionvm_native.h">
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="..\core\regionvm_pdb_signature.h">
@@ -171,6 +186,9 @@
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="..\core\regionvm_project_xml.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="..\core\regionvm_protection_ir.h">
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="..\core\regionvm_reference.h">
@@ -192,6 +210,9 @@
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="..\core\regionvm_transaction.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="..\core\regionvm_transition.h">
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="..\core\regionvm_verify.h">
