@@ -18,29 +18,23 @@ constexpr uint32_t entry_rva = 0x1000;
 constexpr uint64_t stack_pointer = 0x8000;
 constexpr uint64_t outside_return = 0x123456789abcdef0;
 
-class DivideFixture {
+class LeafFixture {
 public:
-	explicit DivideFixture(IntelCommandType opcode = cmDiv)
+	explicit LeafFixture(IntelCommandType opcode = cmDiv) : LeafFixture(DivideInstruction(opcode)) {}
+
+	explicit LeafFixture(const SourceInstruction &instruction)
 	{
 		ownership.accepted = true;
-		SourceInstruction divide;
-		divide.rva = entry_rva;
-		divide.opcode = opcode;
-		divide.bytes = {0x48, 0xf7, static_cast<uint8_t>(opcode == cmIdiv ? 0xf9 : 0xf1)};
-		divide.opcode_offset = 1;
-		divide.operands[0].native_kind = otRegistr;
-		divide.operands[0].reg = regECX;
-		divide.operands[0].width = 64;
-		source.instructions.emplace(divide.rva, divide);
+		source.instructions.emplace(instruction.rva, instruction);
 		SourceInstruction ret;
-		ret.rva = entry_rva + static_cast<uint32_t>(divide.bytes.size());
+		ret.rva = entry_rva + static_cast<uint32_t>(instruction.bytes.size());
 		ret.opcode = cmRet;
 		ret.bytes = {0xc3};
 		source.instructions.emplace(ret.rva, ret);
 		OwnedSourceInstruction owner;
-		owner.region_id = "divide";
+		owner.region_id = "leaf";
 		owner.member_rvas = {entry_rva};
-		ownership.instructions.emplace(divide.rva, owner);
+		ownership.instructions.emplace(instruction.rva, owner);
 		ownership.instructions.emplace(ret.rva, owner);
 		RegionEntry entry;
 		entry.region_id = owner.region_id;
@@ -49,7 +43,7 @@ public:
 		RegionControlEdge fallthrough;
 		fallthrough.kind = RegionEdgeKind::PrivateControl;
 		fallthrough.source_region = fallthrough.target_region = owner.region_id;
-		fallthrough.source.from_rva = divide.rva;
+		fallthrough.source.from_rva = instruction.rva;
 		fallthrough.source.target_rva = ret.rva;
 		fallthrough.source.has_target = true;
 		ownership.edges.push_back(fallthrough);
@@ -63,6 +57,20 @@ public:
 
 	SourceAnalysis source;
 	RegionOwnershipPlan ownership;
+
+private:
+	static SourceInstruction DivideInstruction(IntelCommandType opcode)
+	{
+		SourceInstruction divide;
+		divide.rva = entry_rva;
+		divide.opcode = opcode;
+		divide.bytes = {0x48, 0xf7, static_cast<uint8_t>(opcode == cmIdiv ? 0xf9 : 0xf1)};
+		divide.opcode_offset = 1;
+		divide.operands[0].native_kind = otRegistr;
+		divide.operands[0].reg = regECX;
+		divide.operands[0].width = 64;
+		return divide;
+	}
 };
 
 struct ReferenceEnvironment : SourceEnvironment {
@@ -96,9 +104,76 @@ SourceExecutionInput Input(uint64_t divisor)
 	return input;
 }
 
+TEST(RegionVMReferenceTest, SignExtensionPreservesImplicitRegistersAndFlagDefinedness)
+{
+	constexpr uint64_t negative = 0x88776655923481a1ull;
+	constexpr uint64_t positive = 0x0877665512340121ull;
+	constexpr uint64_t initial_rdx = 0xabcdef0123456789ull;
+	constexpr uint64_t all_bits = ~uint64_t(0);
+	constexpr uint64_t partial_rdx = 0xefffffffffffffffull;
+	const struct {
+		IntelCommandType opcode;
+		std::vector<uint8_t> bytes;
+		uint8_t source_sign_bit;
+		uint64_t negative_rax, positive_rax, negative_rdx, positive_rdx;
+		uint64_t unknown_sign_rax_mask, unknown_sign_rdx_mask;
+	} forms[] = {
+		{cmCbw,  {0x66, 0x98},  7, 0x887766559234ffa1ull, 0x0877665512340021ull, initial_rdx, initial_rdx, 0xffffffffffff007full, partial_rdx},
+		{cmCwde, {0x98},       15, 0x00000000ffff81a1ull, 0x0000000000000121ull, initial_rdx, initial_rdx, 0xffffffff00007fffull, partial_rdx},
+		{cmCdqe, {0x48, 0x98}, 31, 0xffffffff923481a1ull, 0x0000000012340121ull, initial_rdx, initial_rdx, 0x000000007fffffffull, partial_rdx},
+		{cmCwd,  {0x66, 0x99}, 15, negative, positive, 0xabcdef012345ffffull, 0xabcdef0123450000ull, 0xffffffffffff7fffull, 0xefffffffffff0000ull},
+		{cmCdq,  {0x99},       31, negative, positive, 0x00000000ffffffffull, 0, 0xffffffff7fffffffull, 0xffffffff00000000ull},
+		{cmCqo,  {0x48, 0x99}, 63, negative, positive, all_bits, 0, 0x7fffffffffffffffull, 0},
+	};
+	for (const auto &form : forms) {
+		SCOPED_TRACE(form.opcode);
+		SourceInstruction instruction;
+		instruction.rva = entry_rva;
+		instruction.opcode = form.opcode;
+		instruction.bytes = form.bytes;
+		instruction.opcode_offset = static_cast<uint8_t>(form.bytes.size() - 1);
+		LeafFixture fixture(instruction);
+		std::vector<SourceRegionIR> regions;
+		ProjectError error;
+		ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
+		ASSERT_EQ(1u, regions.size());
+		ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(regions.front(), fixture.ownership).status);
+		for (const bool sign : {false, true}) {
+			for (const bool known_sign : {false, true}) {
+				SCOPED_TRACE(sign);
+				SCOPED_TRACE(known_sign);
+				auto input = Input(0);
+				input.state.registers[regEAX] = SourceRuntimeBits(64, sign ? negative : positive,
+					known_sign ? all_bits : all_bits ^ (uint64_t(1) << form.source_sign_bit));
+				input.state.registers[regEDX] = SourceRuntimeBits(64, initial_rdx, known_sign ? all_bits : partial_rdx);
+				for (size_t index = 0; index < input.state.flags.size(); ++index)
+					input.state.flags[index] = SourceRuntimeBits(1, (index + sign) % 2, known_sign || index % 3 != 0);
+				ReferenceEnvironment environment;
+				const auto result = ExecuteSourceRegion(regions.front(), input, environment);
+				ASSERT_EQ(SourceExecutionStatus::Returned, result.status) << result.detail;
+				EXPECT_EQ((std::vector<SourceEffectKind>{SourceEffectKind::Load}), environment.events);
+				const auto &rax = result.state.registers[regEAX];
+				const auto &rdx = result.state.registers[regEDX];
+				const uint64_t rax_mask = known_sign ? all_bits : form.unknown_sign_rax_mask;
+				const uint64_t rdx_mask = known_sign ? all_bits : form.unknown_sign_rdx_mask;
+				EXPECT_EQ(rax_mask, rax.defined_mask);
+				EXPECT_EQ(rdx_mask, rdx.defined_mask);
+				EXPECT_EQ((sign ? form.negative_rax : form.positive_rax) & rax_mask, rax.value & rax_mask);
+				EXPECT_EQ((sign ? form.negative_rdx : form.positive_rdx) & rdx_mask, rdx.value & rdx_mask);
+				for (size_t index = 0; index < input.state.flags.size(); ++index) {
+					EXPECT_EQ(input.state.flags[index].value, result.state.flags[index].value);
+					EXPECT_EQ(input.state.flags[index].defined_mask, result.state.flags[index].defined_mask);
+				}
+				EXPECT_EQ(input.state.rflags_rest.value, result.state.rflags_rest.value);
+				EXPECT_EQ(input.state.rflags_rest.defined_mask, result.state.rflags_rest.defined_mask);
+			}
+		}
+	}
+}
+
 TEST(RegionVMReferenceTest, ExecutesOneEffectPerStepAndStopsAtAnArithmeticFault)
 {
-	DivideFixture fixture;
+	LeafFixture fixture;
 	std::vector<SourceRegionIR> regions;
 	ProjectError error;
 	ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.reason << ' ' << error.detail;
@@ -132,7 +207,7 @@ TEST(RegionVMReferenceTest, ClassifiesConcreteDivideFaultAndPreservesBothDividen
 {
 	for (const auto opcode : {cmDiv, cmIdiv}) {
 		SCOPED_TRACE(opcode);
-		DivideFixture fixture(opcode);
+		LeafFixture fixture(opcode);
 		std::vector<SourceRegionIR> regions;
 		ProjectError error;
 		ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
@@ -161,7 +236,7 @@ TEST(RegionVMReferenceTest, KnownZeroDivisorFaultsEvenWhenTheDividendIsUncertain
 {
 	for (const auto opcode : {cmDiv, cmIdiv}) {
 		SCOPED_TRACE(opcode);
-		DivideFixture fixture(opcode);
+		LeafFixture fixture(opcode);
 		std::vector<SourceRegionIR> regions;
 		ProjectError error;
 		ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
@@ -182,7 +257,7 @@ TEST(RegionVMReferenceTest, ReportsUndefinedWhenIntegerDivideCouldSucceedOrFault
 {
 	for (const auto opcode : {cmDiv, cmIdiv}) {
 		SCOPED_TRACE(opcode);
-		DivideFixture fixture(opcode);
+		LeafFixture fixture(opcode);
 		std::vector<SourceRegionIR> regions;
 		ProjectError error;
 		ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
@@ -205,7 +280,7 @@ TEST(RegionVMReferenceTest, ReportsUndefinedWhenIntegerDivideCouldSucceedOrFault
 
 TEST(RegionVMReferenceTest, ReportsUndefinedObservedAddressBeforeCallingTheEnvironment)
 {
-	DivideFixture fixture;
+	LeafFixture fixture;
 	std::vector<SourceRegionIR> regions;
 	ProjectError error;
 	ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
@@ -219,7 +294,7 @@ TEST(RegionVMReferenceTest, ReportsUndefinedObservedAddressBeforeCallingTheEnvir
 
 TEST(RegionVMReferenceTest, StructuralCheckRejectsFaultLocationAndEffectOrderMutations)
 {
-	DivideFixture fixture;
+	LeafFixture fixture;
 	std::vector<SourceRegionIR> regions;
 	ProjectError error;
 	ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;

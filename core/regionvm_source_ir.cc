@@ -1262,6 +1262,18 @@ void LiftBuilder::LiftInstruction()
 		WriteOperand(a, Resize(data, a.width, opcode == cmMovsx || opcode == cmMovsxd));
 		return;
 	}
+	case cmCbw: case cmCwde: case cmCdqe: {
+		const uint16_t width = opcode == cmCbw ? 16 : (opcode == cmCwde ? 32 : 64);
+		const auto low = ReadRegister({regEAX, static_cast<uint16_t>(width / 2)});
+		WriteRegister({regEAX, width}, Resize(low, width, true));
+		return;
+	}
+	case cmCwd: case cmCdq: case cmCqo: {
+		const uint16_t width = opcode == cmCwd ? 16 : (opcode == cmCdq ? 32 : 64);
+		const auto sign = ReadRegister({regEAX, 1, static_cast<uint8_t>(width - 1)});
+		WriteRegister({regEDX, width}, Resize(sign, width, true));
+		return;
+	}
 	case cmLea:
 		WriteRegister(RegisterOperand(a), Address(b));
 		return;
