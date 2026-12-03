@@ -528,6 +528,7 @@ private:
 	void Atomic(IntelCommandType opcode);
 	void Divide(IntelCommandType opcode);
 	void Multiply(IntelCommandType opcode);
+	void BitScanReverse();
 	void SetArithmeticFlags(SourceArithmetic formula, SourceValueId lhs, SourceValueId rhs, SourceValueId output,
 		SourceValueId carry, bool preserve_carry = false);
 	void Push(SourceValueId value, uint16_t width);
@@ -1088,6 +1089,41 @@ void LiftBuilder::Multiply(IntelCommandType opcode)
 		WriteOperand(a, low);
 	}
 }
+void LiftBuilder::BitScanReverse()
+{
+	const auto &destination = instruction_->operands[0];
+	const auto &source = instruction_->operands[1];
+	const uint16_t width = destination.width;
+	RequireLift(destination.native_kind == otRegistr && (source.native_kind == otRegistr || (source.native_kind & otMemory)) &&
+		source.width == width && (width == 16 || width == 32 || width == 64) && instruction_->operands[2].native_kind == otNone,
+		"Invalid BSR operand form");
+	auto search = ReadOperand(source, width);
+	const auto zero = Value(SourceOp::Equal, 1, {search, Constant(width, 0)});
+	auto index = Constant(width, 0);
+	unsigned index_bit = width == 64 ? 6 : (width == 32 ? 5 : 4);
+	for (uint16_t half = width / 2; half; half /= 2) {
+		const auto upper = Value(SourceOp::Slice, half, {search}, half);
+		const auto upper_zero = Value(SourceOp::Equal, 1, {upper, Constant(half, 0)});
+		const auto in_upper = Value(SourceOp::Not, 1, {upper_zero});
+		index = Value(SourceOp::Insert, width, {index, in_upper}, --index_bit);
+		if (half > 1)
+			search = Value(SourceOp::Select, half, {upper_zero, Value(SourceOp::Slice, half, {search}), upper});
+	}
+
+	auto view = RegisterOperand(destination);
+	auto on_zero = ReadRegister(view);
+	if (width == 32) {
+		// Intel and AMD preserve the low dword. Older Intel CPUs can clear the whole high dword.
+		const auto clear_high_dword = Value(SourceOp::Undefined, 1);
+		view.width = 64;
+		on_zero = Value(SourceOp::Select, 64, {clear_high_dword, Resize(on_zero, 64), ReadRegister(view)});
+	}
+	WriteRegister(view, Value(SourceOp::Select, view.width, {zero, on_zero, Resize(index, view.width)}));
+	// ZF is the common arithmetic flag result across the supported processor families.
+	for (size_t i = 0; i < arithmetic_flag_count; ++i)
+		state_.flags[i] = i == static_cast<size_t>(SourceFlag::Zero) ? zero : Value(SourceOp::Undefined, 1);
+}
+
 SourceValueId LiftBuilder::Condition()
 {
 	const auto bit = [&](SourceFlag flag) { return state_.flags[static_cast<size_t>(flag)]; };
@@ -1301,6 +1337,9 @@ void LiftBuilder::LiftInstruction()
 	case cmImul:
 	case cmMul:
 		Multiply(opcode);
+		return;
+	case cmBsr:
+		BitScanReverse();
 		return;
 	case cmJmpWithFlag:
 		branch_ = Condition();

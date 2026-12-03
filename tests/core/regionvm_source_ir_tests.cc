@@ -219,6 +219,98 @@ TEST(RegionVMSourceIRTest, ComputesBothMultiplyHalvesAndSignedOverflow)
 	EXPECT_EQ(0u, Evaluate(SourceOp::SignedMultiplyOverflow, 1, 0, signed_fit).value);
 }
 
+TEST(RegionVMSourceIRTest, BitScanReversePreservesWidthsAndOnlyDefinesTheArchitecturalFlags)
+{
+	const uint64_t old_rax = 0x1122334455667788ull;
+	for (const uint16_t width : {16, 32, 64}) {
+		SCOPED_TRACE(width);
+		SourceInstruction scan;
+		scan.rva = 0x1000;
+		scan.opcode = cmBsr;
+		scan.bytes = {0x0f, 0xbd, 0xc2};
+		if (width != 32) {
+			scan.bytes.insert(scan.bytes.begin(), width == 16 ? 0x66 : 0x48);
+			scan.opcode_offset = 1;
+		}
+		scan.operands[0].native_kind = scan.operands[1].native_kind = otRegistr;
+		scan.operands[0].width = scan.operands[1].width = width;
+		scan.operands[0].reg = regEAX;
+		scan.operands[1].reg = regEDX;
+		SourceInstruction ret;
+		ret.rva = scan.rva + static_cast<uint32_t>(scan.bytes.size());
+		ret.opcode = cmRet;
+		ret.bytes = {0xc3};
+		SourceAnalysis source;
+		source.instructions.emplace(scan.rva, scan);
+		source.instructions.emplace(ret.rva, ret);
+		RegionOwnershipPlan ownership;
+		ownership.accepted = true;
+		const OwnedSourceInstruction owner{"bsr", {scan.rva}};
+		ownership.instructions.emplace(scan.rva, owner);
+		ownership.instructions.emplace(ret.rva, owner);
+		ownership.edges.push_back({{scan.rva, ret.rva, true, SourceEdgeKind::Fallthrough}, RegionEdgeKind::PrivateControl, "bsr", "bsr"});
+		ownership.edges.push_back({{ret.rva, 0, false, SourceEdgeKind::Return}, RegionEdgeKind::Return, "bsr", {}});
+		ownership.public_entries.push_back({"bsr", scan.rva});
+		ProjectError error;
+		std::vector<SourceRegionIR> regions;
+		ASSERT_TRUE(LiftSourceRegions(source, ownership, regions, error)) << error.detail;
+		ASSERT_EQ(1u, regions.size());
+		const auto &region = regions.front();
+		EXPECT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(region, ownership).status);
+		const auto &block = region.blocks.front();
+		const size_t zf = static_cast<size_t>(SourceFlag::Zero);
+		const size_t df = static_cast<size_t>(SourceFlag::Direction);
+		const uint64_t source_mask = ~uint64_t(0) >> (64 - width);
+		const uint64_t preserved_rax = width == 16 ? old_rax & ~source_mask : 0;
+		const auto evaluate = [&](uint64_t operand, uint64_t operand_mask, uint64_t choice = 0) {
+			std::vector<SourceRuntimeBits> values(region.values.size());
+			values[block.input.registers[regEAX].index] = {64, old_rax, ~uint64_t(0)};
+			values[block.input.registers[regEDX].index] = {64, operand, operand_mask};
+			for (const auto flag : block.input.flags)
+				values[flag.index] = {1, 1, 1};
+			for (const auto id : block.values) {
+				const auto &node = region.values.at(id.index);
+				std::vector<SourceRuntimeBits> operands;
+				for (const auto input : node.operands)
+					operands.push_back(values.at(input.index));
+				EXPECT_TRUE(EvaluateSourceValue(node, operands, 0, choice, values[id.index]));
+			}
+			for (size_t i = 0; i < block.output.flags.size(); ++i) {
+				if (i != zf)
+					EXPECT_EQ(i == df ? 1u : 0u, values[block.output.flags[i].index].defined_mask);
+			}
+			EXPECT_EQ(1u, values[block.output.flags[df].index].value);
+			return std::make_pair(values[block.output.registers[regEAX].index], values[block.output.flags[zf].index]);
+		};
+		for (unsigned bit = 0; bit < width; ++bit) {
+			const auto result = evaluate(~source_mask | (uint64_t(1) << bit) | ((uint64_t(1) << bit) - 1), ~uint64_t(0));
+			EXPECT_EQ(preserved_rax | bit, result.first.value);
+			EXPECT_EQ(~uint64_t(0), result.first.defined_mask);
+			EXPECT_EQ(0u, result.second.value);
+			EXPECT_EQ(1u, result.second.defined_mask);
+		}
+		const uint64_t zero_result_mask = width == 32 ? ~(old_rax & ~source_mask) : ~uint64_t(0);
+		const auto zero = evaluate(~source_mask, ~uint64_t(0));
+		EXPECT_EQ(old_rax, zero.first.value);
+		EXPECT_EQ(zero_result_mask, zero.first.defined_mask);
+		EXPECT_EQ(1u, zero.second.value);
+		EXPECT_EQ(1u, zero.second.defined_mask);
+		const auto zero_with_clear = evaluate(~source_mask, ~uint64_t(0), 1);
+		EXPECT_EQ(width == 32 ? old_rax & source_mask : old_rax, zero_with_clear.first.value);
+		EXPECT_EQ(zero_result_mask, zero_with_clear.first.defined_mask);
+		const uint64_t highest = uint64_t(1) << (width - 1);
+		const auto known_high = evaluate(highest | 1, highest);
+		EXPECT_EQ(preserved_rax | (width - 1), known_high.first.value);
+		EXPECT_EQ(~uint64_t(0), known_high.first.defined_mask);
+		EXPECT_EQ(0u, known_high.second.value);
+		EXPECT_EQ(1u, known_high.second.defined_mask);
+		const auto possibly_zero = evaluate(1, ~uint64_t(1));
+		const uint64_t possibly_zero_result_mask = width == 16 ? ~(old_rax & source_mask) : ~old_rax;
+		EXPECT_EQ(possibly_zero_result_mask, possibly_zero.first.defined_mask);
+		EXPECT_EQ(0u, possibly_zero.second.defined_mask);
+	}
+}
+
 TEST(RegionVMSourceIRTest, CompareExchangeAlwaysRequiresWriteAccessAndHasDistinctOutcomes)
 {
 	SourceAnalysis source;
