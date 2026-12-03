@@ -12,7 +12,7 @@ namespace {
 
 class InvalidSource : public std::runtime_error {
 public:
-	InvalidSource(const char *reason, const char *detail) : std::runtime_error(detail), reason(reason) {}
+	InvalidSource(const char *reason, const std::string &detail) : std::runtime_error(detail), reason(reason) {}
 	const char *reason;
 };
 
@@ -27,18 +27,74 @@ bool ScalarWidth(uint16_t width)
 	return width == 8 || width == 16 || width == 32 || width == 64;
 }
 
+struct MachinePort {
+	enum Kind { Register, Flag, RflagsRest, Token, XmmLow, XmmHigh };
+	Kind kind;
+	size_t index = 0;
+
+	SourceValueId Value(const SourceState &state) const
+	{
+		switch (kind) {
+		case Register: return state.registers[index];
+		case Flag: return state.flags[index];
+		case RflagsRest: return state.rflags_rest;
+		case Token: return state.token;
+		case XmmLow: return state.xmm[index].low;
+		case XmmHigh: return state.xmm[index].high;
+		}
+		return {};
+	}
+
+	std::string Name() const
+	{
+		static const char *const registers[] = {"RAX", "RCX", "RDX", "RBX", "RSP", "RBP", "RSI", "RDI",
+			"R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15"};
+		static const char *const flags[] = {"CF", "PF", "AF", "ZF", "SF", "OF", "DF"};
+		switch (kind) {
+		case Register: return registers[index];
+		case Flag: return flags[index];
+		case RflagsRest: return "RFLAGS remainder";
+		case Token: return "effect token";
+		case XmmLow: return "XMM" + std::to_string(index) + " low";
+		case XmmHigh: return "XMM" + std::to_string(index) + " high";
+		}
+		return {};
+	}
+};
+
+template <typename Action>
+void ForMachinePort(const SourceState &state, bool tracks_xmm, Action action)
+{
+	for (size_t index = 0; index < state.registers.size(); ++index)
+		action(MachinePort{MachinePort::Register, index});
+	for (size_t index = 0; index < state.flags.size(); ++index)
+		action(MachinePort{MachinePort::Flag, index});
+	action(MachinePort{MachinePort::RflagsRest});
+	action(MachinePort{MachinePort::Token});
+	if (tracks_xmm) {
+		for (size_t index = 0; index < state.xmm.size(); ++index) {
+			action(MachinePort{MachinePort::XmmLow, index});
+			action(MachinePort{MachinePort::XmmHigh, index});
+		}
+	}
+}
+
 struct Verification {
 	const SourceRegionIR &ir;
 	const RegionOwnershipPlan &ownership;
 	SourceVerification result;
 	std::map<SourceBlockId, std::set<SourceEdgeId>> predecessors;
+	std::map<SourceEdgeId, const SourceState *> entry_states;
 	std::map<uint32_t, std::set<uint32_t>> call_returns;
 	bool unbound = false;
 
 	Verification(const SourceRegionIR &ir, const RegionOwnershipPlan &ownership) : ir(ir), ownership(ownership) {}
 	void Check();
 	void CheckEdge(const SourceEdge &edge);
+	void CheckEntries();
 	void CheckBlock(const SourceBlock &block);
+	void CheckPhiBindings(const SourceBlock &block, const std::set<SourceEdgeId> &edges) const;
+	const SourceState &IncomingState(const SourceEdge &edge) const;
 	void CheckValue(const SourceValue &value, SourceValueId id) const;
 	void CheckEffect(const SourceEffect &effect, const SourceBlock &block, SourceValueId &token);
 	void CheckIntegerDivide(const SourceEffect &effect) const;
@@ -215,6 +271,8 @@ void Verification::CheckEdge(const SourceEdge &edge)
 			Require(edge.effect.valid() && edge.to.block == edge.from.block && edge.to.position == edge.from.position + 1,
 				"source-effect-continuation", "Normal effect continuation is not its next source point");
 		} else {
+			Require(edge.role != SourceEdgeRole::Fault && edge.role != SourceEdgeRole::Exit,
+				"source-edge-target", "A fault or exit edge must terminate the source execution");
 			Require(edge.to.position == 0, "source-edge-target", "A non-effect edge enters an instruction substep");
 			predecessors[edge.to.block].insert(edge.id);
 		}
@@ -371,6 +429,86 @@ void Verification::CheckEffect(const SourceEffect &effect, const SourceBlock &bl
 	++result.checked_effects;
 }
 
+void Verification::CheckEntries()
+{
+	std::set<uint32_t> admitted;
+	for (const auto &entry : ownership.public_entries) {
+		if (entry.region_id == ir.region_id)
+			admitted.insert(entry.rva);
+	}
+	std::set<SourceValueId> bound;
+	for (const auto &entry : ir.entries) {
+		result.rva = entry.rva;
+		const auto &edge = ir.edges.at(entry.edge.index);
+		Require(edge.role == SourceEdgeRole::Entry, "source-entry-edge", "An admitted source state requires an entry edge");
+		const auto &origin = ir.blocks.at(edge.to.block.index).origin;
+		Require(origin.instruction_rva == entry.rva && origin.substep == 0 && admitted.erase(entry.rva) == 1,
+			"source-entry-rva", "The source entry does not identify a distinct admitted instruction start");
+		Require(entry_states.emplace(entry.edge, &entry.state).second, "source-entry-edge", "A source entry edge has duplicate entry states");
+		CheckState(entry.state);
+		ForMachinePort(entry.state, ir.tracks_xmm, [&](MachinePort port) {
+			const auto id = port.Value(entry.state);
+			const auto &value = ir.values.at(id.index);
+			Require(value.operation == SourceOp::EntryValue && !value.point.block.valid() && !value.point.position && bound.insert(id).second,
+				"source-entry-state", "Each admitted machine input port needs its own entry-state value");
+		});
+	}
+	if (!admitted.empty()) {
+		result.rva = *admitted.begin();
+		throw InvalidSource("source-entry-rva", "An admitted instruction start has no source entry state");
+	}
+}
+
+const SourceState &Verification::IncomingState(const SourceEdge &edge) const
+{
+	if (edge.role == SourceEdgeRole::Entry) {
+		const auto entry = entry_states.find(edge.id);
+		Require(entry != entry_states.end(), "source-entry-edge", "A source entry edge has no admitted entry state");
+		return *entry->second;
+	}
+	return ir.blocks.at(edge.from.block.index).output;
+}
+
+void Verification::CheckPhiBindings(const SourceBlock &block, const std::set<SourceEdgeId> &edges) const
+{
+	std::map<SourceValueId, const SourcePhi *> phis;
+	for (const auto &phi : block.phis) {
+		const auto &definition = ir.values.at(phi.value.index);
+		Require(phis.emplace(phi.value, &phi).second && definition.point.block == block.id && definition.operation == SourceOp::Phi,
+			"source-phi-definition", "A source phi is missing or duplicated at its defining block");
+	}
+	std::vector<std::pair<MachinePort, const SourcePhi *>> bindings;
+	bindings.reserve(phis.size());
+	ForMachinePort(block.input, ir.tracks_xmm, [&](MachinePort port) {
+		const auto phi = phis.find(port.Value(block.input));
+		Require(phi != phis.end(), "source-phi-ports", "Each machine input port needs its own block phi definition");
+		bindings.emplace_back(port, phi->second);
+		phis.erase(phi);
+	});
+	Require(phis.empty(), "source-phi-ports", "A block phi defines no machine input port");
+	for (const auto &binding : bindings) {
+		const auto &port = binding.first;
+		const auto &phi = *binding.second;
+		const auto &definition = ir.values.at(phi.value.index);
+		std::set<SourceEdgeId> incoming;
+		for (const auto &operand : phi.incoming) {
+			Require(edges.count(operand.edge) != 0, "source-phi-predecessors", "A phi input is not an incoming control edge");
+			const auto &from = ir.edges.at(operand.edge.index);
+			const auto &value = ir.values.at(operand.value.index);
+			Require(incoming.insert(operand.edge).second && definition.bits == value.bits && definition.kind == value.kind,
+				"source-phi-width", "A phi input has an incompatible width or a duplicate predecessor");
+			if (from.role != SourceEdgeRole::Entry)
+				CheckDominates(operand.value, from.from, definition.kind, definition.bits);
+			const auto expected = port.Value(IncomingState(from));
+			if (operand.value != expected)
+				throw InvalidSource("source-phi-port-binding", "Incoming edge " + std::to_string(from.id.index) +
+					" binds " + port.Name() + " to SSA value " + std::to_string(operand.value.index) +
+					" instead of its source port value " + std::to_string(expected.index));
+		}
+		Require(incoming == edges, "source-phi-predecessors", "A phi does not exactly cover its incoming source edges");
+	}
+}
+
 void Verification::CheckBlock(const SourceBlock &block)
 {
 	result.rva = block.origin.instruction_rva;
@@ -379,39 +517,9 @@ void Verification::CheckBlock(const SourceBlock &block)
 		owner->second.member_rvas == block.origin.member_rvas, "source-block-ownership", "Source block has inconsistent original ownership");
 	CheckState(block.input);
 	CheckState(block.output);
-	Require(!predecessors[block.id].empty(), "source-block-predecessor", "A source block has no predecessor or admitted entry");
-
-	std::vector<SourceValueId> ports;
-	ports.insert(ports.end(), block.input.registers.begin(), block.input.registers.end());
-	ports.insert(ports.end(), block.input.flags.begin(), block.input.flags.end());
-	ports.push_back(block.input.rflags_rest);
-	ports.push_back(block.input.token);
-	if (ir.tracks_xmm) {
-		for (const auto &reg : block.input.xmm) {
-			ports.push_back(reg.low);
-			ports.push_back(reg.high);
-		}
-	}
-	std::set<SourceValueId> bound;
-	for (const auto &phi : block.phis) {
-		const auto &definition = ir.values.at(phi.value.index);
-		Require(bound.insert(phi.value).second && definition.point.block == block.id && definition.operation == SourceOp::Phi,
-			"source-phi-definition", "A source phi is missing or duplicated at its defining block");
-		std::set<SourceEdgeId> incoming;
-		for (const auto &operand : phi.incoming) {
-			const auto &from = ir.edges.at(operand.edge.index);
-			const auto &value = ir.values.at(operand.value.index);
-			Require(incoming.insert(operand.edge).second && definition.bits == value.bits && definition.kind == value.kind,
-				"source-phi-width", "A phi input has an incompatible width or a duplicate predecessor");
-			if (from.role == SourceEdgeRole::Entry)
-				Require(value.operation == SourceOp::EntryValue, "source-phi-entry", "A public entry is not wired to an entry-state value");
-			else
-				CheckDominates(operand.value, from.from, definition.kind, definition.bits);
-		}
-		Require(incoming == predecessors[block.id], "source-phi-predecessors", "A phi does not exactly cover its incoming source edges");
-	}
-	Require(bound.size() == ports.size() && std::all_of(ports.begin(), ports.end(), [&](SourceValueId id) { return bound.count(id) != 0; }),
-		"source-phi-ports", "The block input state does not match its phi definitions");
+	const auto &edges = predecessors[block.id];
+	Require(!edges.empty(), "source-block-predecessor", "A source block has no predecessor or admitted entry");
+	CheckPhiBindings(block, edges);
 	std::set<uint32_t> positions;
 	for (const auto id : block.values) {
 		const auto &value = ir.values.at(id.index);
@@ -473,15 +581,10 @@ void Verification::Check()
 	}
 	for (size_t i = 0; i < ir.effects.size(); ++i)
 		Require(ir.effects[i].id.index == i, "source-effect-id", "Source effect storage and IDs disagree");
+	CheckEntries();
 	for (size_t i = 0; i < ir.blocks.size(); ++i) {
 		Require(ir.blocks[i].id.index == i, "source-block-id", "Source block storage and IDs disagree");
 		CheckBlock(ir.blocks[i]);
-	}
-	for (const auto &entry : ir.entries) {
-		const auto &edge = ir.edges.at(entry.edge.index);
-		Require(edge.role == SourceEdgeRole::Entry && ir.blocks.at(edge.to.block.index).origin.instruction_rva == entry.rva,
-			"source-entry-rva", "The admitted RVA differs from the entry block address");
-		CheckState(entry.state);
 	}
 	CheckReachability();
 	result.rva = 0;

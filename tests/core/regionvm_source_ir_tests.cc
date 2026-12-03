@@ -10,6 +10,9 @@
 #include "../../core/processors.h"
 #include "../../core/intel.h"
 
+#include <algorithm>
+#include <iterator>
+
 namespace {
 
 using namespace regionvm;
@@ -476,6 +479,154 @@ TEST(RegionVMSourceIRTest, MemoryShiftsCheckWritePermissionBeforeOrderedWritebac
 		EXPECT_FALSE(LiftSourceRegions(source, ownership, result, error));
 		EXPECT_FALSE(error.reason.empty());
 	}
+}
+
+constexpr uint32_t port_entry_rva = 0x1000;
+
+struct PortFlow {
+	SourceAnalysis source;
+	RegionOwnershipPlan ownership;
+	uint32_t return_rva;
+
+	explicit PortFlow(SourceInstruction first, bool external_call = false)
+	{
+		ownership.accepted = true;
+		ownership.public_entries.push_back({"ports", port_entry_rva});
+		first.rva = port_entry_rva;
+		uint32_t next = port_entry_rva + static_cast<uint32_t>(first.bytes.size());
+		Append(first, next, SourceEdgeKind::Fallthrough, RegionEdgeKind::PrivateControl);
+		if (external_call) {
+			SourceInstruction call;
+			call.rva = next;
+			call.opcode = cmCall;
+			call.bytes = {0xe8, 0xf7, 0x0f, 0, 0};
+			Append(call, 0x2000, SourceEdgeKind::DirectCall, RegionEdgeKind::ExternalCall);
+			next += static_cast<uint32_t>(call.bytes.size());
+			ownership.edges.push_back({{call.rva, next, true, SourceEdgeKind::CallContinuation},
+				RegionEdgeKind::PrivateControl, "ports", "ports"});
+		}
+		return_rva = next;
+		SourceInstruction ret;
+		ret.rva = return_rva;
+		ret.opcode = cmRet;
+		ret.bytes = {0xc3};
+		Append(ret, 0, SourceEdgeKind::Return, RegionEdgeKind::Return);
+	}
+
+	void Append(const SourceInstruction &instruction, uint32_t to, SourceEdgeKind kind, RegionEdgeKind role)
+	{
+		source.instructions.emplace(instruction.rva, instruction);
+		ownership.instructions.emplace(instruction.rva, OwnedSourceInstruction{"ports", {port_entry_rva}});
+		ownership.edges.push_back({{instruction.rva, to, to != 0, kind}, role, "ports",
+			role == RegionEdgeKind::PrivateControl ? "ports" : ""});
+	}
+};
+
+SourcePhiInput &PhiInput(SourceBlock &block, SourceValueId port, SourceEdgeId edge)
+{
+	const auto phi = std::find_if(block.phis.begin(), block.phis.end(),
+		[port](const SourcePhi &item) { return item.value == port; });
+	auto &incoming = block.phis.at(std::distance(block.phis.begin(), phi)).incoming;
+	const auto item = std::find_if(incoming.begin(), incoming.end(),
+		[edge](const SourcePhiInput &input) { return input.edge == edge; });
+	return incoming.at(std::distance(incoming.begin(), item));
+}
+
+TEST(RegionVMSourceIRTest, VerifiesNamedPhiPortsOnOriginalControlAndEntryEdges)
+{
+	SourceInstruction nop;
+	nop.opcode = cmNop;
+	nop.bytes = {0x90};
+	const PortFlow fixture(nop);
+	std::vector<SourceRegionIR> regions;
+	ProjectError error;
+	ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
+	ASSERT_EQ(1u, regions.size());
+	auto region = std::move(regions.front());
+	std::reverse(region.blocks.at(0).phis.begin(), region.blocks.at(0).phis.end());
+	std::reverse(region.blocks.at(1).phis.begin(), region.blocks.at(1).phis.end());
+	ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(region, fixture.ownership).status);
+
+	auto wrong = region;
+	auto &successor = wrong.blocks.at(1);
+	const auto transfer = wrong.blocks.at(0).outgoing.front();
+	std::swap(PhiInput(successor, successor.input.registers[regEAX], transfer).value,
+		PhiInput(successor, successor.input.registers[regEDX], transfer).value);
+	const auto wrong_control = VerifySourceStructure(wrong, fixture.ownership);
+	EXPECT_EQ("source-phi-port-binding", wrong_control.reason);
+	EXPECT_EQ(fixture.return_rva, wrong_control.rva);
+	EXPECT_NE(std::string::npos, wrong_control.detail.find("RAX"));
+
+	wrong = region;
+	auto &first = wrong.blocks.front();
+	auto &entry = wrong.entries.front();
+	std::swap(PhiInput(first, first.input.registers[regEAX], entry.edge).value,
+		PhiInput(first, first.input.registers[regEDX], entry.edge).value);
+	const auto wrong_entry = VerifySourceStructure(wrong, fixture.ownership);
+	EXPECT_EQ("source-phi-port-binding", wrong_entry.reason);
+	EXPECT_EQ(port_entry_rva, wrong_entry.rva);
+
+	wrong = region;
+	wrong.blocks.front().input.registers[regEAX] = wrong.blocks.front().input.registers[regEDX];
+	EXPECT_EQ("source-phi-ports", VerifySourceStructure(wrong, fixture.ownership).reason);
+
+	wrong = region;
+	auto &aliased = wrong.entries.front();
+	aliased.state.registers[regEAX] = aliased.state.registers[regEDX];
+	PhiInput(wrong.blocks.front(), wrong.blocks.front().input.registers[regEAX], aliased.edge).value =
+		aliased.state.registers[regEAX];
+	EXPECT_EQ("source-entry-state", VerifySourceStructure(wrong, fixture.ownership).reason);
+
+	auto missing_admission = fixture.ownership;
+	missing_admission.public_entries.clear();
+	EXPECT_EQ("source-entry-rva", VerifySourceStructure(region, missing_admission).reason);
+}
+
+TEST(RegionVMSourceIRTest, VerifiesRepeatedMoveBackedgeAndExternalCallContinuationPorts)
+{
+	SourceInstruction repeated;
+	repeated.opcode = cmMovs;
+	repeated.prefix = cmRep;
+	repeated.bytes = {0xf3, 0xa4};
+	repeated.operands[0].width = 8;
+	const PortFlow loop(repeated);
+	std::vector<SourceRegionIR> regions;
+	ProjectError error;
+	ASSERT_TRUE(LiftSourceRegions(loop.source, loop.ownership, regions, error)) << error.detail;
+	ASSERT_EQ(1u, regions.size());
+	ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(regions.front(), loop.ownership).status);
+	auto &head = regions.front().blocks.at(0);
+	const auto &body = regions.front().blocks.at(1);
+	const auto backedge = std::find_if(body.outgoing.begin(), body.outgoing.end(), [&](SourceEdgeId id) {
+		return regions.front().edges.at(id.index).to.block == head.id;
+	});
+	ASSERT_NE(body.outgoing.end(), backedge);
+	std::swap(PhiInput(head, head.input.registers[regESI], *backedge).value,
+		PhiInput(head, head.input.registers[regEDI], *backedge).value);
+	const auto wrong_backedge = VerifySourceStructure(regions.front(), loop.ownership);
+	EXPECT_EQ("source-phi-port-binding", wrong_backedge.reason);
+	EXPECT_EQ(port_entry_rva, wrong_backedge.rva);
+
+	SourceInstruction scalar;
+	scalar.opcode = cmMovsd;
+	scalar.bytes = {0xf2, 0x0f, 0x10, 0xc1};
+	scalar.operands[0].native_kind = otXMMRegistr;
+	scalar.operands[0].width = 128;
+	scalar.operands[1] = scalar.operands[0];
+	scalar.operands[1].reg = 1;
+	const PortFlow external(scalar, true);
+	ASSERT_TRUE(LiftSourceRegions(external.source, external.ownership, regions, error, SourceLiftMode::ScalarXmm)) << error.detail;
+	ASSERT_EQ(1u, regions.size());
+	ASSERT_EQ(SourceVerificationStatus::UnresolvedBoundary, VerifySourceStructure(regions.front(), external.ownership).status);
+	auto &after_call = regions.front().blocks.back();
+	const auto continuation = after_call.phis.front().incoming.front().edge;
+	ASSERT_EQ(SourceEdgeRole::Unbound, regions.front().edges.at(continuation.index).role);
+	std::swap(PhiInput(after_call, after_call.input.xmm[0].low, continuation).value,
+		PhiInput(after_call, after_call.input.xmm[0].high, continuation).value);
+	const auto wrong_call = VerifySourceStructure(regions.front(), external.ownership);
+	EXPECT_EQ("source-phi-port-binding", wrong_call.reason);
+	EXPECT_EQ(external.return_rva, wrong_call.rva);
+	EXPECT_NE(std::string::npos, wrong_call.detail.find("XMM0"));
 }
 
 } // namespace
