@@ -64,6 +64,8 @@ def line(case):
         first_slots = f"{int(first_slots[:2], 16) ^ 1:02x}" + first_slots[2:]
     if opts.mutation == "defined-af" and case["id"] == "cmov-unselected-inaccessible":
         mode += "+af"
+    if "signed_division" in case:
+        mode += "+divide-kind"
     return f"{case['id']} {member} {' '.join(f'{v:x}' for v in args)} {mode} {bytes_before} 202 {first_slots}"
 
 members = sorted({symbol(case) for case in records})
@@ -100,13 +102,20 @@ def check(case, kind, expected, received):
 
 for case in records:
     access, *source_fields, bytes_after = result[case["id"]]
+    signed_division = "signed_division" in case
+    if signed_division:
+        rdx, rdx_mask = (int(value, 16) for value in source_fields[-2:])
+        source_fields = source_fields[:-2]
     pc, register, flags, defined, slot1, mask1, slot2, mask2, slot3, mask3, _, _, _, _, slot6, mask6, _, _, _, _ = map(
         lambda value: int(value, 16), source_fields
     )
     member = symbol(case)
     observed = case["observed"]
     failure = observed.get("exception_code", "0x0") != "0x0"
-    check(case, "terminal_effect", observed.get("fault_access", "divide") if failure else "none", access)
+    terminal = "none"
+    if failure:
+        terminal = observed.get("fault_access") or (observed["divide_error"] if signed_division else "divide")
+    check(case, "terminal_effect", terminal, access)
     expected_prefix = observed.get("pre_instruction_flags")
     if expected_prefix:
         check(case, "prefix_defined_mask", number(expected_prefix["defined_mask"]), mask6 & tracked_mask)
@@ -163,11 +172,11 @@ for case in records:
         check(case, "memory_bits", number(observed["memory_after"]), int.from_bytes(bytes.fromhex(bytes_after[:16]), "little"))
     transitions = [(effect[-2], effect[-1]) for effect in ordered_effects[case["id"]]]
     check(case, "effect_token_sequence", [(i, i + 1) for i in range(len(transitions))], transitions)
-    if "signed_division" in case:
+    if signed_division:
         site, = case["effect_sites"]
         rva = manifest["native_effects"]["instruction_sites"][site]["rva"]
         actual = [effect[2:6] for effect in ordered_effects[case["id"]] if effect[0] == rva]
-        read_fault = access == "read"
+        read_fault = observed.get("fault_access") == "read"
         expected = []
         if case["page"] != "register":
             expected.append((0, case["width"], BUFFER + case["operand_offset"], int(read_fault)))
@@ -175,8 +184,10 @@ for case in records:
             expected.append((6, case["width"], 0, int(failure)))
         check(case, "signed_divisor_read_precedes_arithmetic", expected, actual)
         if failure:
-            expected_exception = "0xc0000005" if read_fault else ("0xc0000094" if int(case["divisor"]) == 0 else "0xc0000095")
-            check(case, "signed_native_exception_kind", expected_exception, observed["exception_code"])
+            source_exception = {"read": "0xc0000005", "zero-divisor": "0xc0000094", "quotient-overflow": "0xc0000095"}.get(access)
+            check(case, "signed_source_exception_kind", observed["exception_code"], source_exception)
+            check(case, "signed_fault_context_rdx", number(observed["fault_context_rdx"]), rdx)
+            check(case, "signed_fault_context_rdx_defined_mask", 0xffffffffffffffff, rdx_mask)
         else:
             check(case, "signed_full_remainder_register_defined", 0xffffffffffffffff, mask2)
     elif "memory_shift" in case:

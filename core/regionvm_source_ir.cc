@@ -280,7 +280,10 @@ bool DivideValue(const SourceValue &node, const std::vector<SourceRuntimeBits> &
 			succeeds = quotient <= (negative_quotient ? sign : sign - 1);
 	}
 	if (guard) {
-		result = {1, succeeds, signed_divide ? defined : FullyDefined(args[1]) && FullyDefined(args[2])};
+		const bool known_zero_divisor = !divisor && FullyDefined(args[2]);
+		const bool guard_defined = known_zero_divisor ||
+			(signed_divide ? defined : FullyDefined(args[1]) && FullyDefined(args[2]));
+		result = {1, succeeds, guard_defined};
 		return true;
 	}
 	if (!succeeds)

@@ -20,13 +20,13 @@ constexpr uint64_t outside_return = 0x123456789abcdef0;
 
 class DivideFixture {
 public:
-	DivideFixture()
+	explicit DivideFixture(IntelCommandType opcode = cmDiv)
 	{
 		ownership.accepted = true;
 		SourceInstruction divide;
 		divide.rva = entry_rva;
-		divide.opcode = cmDiv;
-		divide.bytes = {0x48, 0xf7, 0xf1};
+		divide.opcode = opcode;
+		divide.bytes = {0x48, 0xf7, static_cast<uint8_t>(opcode == cmIdiv ? 0xf9 : 0xf1)};
 		divide.opcode_offset = 1;
 		divide.operands[0].native_kind = otRegistr;
 		divide.operands[0].reg = regECX;
@@ -108,6 +108,7 @@ TEST(RegionVMReferenceTest, ExecutesOneEffectPerStepAndStopsAtAnArithmeticFault)
 	ReferenceEnvironment ordinary;
 	const auto normal = ExecuteSourceRegion(region, Input(5), ordinary);
 	ASSERT_EQ(SourceExecutionStatus::Returned, normal.status) << normal.detail;
+	EXPECT_EQ(SourceDivisionFault::None, ClassifySourceDivideFault(normal));
 	EXPECT_EQ(3u, normal.state.registers[regEAX].value);
 	EXPECT_EQ(2u, normal.state.registers[regEDX].value);
 	EXPECT_EQ(outside_return, normal.destination.value);
@@ -120,10 +121,86 @@ TEST(RegionVMReferenceTest, ExecutesOneEffectPerStepAndStopsAtAnArithmeticFault)
 	const auto fault = ExecuteSourceRegion(region, Input(0), failing);
 	ASSERT_EQ(SourceExecutionStatus::Fault, fault.status) << fault.detail;
 	EXPECT_EQ(SourceFaultKind::DivideError, fault.fault);
+	EXPECT_EQ(SourceDivisionFault::ZeroDivisor, ClassifySourceDivideFault(fault));
 	EXPECT_EQ(entry_rva, fault.origin.instruction_rva);
 	EXPECT_EQ(17u, fault.state.registers[regEAX].value);
 	EXPECT_EQ(stack_pointer, fault.state.registers[regESP].value);
 	EXPECT_EQ((std::vector<SourceEffectKind>{SourceEffectKind::IntegerDivide}), failing.events);
+}
+
+TEST(RegionVMReferenceTest, ClassifiesConcreteDivideFaultAndPreservesBothDividendRegisters)
+{
+	for (const auto opcode : {cmDiv, cmIdiv}) {
+		SCOPED_TRACE(opcode);
+		DivideFixture fixture(opcode);
+		std::vector<SourceRegionIR> regions;
+		ProjectError error;
+		ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
+		const uint64_t low = uint64_t(1) << 63;
+		const uint64_t high = opcode == cmDiv ? 3 : ~uint64_t(0);
+		const uint64_t nonzero = opcode == cmDiv ? 3 : ~uint64_t(0);
+		for (const uint64_t divisor : {uint64_t(0), nonzero}) {
+			SCOPED_TRACE(divisor);
+			auto input = Input(divisor);
+			input.state.registers[regEAX].value = low;
+			input.state.registers[regEDX].value = high;
+			ReferenceEnvironment environment;
+			const auto result = ExecuteSourceRegion(regions.front(), input, environment);
+			ASSERT_EQ(SourceExecutionStatus::Fault, result.status) << result.detail;
+			EXPECT_EQ(divisor ? SourceDivisionFault::QuotientOverflow : SourceDivisionFault::ZeroDivisor,
+				ClassifySourceDivideFault(result));
+			EXPECT_EQ(low, result.state.registers[regEAX].value);
+			EXPECT_EQ(high, result.state.registers[regEDX].value);
+			EXPECT_EQ(~uint64_t(0), result.state.registers[regEDX].defined_mask);
+			EXPECT_EQ((std::vector<SourceEffectKind>{SourceEffectKind::IntegerDivide}), environment.events);
+		}
+	}
+}
+
+TEST(RegionVMReferenceTest, KnownZeroDivisorFaultsEvenWhenTheDividendIsUncertain)
+{
+	for (const auto opcode : {cmDiv, cmIdiv}) {
+		SCOPED_TRACE(opcode);
+		DivideFixture fixture(opcode);
+		std::vector<SourceRegionIR> regions;
+		ProjectError error;
+		ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
+		auto input = Input(0);
+		input.state.registers[regEAX].defined_mask = 0xff;
+		input.state.registers[regEDX].defined_mask = 0;
+		ReferenceEnvironment environment;
+		const auto result = ExecuteSourceRegion(regions.front(), input, environment);
+		ASSERT_EQ(SourceExecutionStatus::Fault, result.status) << result.detail;
+		EXPECT_EQ(SourceDivisionFault::ZeroDivisor, ClassifySourceDivideFault(result));
+		EXPECT_EQ(input.state.registers[regEAX].defined_mask, result.state.registers[regEAX].defined_mask);
+		EXPECT_EQ(input.state.registers[regEDX].defined_mask, result.state.registers[regEDX].defined_mask);
+		EXPECT_EQ((std::vector<SourceEffectKind>{SourceEffectKind::IntegerDivide}), environment.events);
+	}
+}
+
+TEST(RegionVMReferenceTest, ReportsUndefinedWhenIntegerDivideCouldSucceedOrFault)
+{
+	for (const auto opcode : {cmDiv, cmIdiv}) {
+		SCOPED_TRACE(opcode);
+		DivideFixture fixture(opcode);
+		std::vector<SourceRegionIR> regions;
+		ProjectError error;
+		ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
+		// The unspecified low bit of the divisor can select zero or one.
+		auto uncertain_divisor = Input(0);
+		uncertain_divisor.state.registers[regECX].defined_mask = ~uint64_t(1);
+		// With divisor one, either completion of the high bit of the indicated operand is legal.
+		auto uncertain_quotient = Input(1);
+		const auto uncertain_register = opcode == cmDiv ? regEDX : regEAX;
+		uncertain_quotient.state.registers[uncertain_register].defined_mask = ~(uint64_t(1) << 63);
+		for (const auto &input : {uncertain_divisor, uncertain_quotient}) {
+			ReferenceEnvironment environment;
+			const auto result = ExecuteSourceRegion(regions.front(), input, environment);
+			EXPECT_EQ(SourceExecutionStatus::UndefinedObservation, result.status) << result.detail;
+			EXPECT_EQ(SourceDivisionFault::None, ClassifySourceDivideFault(result));
+			EXPECT_TRUE(environment.events.empty());
+		}
+	}
 }
 
 TEST(RegionVMReferenceTest, ReportsUndefinedObservedAddressBeforeCallingTheEnvironment)

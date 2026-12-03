@@ -161,14 +161,22 @@ SourceMachineState InitialState(const std::array<uint64_t, 4> &args, uint64_t fl
 }
 
 void PrintCase(const std::string &case_id, const SourceExecutionResult &result, const FixtureEnvironment &environment, size_t bytes,
-	bool repeat_registers)
+	bool repeat_registers, bool divide_context)
 {
 	uint64_t flags = 0, defined = 0;
 	for (size_t index = 0; index < result.state.flags.size(); ++index) {
 		flags |= result.state.flags[index].value << flag_positions[index];
 		defined |= result.state.flags[index].defined_mask << flag_positions[index];
 	}
-	std::cout << case_id << ' ' << environment.fault() << ' ' << std::hex << result.origin.instruction_rva << ' '
+	std::string terminal = environment.fault();
+	if (divide_context) {
+		switch (ClassifySourceDivideFault(result)) {
+		case SourceDivisionFault::ZeroDivisor: terminal = "zero-divisor"; break;
+		case SourceDivisionFault::QuotientOverflow: terminal = "quotient-overflow"; break;
+		case SourceDivisionFault::None: break;
+		}
+	}
+	std::cout << case_id << ' ' << terminal << ' ' << std::hex << result.origin.instruction_rva << ' '
 		<< result.state.registers[0].value << ' ' << flags << ' ' << defined;
 	for (size_t index = 0; index < 8; ++index) {
 		auto slot = environment.Read(output_buffer + index * 8, 64);
@@ -176,6 +184,10 @@ void PrintCase(const std::string &case_id, const SourceExecutionResult &result, 
 	}
 	if (repeat_registers)
 		std::cout << ' ' << result.state.registers[1].value << ' ' << result.state.registers[6].value << ' ' << result.state.registers[7].value;
+	if (divide_context) {
+		const auto &rdx = result.state.registers[2];
+		std::cout << ' ' << rdx.value << ' ' << rdx.defined_mask;
+	}
 	std::cout << ' ';
 	for (size_t index = 0; index < bytes; ++index)
 		std::cout << std::setw(2) << std::setfill('0') << environment.Read(input_buffer + index, 8).value;
@@ -351,6 +363,7 @@ int main(int argc, char **argv)
 	std::string case_id, symbol, mode, bytes, initial_output;
 	std::array<uint64_t, 4> arguments;
 	uint64_t flags = 0;
+	const std::string divide_context_suffix = "+divide-kind";
 	while (std::cin >> case_id) {
 		std::cin >> symbol >> std::hex;
 		for (auto &argument : arguments)
@@ -359,6 +372,10 @@ int main(int argc, char **argv)
 			!ValidBytes(bytes, 64) || !ValidBytes(initial_output, 128))
 			return 4;
 		try {
+			const bool divide_context = mode.size() > divide_context_suffix.size() &&
+				mode.compare(mode.size() - divide_context_suffix.size(), divide_context_suffix.size(), divide_context_suffix) == 0;
+			if (divide_context)
+				mode.resize(mode.size() - divide_context_suffix.size());
 			const bool inject = mode.size() > 3 && mode.compare(mode.size() - 3, 3, "+af") == 0;
 			if (inject)
 				mode.erase(mode.size() - 3);
@@ -373,7 +390,7 @@ int main(int argc, char **argv)
 				std::cerr << case_id << ' ' << std::hex << result.origin.instruction_rva << ' ' << result.detail << '\n';
 				return 5;
 			}
-			PrintCase(case_id, result, environment, bytes.size() / 2, mode.compare(0, 4, "rep-") == 0);
+			PrintCase(case_id, result, environment, bytes.size() / 2, mode.compare(0, 4, "rep-") == 0, divide_context);
 		} catch (const std::exception &failure) {
 			std::cerr << case_id << ' ' << failure.what() << '\n';
 			return 5;

@@ -612,4 +612,20 @@ SourceExecutionResult ExecuteSourceRegion(const SourceRegionIR &region, const So
 	return Execution(region, input, environment).Run();
 }
 
+SourceDivisionFault ClassifySourceDivideFault(const SourceExecutionResult &result)
+{
+	if (result.status != SourceExecutionStatus::Fault || result.fault != SourceFaultKind::DivideError || result.effects.empty())
+		return SourceDivisionFault::None;
+	const auto &effect = result.effects.back();
+	if (effect.kind != SourceEffectKind::IntegerDivide || effect.outcome != SourceOutcome::Fault ||
+		effect.origin.instruction_rva != result.origin.instruction_rva || effect.arguments.size() != 3)
+		return SourceDivisionFault::None;
+	const auto &divisor = effect.arguments.back();
+	if (!divisor.bits || divisor.bits > 64 || divisor.bits != effect.contract.width ||
+		divisor.defined_mask != WidthMask(divisor.bits))
+		return SourceDivisionFault::None;
+	// The checked divide predicate already established the arithmetic fault.
+	return divisor.value ? SourceDivisionFault::QuotientOverflow : SourceDivisionFault::ZeroDivisor;
+}
+
 } // namespace regionvm

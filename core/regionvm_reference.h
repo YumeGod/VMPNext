@@ -110,6 +110,11 @@ struct SourceExecutionResult {
 SourceExecutionResult ExecuteSourceRegion(const SourceRegionIR &region, const SourceExecutionInput &input,
 	SourceEnvironment &environment);
 
+enum class SourceDivisionFault { None, ZeroDivisor, QuotientOverflow };
+
+// Refines an observed arithmetic fault from its recorded IntegerDivide operands.
+SourceDivisionFault ClassifySourceDivideFault(const SourceExecutionResult &result);
+
 } // namespace regionvm
 
 #endif
