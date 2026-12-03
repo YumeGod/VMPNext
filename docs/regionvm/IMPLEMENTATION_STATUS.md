@@ -313,6 +313,8 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 ## 源语义与外部调用
 
+M2.2 的私有 `source-lift.json` 按原始指令形式统计整个已确认选区，区分已提升、尝试后失败和未到达。主仓注册 Debug CLI 的一个工程有 19 条指令、15 种形式，19 条都完成源提升。另一个有 4 条指令，第一条完成，`CPUID` 在 `0x102a` 被拒，后两条从未进入提升阶段。重复指令产生的两个 IR 子步骤只算一个原地址。两份工程均未发布新产品。原始报告、命令及散列见 `tmp/regionvm/win64-call-development-02/form-main/result.json`，构建测量见 `form-metrics.json`。
+
 C03-E 的双 DLL 工程通过 PDB、原调用点和实际栈窗口绑定 `p` 与 `p+2`。包装函数先在 `0x1018` 向 `p` 写入 `0x11223344`，回调进入后在自己的 `0x1014` 向 `p+2` 写入 `0x6677`。包装函数和外层调用者随后都从原对象读到字节 `44 33 77 66`。主仓 Debug 的源回放和 Windows 原 DLL 均返回 `0x6677334466773344`。第二个窗口缩至 1 字节时，接口检查拒绝这次 2 字节写入。普通严格编译在后端以 `backend-not-ready` 退出 1，保留旧 DLL。见 `tmp/regionvm/win64-call-development-02/c03-main.json`、`c03-main.stdout`、`c03-native.json`、`c03-strict/result.json` 及 `c03-metrics.json`。
 
 普通 C 计数器和位标记经 MSVC 优化后会使用带 `LOCK` 的加法、自增、自减以及按位与、或、异或。源模型现在把这些指令各记为一次原子读改写。主仓 Debug 在同一原 DLL 上核对了七个正常输入和两个访问受限的输入。32 位运算保留相邻的高四字节，64 位按位或也与原程序一致。后两例在同一原指令处发生写访问故障，保留原内存及标志。严格 CLI 进入后端后以 `backend-not-ready` 退出 1，保全旧 DLL。另有普通 C++ 原件将原子减法编译为取负后执行锁定加法，直接编码的 `LOCK SUB` 尚无单独的 Win64 原生对照。成品和多线程争用均待统一工程验收。主仓数据见 `tmp/regionvm/win64-call-development-02/atomic-fixture/result.json`、`atomic-fixture/strict.json` 和 `atomic-metrics.json`。

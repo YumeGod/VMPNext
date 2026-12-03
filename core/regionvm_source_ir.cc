@@ -1764,6 +1764,7 @@ bool LiftBuilder::Build(ProjectError &error)
 		BuildEntries();
 		for (auto &block : region_.blocks) {
 			block_ = &block;
+			block.lift_attempted = true;
 			position_ = 0;
 			state_ = block.input;
 			branch_ = {};

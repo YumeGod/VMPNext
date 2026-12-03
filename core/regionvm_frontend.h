@@ -58,6 +58,7 @@ struct SourceOperand {
 	uint8_t scale_shift = 0;
 	bool has_absolute_address = false;
 	bool has_relocation = false;
+	bool has_encoded_value = false;
 };
 
 struct SourceInstruction {
@@ -71,6 +72,9 @@ struct SourceInstruction {
 	uint32_t options = 0;
 	uint8_t segment = 0xff;
 	std::array<SourceOperand, 3> operands;
+
+	uint32_t FormOptions() const;
+	std::vector<uint8_t> FormPrefixes() const;
 };
 
 struct SourceFunctionRange {

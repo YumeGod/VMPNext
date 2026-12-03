@@ -23,6 +23,37 @@
 #include <utility>
 
 namespace regionvm {
+
+uint32_t SourceInstruction::FormOptions() const
+{
+	return options & (roInverseFlag | roLockPrefix | roFar | roVexPrefix);
+}
+
+std::vector<uint8_t> SourceInstruction::FormPrefixes() const
+{
+	std::vector<uint8_t> prefixes;
+	const size_t end = std::min<size_t>(opcode_offset, bytes.size());
+	for (size_t i = 0; i < end; ++i) {
+		const uint8_t byte = bytes[i];
+		// Keep the size and opcode-map controls, without using REX or VEX
+		// register numbers as part of the form. Use one representation for VEX.
+		if ((byte & 0xf0) == 0x40) {
+			if (byte & 8)
+				prefixes.push_back(0x48);
+		} else if (byte == 0xc4 && i + 2 < end && (options & roVexPrefix)) {
+			const uint8_t map = bytes[++i] & 0x1f;
+			const uint8_t controls = bytes[++i] & 0x87;
+			prefixes.insert(prefixes.end(), {0xc4, map, controls});
+		} else if (byte == 0xc5 && i + 1 < end && (options & roVexPrefix)) {
+			const uint8_t controls = bytes[++i] & 7;
+			prefixes.insert(prefixes.end(), {0xc4, 1, controls});
+		} else {
+			prefixes.push_back(byte);
+		}
+	}
+	return prefixes;
+}
+
 namespace {
 
 using project_xml::Fail;
@@ -749,6 +780,7 @@ SourceOperand CaptureOperand(const IntelOperand &operand)
 	result.scale_shift = operand.scale_registr;
 	result.has_absolute_address = operand.is_large_value;
 	result.has_relocation = operand.fixup || operand.relocation;
+	result.has_encoded_value = operand.value_pos != 0;
 	return result;
 }
 

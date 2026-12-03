@@ -484,7 +484,8 @@ std::string SourceOwnershipJson(const BuildResult &result, const std::string &id
 		else
 			AppendRvas(text, owner->second.member_rvas);
 		if (owner != plan.instructions.end()) {
-			text += ",\"prefix\":" + std::to_string(instruction.prefix) + ",\"segment\":" + std::to_string(instruction.segment) +
+			text += ",\"opcode_offset\":" + std::to_string(instruction.opcode_offset) + ",\"flags\":" + std::to_string(instruction.flags) +
+				",\"prefix\":" + std::to_string(instruction.prefix) + ",\"segment\":" + std::to_string(instruction.segment) +
 				",\"options\":" + std::to_string(instruction.options) + ",\"operands\":";
 			AppendArray(text, instruction.operands, [](std::string &output, const SourceOperand &operand) {
 				output += "{\"kind\":" + std::to_string(operand.native_kind) + ",\"width\":" + std::to_string(operand.width) +
@@ -492,6 +493,7 @@ std::string SourceOwnershipJson(const BuildResult &result, const std::string &id
 					",\"reg\":" + std::to_string(operand.reg) + ",\"base_reg\":" + std::to_string(operand.base_reg) +
 					",\"scale_shift\":" + std::to_string(operand.scale_shift) + ",\"value\":" + JsonString(std::to_string(operand.value)) +
 					",\"absolute\":" + (operand.has_absolute_address ? "true" : "false") +
+					",\"encoded_value\":" + (operand.has_encoded_value ? "true" : "false") +
 					",\"relocated\":" + (operand.has_relocation ? "true" : "false") + "}";
 			});
 		}
@@ -669,29 +671,142 @@ void AppendSourceEffect(std::string &json, const SourceEffect &effect)
 	json += '}';
 }
 
+struct OperandForm {
+	uint16_t kind;
+	uint16_t width;
+	uint16_t address_width;
+	uint16_t value_width;
+	bool absolute;
+	bool encoded_value;
+
+	bool operator<(const OperandForm &other) const
+	{
+		return std::tie(kind, width, address_width, value_width, absolute, encoded_value) <
+			std::tie(other.kind, other.width, other.address_width, other.value_width, other.absolute, other.encoded_value);
+	}
+};
+
+struct InstructionForm {
+	uint16_t opcode;
+	uint16_t prefix;
+	uint8_t segment;
+	uint32_t flags;
+	uint32_t options;
+	std::vector<uint8_t> normalized_prefixes;
+	std::array<OperandForm, 3> operands;
+
+	bool operator<(const InstructionForm &other) const
+	{
+		return std::tie(opcode, prefix, segment, flags, options, normalized_prefixes, operands) <
+			std::tie(other.opcode, other.prefix, other.segment, other.flags, other.options, other.normalized_prefixes, other.operands);
+	}
+};
+
+InstructionForm OriginalForm(const SourceInstruction &instruction)
+{
+	InstructionForm form{instruction.opcode, instruction.prefix, instruction.segment, instruction.flags,
+		instruction.FormOptions(), instruction.FormPrefixes(), {}};
+	for (size_t i = 0; i < form.operands.size(); ++i) {
+		const SourceOperand &operand = instruction.operands[i];
+		form.operands[i] = {operand.native_kind, operand.width, operand.address_width, operand.value_width,
+			operand.has_absolute_address, operand.has_encoded_value};
+	}
+	return form;
+}
+
+struct InstructionLiftProgress {
+	bool attempted = false;
+	bool complete = true;
+};
+
+struct FormCoverage {
+	std::vector<uint32_t> lifted;
+	std::vector<uint32_t> not_lifted;
+	std::vector<uint32_t> not_reached;
+};
+
+std::string InstructionFormCoverageJson(const BuildResult &result, const std::map<uint32_t, InstructionLiftProgress> &progress)
+{
+	if (!result.source_analysis || !result.ownership_plan || !result.ownership_plan->accepted)
+		return "null";
+	const auto &owned = result.ownership_plan->instructions;
+	std::map<InstructionForm, FormCoverage> forms;
+	size_t lifted = 0;
+	size_t not_lifted = 0;
+	size_t not_reached = 0;
+	for (const auto &entry : owned) {
+		const uint32_t rva = entry.first;
+		const auto lift = progress.find(rva);
+		auto &form = forms[OriginalForm(result.source_analysis->instructions.at(rva))];
+		if (lift != progress.end() && lift->second.complete) {
+			form.lifted.push_back(rva);
+			++lifted;
+		} else if (lift != progress.end() && lift->second.attempted) {
+			form.not_lifted.push_back(rva);
+			++not_lifted;
+		} else {
+			form.not_reached.push_back(rva);
+			++not_reached;
+		}
+	}
+	std::string json = "{\"owned_count\":" + std::to_string(owned.size()) +
+		",\"lifted_count\":" + std::to_string(lifted) + ",\"not_lifted_count\":" + std::to_string(not_lifted) +
+		",\"not_reached_count\":" + std::to_string(not_reached) + ",\"forms\":";
+	AppendArray(json, forms, [](std::string &row, const auto &entry) {
+		const InstructionForm &form = entry.first;
+		const FormCoverage &coverage = entry.second;
+		row += "{\"opcode\":" + std::to_string(form.opcode) + ",\"prefix\":" + std::to_string(form.prefix) +
+			",\"segment\":" + std::to_string(form.segment) + ",\"flags\":" + std::to_string(form.flags) +
+			",\"options\":" + std::to_string(form.options) +
+			",\"normalized_prefixes\":" + JsonString(Hex(form.normalized_prefixes.data(), form.normalized_prefixes.size())) + ",\"operands\":[";
+		const char *separator = "";
+		for (const auto &operand : form.operands) {
+			if (!operand.kind)
+				break;
+			row += std::string(separator) + "{\"kind\":" + std::to_string(operand.kind) + ",\"width\":" + std::to_string(operand.width) +
+				",\"address_width\":" + std::to_string(operand.address_width) + ",\"value_width\":" + std::to_string(operand.value_width) +
+				",\"absolute\":" + (operand.absolute ? "true" : "false") +
+				",\"encoded_value\":" + (operand.encoded_value ? "true" : "false") + "}";
+			separator = ",";
+		}
+		row += "],\"owned_count\":" + std::to_string(coverage.lifted.size() + coverage.not_lifted.size() + coverage.not_reached.size()) +
+			",\"lifted_count\":" + std::to_string(coverage.lifted.size()) + ",\"not_lifted_count\":" + std::to_string(coverage.not_lifted.size()) +
+			",\"not_reached_count\":" + std::to_string(coverage.not_reached.size()) + ",\"lifted_rvas\":";
+		AppendRvas(row, coverage.lifted);
+		row += ",\"not_lifted_rvas\":";
+		AppendRvas(row, coverage.not_lifted);
+		row += ",\"not_reached_rvas\":";
+		AppendRvas(row, coverage.not_reached);
+		row += '}';
+	});
+	return json + '}';
+}
+
 std::string SourceLiftJson(const BuildResult &result, const std::string &id)
 {
 	const size_t instruction_count = result.ownership_plan ? result.ownership_plan->instructions.size() : 0;
-	std::map<uint32_t, bool> lifted_instructions;
+	std::map<uint32_t, InstructionLiftProgress> progress;
 	size_t unbound_count = 0;
 	for (const SourceRegionIR &region : *result.source_regions) {
 		for (const SourceBlock &block : region.blocks) {
-			const auto entry = lifted_instructions.emplace(block.origin.instruction_rva, true);
-			entry.first->second = entry.first->second && block.output.token.valid();
+			auto &lift = progress[block.origin.instruction_rva];
+			lift.attempted |= block.lift_attempted;
+			lift.complete &= block.output.token.valid();
 		}
 		unbound_count += std::count_if(region.effects.begin(), region.effects.end(), [](const SourceEffect &effect) { return effect.kind == SourceEffectKind::UnboundCall; });
 	}
-	const size_t lifted_count = std::count_if(lifted_instructions.begin(), lifted_instructions.end(), [](const std::pair<const uint32_t, bool> &entry) { return entry.second; });
+	const size_t lifted_count = std::count_if(progress.begin(), progress.end(), [](const auto &entry) { return entry.second.complete; });
 	std::string json = "{\n  \"schema_version\":1,\n  \"scope\":\"build\",\n  \"schema_kind\":\"regionvm-source-lift\",\n  \"run_id\":" + JsonString(id) +
 		",\n  \"input_sha256\":" + StringValue(result.input_sha256) + ",\n  \"complete\":" + (result.source_lift_complete ? "true" : "false") +
 		",\n  \"owned_instruction_count\":" + std::to_string(instruction_count) +
 		",\n  \"lifted_instruction_count\":" + std::to_string(lifted_count) +
+		",\n  \"instruction_form_coverage\":" + InstructionFormCoverageJson(result, progress) +
 		",\n  \"unbound_external_effect_count\":" + std::to_string(unbound_count) + ",\n  \"regions\":";
 	AppendArray(json, *result.source_regions, [](std::string &text, const SourceRegionIR &region) {
 		text += "{\"id\":" + StringValue(region.region_id) + ",\"blocks\":";
 		AppendArray(text, region.blocks, [](std::string &entry, const SourceBlock &block) {
 			entry += "{\"id\":" + SourceIdJson(block.id) + ",\"rva\":" + std::to_string(block.origin.instruction_rva) +
-				",\"substep\":" + std::to_string(block.origin.substep) +
+				",\"substep\":" + std::to_string(block.origin.substep) + ",\"lift_attempted\":" + (block.lift_attempted ? "true" : "false") +
 				",\"unwind_rva\":" + (block.origin.unwind_rva ? std::to_string(block.origin.unwind_rva) : "null") + ",\"member_rvas\":";
 			AppendRvas(entry, block.origin.member_rvas);
 			entry += ",\"input\":";

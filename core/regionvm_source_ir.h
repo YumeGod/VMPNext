@@ -177,6 +177,7 @@ struct SourceBlock {
 	SourceOrigin origin;
 	SourceState input;
 	SourceState output;
+	bool lift_attempted = false;
 	std::vector<SourcePhi> phis;
 	std::vector<SourceValueId> values;
 	std::vector<SourceEffectId> effects;
