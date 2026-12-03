@@ -243,7 +243,20 @@ bool SymbolSession::ReadProcedure(ULONG procedure, InterfaceSignature &signature
 			DWORD argument_type = 0, pointed_procedure = 0;
 			InterfaceArgument argument;
 			if (!Query(child, TI_GET_SYMTAG, &tag) || tag != FunctionArgument || !Query(child, TI_GET_TYPEID, &argument_type) ||
-				!ReadType(argument_type, argument.type, &pointed_procedure) || argument.type == InterfaceType::Void)
+				!argument_type)
+				return false;
+			if (!ReadType(argument_type, argument.type, &pointed_procedure)) {
+				// MSVC's terminal ellipsis is exposed as BaseType with btNoType and length zero.
+				DWORD basic = 0;
+				DWORD64 bytes = 0;
+				if (index + 1 != number_of_children || !Query(argument_type, TI_GET_SYMTAG, &tag) || tag != BaseType ||
+					!Query(argument_type, TI_GET_BASETYPE, &basic) || basic != 0 || !Query(argument_type, TI_GET_LENGTH, &bytes) || bytes)
+					return false;
+				result.var_args = true;
+				result.fixed_count = index;
+				break;
+			}
+			if (argument.type == InterfaceType::Void)
 				return false;
 			if (callbacks && pointed_procedure) {
 				CompilerCallbackSignature callback;

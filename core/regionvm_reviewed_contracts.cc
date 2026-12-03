@@ -226,11 +226,18 @@ bool IsReviewedCallback(const ProjectConfig &project, const std::string &id)
 		});
 }
 
+bool CompilerSignatureMatches(const Win64CallShape &shape, const InterfaceSignature &signature, size_t fixed_count)
+{
+	return shape.variadic == signature.var_args && !shape.return_buffer_bytes && shape.returns == signature.returns &&
+		fixed_count == signature.arguments.size() && fixed_count <= shape.arguments.size() &&
+		(shape.variadic ? signature.fixed_count == fixed_count : shape.arguments.size() == fixed_count) &&
+		std::equal(signature.arguments.begin(), signature.arguments.end(), shape.arguments.begin(),
+			[](const InterfaceArgument &expected, const Win64Argument &argument) { return expected.type == argument.type; });
+}
+
 bool CompilerSignatureMatches(const Win64CallShape &shape, const InterfaceSignature &signature)
 {
-	return !shape.variadic && !shape.return_buffer_bytes && shape.returns == signature.returns &&
-		shape.arguments.size() == signature.arguments.size() && std::equal(shape.arguments.begin(), shape.arguments.end(),
-			signature.arguments.begin(), [](const Win64Argument &left, const InterfaceArgument &right) { return left.type == right.type; });
+	return !shape.variadic && CompilerSignatureMatches(shape, signature, shape.arguments.size());
 }
 
 bool CheckBusinessLedger(const ReviewedVersion &version, IArchitecture &image, const SourceAnalysis &source,
@@ -354,7 +361,8 @@ bool VerifyCompilerSignature(const InterfaceEvidenceMatch &evidence, const Bound
 {
 	const InterfaceSignature &actual = evidence.compiler_signature;
 	const Win64CallShape &declared = target.shape;
-	if (!CompilerSignatureMatches(declared, actual))
+	const size_t fixed_count = declared.variadic ? call.signature.fixed_count : declared.arguments.size();
+	if (!CompilerSignatureMatches(declared, actual, fixed_count))
 		return Fail(error, call.location, "external-signature-mismatch", "Declared Win64 signature differs from the matched compiler type at the original export", call.id);
 
 	contract.id = "compiler-pdb/win64";

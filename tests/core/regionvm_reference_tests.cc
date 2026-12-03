@@ -105,11 +105,12 @@ SourceExecutionInput Input(uint64_t divisor)
 	return input;
 }
 
-TEST(RegionVMReferenceTest, ReviewedScalarCallReturnsOnlyDefinedBitsInXmm0)
+constexpr uint32_t scalar_call_rva = entry_rva + 8;
+constexpr uint32_t scalar_continuation = scalar_call_rva + 5;
+constexpr uint32_t scalar_callee = 0x2000;
+
+LeafFixture ReviewedScalarCaller(IntelCommandType operation, uint8_t xmm_destination = 0, uint8_t xmm_source = 1)
 {
-	constexpr uint32_t call_rva = entry_rva + 8;
-	constexpr uint32_t continuation = call_rva + 5;
-	constexpr uint32_t callee = 0x2000;
 	SourceInstruction adjust;
 	adjust.rva = entry_rva;
 	adjust.opcode = cmSub;
@@ -138,93 +139,114 @@ TEST(RegionVMReferenceTest, ReviewedScalarCallReturnsOnlyDefinedBitsInXmm0)
 	append(adjust, RegionEdgeKind::PrivateControl, SourceEdgeKind::Fallthrough, entry_rva + 4);
 	SourceInstruction scalar;
 	scalar.rva = entry_rva + 4;
-	scalar.opcode = cmMovss;
-	scalar.bytes = {0xf3, 0x0f, 0x10, 0xc1};
+	scalar.opcode = operation;
+	scalar.bytes = {static_cast<uint8_t>(operation == cmMovss ? 0xf3 : 0xf2), 0x0f, 0x10,
+		static_cast<uint8_t>(0xc0 | (xmm_destination << 3) | xmm_source)};
 	scalar.operands[0].native_kind = otXMMRegistr;
 	scalar.operands[0].width = 128;
+	scalar.operands[0].reg = xmm_destination;
 	scalar.operands[1] = scalar.operands[0];
-	scalar.operands[1].reg = 1;
-	append(scalar, RegionEdgeKind::PrivateControl, SourceEdgeKind::Fallthrough, call_rva);
+	scalar.operands[1].reg = xmm_source;
+	append(scalar, RegionEdgeKind::PrivateControl, SourceEdgeKind::Fallthrough, scalar_call_rva);
 	SourceInstruction call;
-	call.rva = call_rva;
+	call.rva = scalar_call_rva;
 	call.opcode = cmCall;
 	call.bytes = {0xe8, 0xf3, 0x0f, 0, 0};
-	append(call, RegionEdgeKind::ExternalCall, SourceEdgeKind::DirectCall, callee);
-	append(call, RegionEdgeKind::PrivateControl, SourceEdgeKind::CallContinuation, continuation);
-	adjust.rva = continuation;
+	append(call, RegionEdgeKind::ExternalCall, SourceEdgeKind::DirectCall, scalar_callee);
+	append(call, RegionEdgeKind::PrivateControl, SourceEdgeKind::CallContinuation, scalar_continuation);
+	adjust.rva = scalar_continuation;
 	adjust.opcode = cmAdd;
 	adjust.bytes[2] = 0xc4;
-	append(adjust, RegionEdgeKind::PrivateControl, SourceEdgeKind::Fallthrough, continuation + 4);
+	append(adjust, RegionEdgeKind::PrivateControl, SourceEdgeKind::Fallthrough, scalar_continuation + 4);
 	SourceInstruction ret;
-	ret.rva = continuation + 4;
+	ret.rva = scalar_continuation + 4;
 	ret.opcode = cmRet;
 	ret.bytes = {0xc3};
 	append(ret, RegionEdgeKind::Return, SourceEdgeKind::Return);
+	return fixture;
+}
 
+struct ReviewedScalarBinding {
+	explicit ReviewedScalarBinding(const SourceRegionIR &region, SourceEffectId effect)
+	{
+		contracts.front().descriptor_id = "external";
+		contracts.front().source_region = region.region_id;
+		contracts.front().source_effect = effect.index;
+		contracts.front().call_rva = scalar_call_rva;
+		contracts.front().source_target_rva = scalar_callee;
+		frames.front().descriptor_id = "external";
+		frames.front().entry_rva = entry_rva;
+		frames.front().call_rva = scalar_call_rva;
+		frames.front().stack_offset = -40;
+		bindings.matched = true;
+		BoundCallSite site;
+		site.region_id = region.region_id;
+		site.instruction_rva = scalar_call_rva;
+		site.continuation_rva = scalar_continuation;
+		site.has_continuation = true;
+		site.targets.resize(1);
+		site.targets.front().descriptor_id = "external";
+		site.targets.front().edge_target_rva = scalar_callee;
+		bindings.sites.push_back(std::move(site));
+	}
+
+	void Bind(SourceExecutionInput &input) const
+	{
+		input.call_bindings = &bindings;
+		input.verified_calls = &contracts;
+		input.call_frames = &frames;
+	}
+
+	InterfaceBindingPlan bindings;
+	std::vector<VerifiedInterfaceContract> contracts{1};
+	std::vector<Win64CallFrame> frames{1};
+};
+
+struct ReviewedScalarEnvironment : SourceEnvironment {
+	explicit ReviewedScalarEnvironment(SourceRuntimeBits returned) : returned(returned) {}
+	SourceEffectReply Perform(const SourceEffectRequest &request) override
+	{
+		SourceEffectReply reply;
+		reply.outcome = SourceOutcome::Normal;
+		if (request.effect->kind == SourceEffectKind::Load) {
+			reply.results.emplace_back(64, outside_return, ~uint64_t(0));
+		} else if (request.effect->kind == SourceEffectKind::UnboundCall) {
+			arguments = request.arguments;
+			reply.results.push_back(returned);
+		}
+		return reply;
+	}
+	SourceRuntimeBits returned;
+	std::vector<SourceRuntimeBits> arguments;
+};
+
+TEST(RegionVMReferenceTest, ReviewedScalarCallReturnsOnlyDefinedBitsInXmm0)
+{
+	const auto fixture = ReviewedScalarCaller(cmMovss);
 	std::vector<SourceRegionIR> regions;
 	ProjectError error;
 	ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error, SourceLiftMode::ScalarXmm)) << error.detail;
 	ASSERT_EQ(1u, regions.size());
 	const auto &region = regions.front();
 	ASSERT_EQ(SourceVerificationStatus::UnresolvedBoundary, VerifySourceStructure(region, fixture.ownership).status);
-	const auto effect = std::find_if(region.effects.begin(), region.effects.end(), [call_rva](const SourceEffect &candidate) {
-		return candidate.kind == SourceEffectKind::UnboundCall && candidate.origin.instruction_rva == call_rva;
+	const auto effect = std::find_if(region.effects.begin(), region.effects.end(), [](const SourceEffect &candidate) {
+		return candidate.kind == SourceEffectKind::UnboundCall && candidate.origin.instruction_rva == scalar_call_rva;
 	});
 	ASSERT_NE(region.effects.end(), effect);
-	std::vector<VerifiedInterfaceContract> contracts(1);
-	contracts.front().descriptor_id = "external";
-	contracts.front().source_region = region.region_id;
-	contracts.front().source_effect = effect->id.index;
-	contracts.front().call_rva = call_rva;
-	contracts.front().source_target_rva = callee;
-	std::vector<Win64CallFrame> frames(1);
-	frames.front().descriptor_id = "external";
-	frames.front().entry_rva = entry_rva;
-	frames.front().call_rva = call_rva;
-	frames.front().stack_offset = -40;
-	InterfaceBindingPlan bindings;
-	bindings.matched = true;
-	BoundCallSite site;
-	site.region_id = region.region_id;
-	site.instruction_rva = call_rva;
-	site.continuation_rva = continuation;
-	site.has_continuation = true;
-	site.targets.resize(1);
-	site.targets.front().descriptor_id = "external";
-	site.targets.front().edge_target_rva = callee;
-	bindings.sites.push_back(std::move(site));
+	ReviewedScalarBinding binding(region, effect->id);
 	auto input = Input(0);
 	input.state.registers[regESP].value = stack_pointer + 8;
 	input.state.xmm[1].low = {64, 0x3fa00000, 0xffffffff};
 	input.state.xmm[6].high = {64, 0x9876, 0xffff};
-	input.call_bindings = &bindings;
-	input.verified_calls = &contracts;
-	input.call_frames = &frames;
-	struct Environment : SourceEnvironment {
-		explicit Environment(uint16_t width) : width(width) {}
-		SourceEffectReply Perform(const SourceEffectRequest &request) override
-		{
-			SourceEffectReply reply;
-			reply.outcome = SourceOutcome::Normal;
-			if (request.effect->kind == SourceEffectKind::Load) {
-				reply.results.emplace_back(64, outside_return, ~uint64_t(0));
-			} else if (request.effect->kind == SourceEffectKind::UnboundCall) {
-				arguments = request.arguments;
-				reply.results.emplace_back(width, 0x123456780000ab12ull, 0xfedcba980000fff0ull);
-			}
-			return reply;
-		}
-		uint16_t width;
-		std::vector<SourceRuntimeBits> arguments;
-	};
+	binding.Bind(input);
 	InterfaceSignature signature;
 	signature.arguments.resize(1);
 	signature.arguments.front().type = InterfaceType::F32;
 	for (const auto type : {InterfaceType::F32, InterfaceType::F64}) {
 		signature.returns = type;
-		auto &shape = bindings.sites.front().targets.front().shape;
+		auto &shape = binding.bindings.sites.front().targets.front().shape;
 		ASSERT_TRUE(NormalizeWin64Signature(signature, nullptr, shape, error)) << error.detail;
-		Environment environment(shape.return_width);
+		ReviewedScalarEnvironment environment({shape.return_width, 0x123456780000ab12ull, 0xfedcba980000fff0ull});
 		const auto result = ExecuteSourceRegion(region, input, environment);
 		ASSERT_EQ(SourceExecutionStatus::Returned, result.status) << result.detail;
 		ASSERT_EQ(1u, environment.arguments.size());
@@ -239,6 +261,86 @@ TEST(RegionVMReferenceTest, ReviewedScalarCallReturnsOnlyDefinedBitsInXmm0)
 		EXPECT_EQ(0xffffu, result.state.xmm[6].high.defined_mask);
 		EXPECT_EQ(0u, result.state.registers[regEAX].defined_mask);
 	}
+}
+
+TEST(RegionVMReferenceTest, ReviewedVariadicDoubleRequiresStaticAndDynamicRegisterCopies)
+{
+	const auto fixture = ReviewedScalarCaller(cmMovsd, 1, 2);
+	std::vector<SourceRegionIR> regions;
+	ProjectError error;
+	ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error, SourceLiftMode::ScalarXmm)) << error.detail;
+	ASSERT_EQ(1u, regions.size());
+	const auto &region = regions.front();
+	const auto effect = std::find_if(region.effects.begin(), region.effects.end(), [](const SourceEffect &candidate) {
+		return candidate.kind == SourceEffectKind::UnboundCall && candidate.origin.instruction_rva == scalar_call_rva;
+	});
+	ASSERT_NE(region.effects.end(), effect);
+	ReviewedScalarBinding binding(region, effect->id);
+	InterfaceSignature signature;
+	signature.var_args = true;
+	signature.fixed_count = 1;
+	signature.returns = InterfaceType::I32;
+	signature.arguments.resize(1);
+	signature.arguments.front().type = InterfaceType::I32;
+	CallSite source_site;
+	source_site.arguments = signature.arguments;
+	InterfaceArgument floating;
+	floating.type = InterfaceType::F64;
+	source_site.arguments.push_back(floating);
+	auto &shape = binding.bindings.sites.front().targets.front().shape;
+	ASSERT_TRUE(NormalizeWin64Signature(signature, &source_site, shape, error)) << error.detail;
+	binding.frames.front().arguments.resize(2);
+	binding.frames.front().arguments[0].origin = Win64ValueOrigin::IncomingRegister;
+	binding.frames.front().arguments[0].incoming_register = regECX;
+	auto &mirror = binding.frames.front().arguments[1];
+	mirror.machine_write_width = 64;
+	mirror.integer_duplicate_proved = true;
+	constexpr uint64_t double_bits = 0x4004000000000000;
+	constexpr uint64_t all_bits = ~uint64_t(0);
+	auto input = Input(12);
+	input.state.registers[regESP].value = stack_pointer + 8;
+	input.state.registers[regEDX] = {64, double_bits, all_bits};
+	input.state.xmm[2].low = {64, double_bits, all_bits};
+	binding.Bind(input);
+	ReviewedScalarEnvironment environment({32, 73, 0xffffffff});
+	const auto result = ExecuteSourceRegion(region, input, environment);
+	ASSERT_EQ(SourceExecutionStatus::Returned, result.status) << result.detail;
+	ASSERT_EQ(2u, environment.arguments.size());
+	EXPECT_EQ(32u, environment.arguments[0].bits);
+	EXPECT_EQ(12u, environment.arguments[0].value);
+	EXPECT_EQ(64u, environment.arguments[1].bits);
+	EXPECT_EQ(double_bits, environment.arguments[1].value);
+	EXPECT_EQ(all_bits, environment.arguments[1].defined_mask);
+	EXPECT_EQ(73u, result.state.registers[regEAX].value);
+
+	const auto reject = [&](const SourceExecutionInput &changed, SourceExecutionStatus status, const char *message) {
+		SCOPED_TRACE(message);
+		ReviewedScalarEnvironment blocked({32, 73, 0xffffffff});
+		const auto refused = ExecuteSourceRegion(region, changed, blocked);
+		EXPECT_EQ(status, refused.status) << refused.detail;
+		EXPECT_TRUE(blocked.arguments.empty());
+	};
+	mirror.integer_duplicate_proved = false;
+	reject(input, SourceExecutionStatus::Unmodeled, "Missing original copy witness");
+	mirror.integer_duplicate_proved = true;
+	auto changed = input;
+	changed.state.registers[regEDX].value ^= 1;
+	reject(changed, SourceExecutionStatus::Unmodeled, "Different defined GPR bits");
+	changed = input;
+	changed.state.registers[regEDX].defined_mask ^= 1;
+	reject(changed, SourceExecutionStatus::UndefinedObservation, "Undefined GPR copy bit");
+	changed = input;
+	changed.state.xmm[2].low.defined_mask ^= 1;
+	reject(changed, SourceExecutionStatus::UndefinedObservation, "Undefined XMM argument bit");
+	changed = input;
+	changed.verified_calls = nullptr;
+	reject(changed, SourceExecutionStatus::Unmodeled, "Missing signature binding");
+	binding.contracts.front().borrowed_stack.emplace_back();
+	reject(input, SourceExecutionStatus::Unmodeled, "Borrowed memory without reviewed effects");
+	binding.contracts.front().borrowed_stack.clear();
+	const auto duplicate = binding.frames.front();
+	binding.frames.push_back(duplicate);
+	reject(input, SourceExecutionStatus::Unmodeled, "Duplicate caller frame proof");
 }
 
 TEST(RegionVMReferenceTest, SignExtensionPreservesImplicitRegistersAndFlagDefinedness)

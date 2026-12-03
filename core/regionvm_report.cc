@@ -894,8 +894,11 @@ std::string CallBindingJson(const BuildResult &result, const std::string &id)
 			AppendRvas(text, match.source_callsites);
 			text += ",\"compiler_signature\":";
 			if (match.has_compiler_signature) {
-				text += "{\"return_type\":" + JsonString(InterfaceTypeName(match.compiler_signature.returns)) + ",\"argument_types\":";
-				AppendArray(text, match.compiler_signature.arguments, [](std::string &entry, const InterfaceArgument &argument) {
+				const InterfaceSignature &signature = match.compiler_signature;
+				text += "{\"return_type\":" + JsonString(InterfaceTypeName(signature.returns)) +
+					",\"variadic\":" + (signature.var_args ? "true" : "false") +
+					",\"fixed_count\":" + std::to_string(signature.var_args ? signature.fixed_count : signature.arguments.size()) + ",\"argument_types\":";
+				AppendArray(text, signature.arguments, [](std::string &entry, const InterfaceArgument &argument) {
 					entry += JsonString(InterfaceTypeName(argument.type));
 				});
 				text += '}';

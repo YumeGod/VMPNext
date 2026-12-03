@@ -247,17 +247,24 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 	const auto target = std::find_if(site->targets.begin(), site->targets.end(), [&](const BoundCallTarget &item) {
 		return item.descriptor_id == proof->descriptor_id && item.edge_target_rva == effect.binding_rva;
 	});
-	Require(target != site->targets.end() && !target->shape.variadic && !target->shape.return_buffer_bytes,
-		"The reviewed call shape is outside the supported fixed-argument source environment", unmodeled);
+	Require(target != site->targets.end() && !target->shape.return_buffer_bytes,
+		"The reviewed call shape is outside the supported source environment", unmodeled);
+	const bool variadic = target->shape.variadic;
+	Require(!variadic || proof->reviewed_effects || (!proof->synchronous_callback && proof->borrowed_stack.empty()),
+		"The variadic source call has an unreviewed effect contract", unmodeled);
 	const auto xmm_return_width = ScalarXmmWidth(target->shape.returns);
 	Require(!xmm_return_width || (region_.tracks_xmm && target->shape.return_width == xmm_return_width),
 		"The reviewed scalar floating-point return needs an unavailable source port", unmodeled);
 	const auto &layouts = *input_.call_frames;
-	const auto layout = std::find_if(layouts.begin(), layouts.end(), [&](const Win64CallFrame &candidate) {
+	const auto matches_layout = [&](const Win64CallFrame &candidate) {
 		return candidate.call_rva == proof->call_rva && candidate.descriptor_id == proof->descriptor_id &&
 			candidate.entry_rva == frames_.back().rva;
-	});
+	};
+	const auto layout = std::find_if(layouts.begin(), layouts.end(), matches_layout);
 	Require(layout != layouts.end(), "The dynamic source frame does not correspond to the reviewed caller path", unmodeled);
+	Require(!variadic || (layout->arguments.size() == target->shape.arguments.size() &&
+		std::find_if(std::next(layout), layouts.end(), matches_layout) == layouts.end()),
+		"The variadic source call has no unique and complete caller-frame argument proof", unmodeled);
 	const auto caller = ReadState(effect.call_state);
 	const auto &caller_sp = caller.registers[4];
 	const auto &entry_sp = frames_.back().stack;
@@ -295,9 +302,19 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 	const unsigned integer_registers[] = {1, 2, 8, 9};
 	size_t synchronous_callbacks = 0;
 	for (const auto &argument : target->shape.arguments) {
-		Require(argument.width && argument.width <= 64 &&
-			!argument.duplicate_to_integer_register && !argument.hidden_return_buffer,
+		const bool xmm = argument.location == Win64ArgumentLocation::VectorRegister;
+		const bool mirrored = variadic && xmm;
+		Require(argument.width && argument.width <= 64 && !argument.hidden_return_buffer &&
+			argument.duplicate_to_integer_register == mirrored && (!mirrored || argument.type == InterfaceType::F64),
 			"The reviewed argument needs an unavailable source port", unmodeled);
+		if (variadic) {
+			const auto &witness = layout->arguments[request.arguments.size()];
+			const bool incoming_integer = argument.location == Win64ArgumentLocation::IntegerRegister &&
+				!witness.machine_write_width && witness.origin == Win64ValueOrigin::IncomingRegister;
+			Require((witness.machine_write_width == argument.width || incoming_integer) &&
+				(!mirrored || witness.integer_duplicate_proved),
+				"The variadic argument lacks the proved original width or integer-register copy", unmodeled);
+		}
 		SourceRuntimeBits bits;
 		if (argument.location == Win64ArgumentLocation::StackSlot) {
 			Require(argument.stack_offset >= 32 && (argument.stack_offset & 7) == 0 &&
@@ -308,7 +325,6 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 				"The environment cannot inspect the proved outgoing stack argument", unmodeled);
 		} else {
 			Require(argument.register_index < 4, "An argument selects an invalid Win64 register");
-			const bool xmm = argument.location == Win64ArgumentLocation::VectorRegister;
 			Require(!xmm || (region_.tracks_xmm && argument.width == ScalarXmmWidth(argument.type)),
 				"The reviewed scalar floating-point argument needs an unavailable source port", unmodeled);
 			const auto &raw = xmm ? caller.xmm[argument.register_index].low : caller.registers[integer_registers[argument.register_index]];
@@ -316,6 +332,12 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 		}
 		Require(bits.defined_mask == WidthMask(argument.width), "A reviewed call observes undefined argument bits",
 			SourceExecutionStatus::UndefinedObservation);
+		if (mirrored) {
+			const auto &copy = caller.registers[integer_registers[argument.register_index]];
+			Require(copy.bits == 64 && copy.defined_mask == WidthMask(64),
+				"A variadic call observes undefined integer-register copy bits", SourceExecutionStatus::UndefinedObservation);
+			Require(copy.value == bits.value, "The variadic integer-register copy differs from its original XMM argument", unmodeled);
+		}
 		if (argument.type == InterfaceType::FunctionPointer && proof->synchronous_callback) {
 			Require(request.arguments.size() == proof->callback_argument &&
 				bits.value == CheckedAddress(input_.image_base, proof->callback_rva, "A callback address overflows"),
