@@ -2,13 +2,14 @@
 #define SCRIPT_H
 
 #include "../third-party/lua/lua.hpp"
-#ifdef VMP_EXTERNAL_LIBFFI
+#if defined(VMP_EXTERNAL_LIBFFI) || defined(VMP_GNU)
 #include <ffi.h>
+#ifdef _MSC_VER
 #pragma comment(lib, "ffi.lib")
+#endif
 #else
 #include "../third-party/libffi/ffi.h"
 
-#ifndef VMP_GNU
 #ifdef _WIN64
 #if NDEBUG
 #pragma comment(lib, "../third-party/libffi/libffi64.lib")
@@ -22,8 +23,7 @@
 #pragma comment(lib, "../third-party/libffi/libffi32d.lib")
 #endif // NDEBUG
 #endif // _WIN64
-#endif // VMP_GNU
-#endif // VMP_EXTERNAL_LIBFFI
+#endif
 
 class Core;
 
@@ -1580,10 +1580,8 @@ private:
 	static int save_project(lua_State *state);
 	static int input_architecture(lua_State *state);
 	static int output_architecture(lua_State *state);
-#ifdef ULTIMATE
 	static int licenses(lua_State *state);
 	static int files(lua_State *state);
-#endif
 };
 
 class ProjectOptionBinder
@@ -1593,7 +1591,6 @@ public:
 	static const char *enum_name() { return "ProjectOption"; }
 };
 
-#ifdef ULTIMATE
 
 class LicensesBinder
 {
@@ -1708,7 +1705,6 @@ private:
 	static int set_action(lua_State *state);
 };
 
-#endif
 
 class WatermarksBinder
 {

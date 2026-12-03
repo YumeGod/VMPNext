@@ -3,6 +3,8 @@
 #include "loader.h"
 
 #ifdef __unix__
+#include <stdarg.h>
+
 #ifdef __i386__
 __asm__(".symver memcpy,memcpy@GLIBC_2.0");
 __asm__(".symver clock_gettime,clock_gettime@LIBRT_2.12");
@@ -46,14 +48,13 @@ extern "C" size_t __fread_chk (void *destv, size_t dest_size, size_t size, size_
    return fread(destv, size, nmemb, f);
 }
 
-extern "C" int __isoc99_sscanf(const char *a, const char *b, va_list args)
+extern "C" int __isoc99_sscanf(const char *input, const char *format, ...)
 {
-   int i;
-   va_list ap;
-   va_copy(ap, args);
-   i = sscanf(a, b, ap);
-   va_end(ap);
-   return i;
+	va_list args;
+	va_start(args, format);
+	int result = vsscanf(input, format, args);
+	va_end(args);
+	return result;
 }
 
 #include <setjmp.h>

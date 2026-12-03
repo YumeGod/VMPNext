@@ -1,25 +1,55 @@
-VMProtect project
------------------
+VMProtect console and core
+--------------------------
+
+The console and core library use the Ultimate feature set, including project
+files, Lua scripts, licensing parameters, build dates and watermarks.
 
 Windows x64
 
-  Run build.bat from the project directory. It builds the application, console,
-  and native SDK in the Ultimate x64 configuration and deploys the runnable
-  files to bin\win-x64. Launch VMProtect.exe to use the desktop application
-  or run VMProtectCon.exe to display the command syntax.
+  Install Visual Studio with the Desktop development with C++ workload, the
+  v145 toolset and a Windows SDK. Install libffi:x64-windows-static-md with
+  vcpkg. Pass its installed triplet directory to -LibffiDirectory, or place
+  its include, lib and share directories under .deps\libffi.
 
-  If core\VMProtectLicense.ini exists, the build copies it into the local
-  bin\win-x64 directory beside both executables.
+    build.bat -Target Core
+    build.bat
+    build.bat -Target Test
 
-  The build uses Visual Studio with the C++ desktop workload, the v145 toolset,
-  and a Windows SDK. It expects these project-local dependencies by default:
+  Core builds tmp\core\64\Release\core.lib and its dependencies. The default
+  build deploys VMProtectCon.exe, VMProtectSDK64.dll, the C++ runtime and the
+  language catalogs to bin\win-x64. Use -DeployDirectory to choose another
+  destination. Only the default local deployment receives VMProtectLicense.ini
+  when that file is present in core.
 
-    .deps\Qt\5.15.2\msvc2019_64   Qt 5.15.2 with Qt Base, Help and Win Extras
-    .deps\libffi                  vcpkg libffi:x64-windows-static-md
+  Run bin\win-x64\VMProtectCon.exe to print the command syntax. For example,
+  from the repository root:
 
-  To use different dependency locations, pass -QtDirectory and -LibffiDirectory.
-  Use -DeployDirectory to select the deployment destination.
+    bin\win-x64\VMProtectCon.exe test-binaries\win32-app-test1-i386.vmp bin\example.exe
 
-POSIX
+  Test requires Python 3 on PATH. It builds and runs the native core and runtime
+  suites and exercises the console executable using temporary copies of fixtures.
 
-  The original build instructions use ./build.sh.
+Linux and macOS (Intel)
+
+  From the repository root, use GNU Make, Clang and pkg-config with the libffi
+  development files. Linux also needs the OpenSSL development files for the
+  core and libcurl development files for the native runtime and its tests.
+
+    make core
+    make console
+    make test
+
+  The default architecture is x86-64. For a 32-bit toolchain and matching
+  libraries use BITS=32. The console is bin/64/Release/vmprotect_con and the
+  shared SDK is under bin/. The test runner requires Python 3. On Linux, both
+  32-bit and 64-bit ELF execution support are needed for the native fixtures.
+  Install Wine to also execute the generated Windows test executable.
+
+Other entry points
+
+  MiniDumpFixer is part of the native Windows solution. The x86disasm generator
+  builds separately from utils/x86disasm/x86disasm.sln. The managed SDK,
+  runtime and ipn_tool have their own projects for .NET Framework 4.8.
+
+  The English and Russian reference manuals in help/ include the console
+  syntax, SDK and scripting references, and historical desktop documentation.

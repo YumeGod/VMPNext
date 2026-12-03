@@ -31,6 +31,7 @@
 #include <mach/task.h>
 #include <mach/mach_vm.h>
 #include <sys/syslimits.h>
+#include <sys/sysctl.h>
 #else
 #include <memory>
 #ifndef O_EXLOCK // not available at linux
@@ -38,7 +39,6 @@
 #endif
 #endif
 #include <sys/mman.h>
-#include <sys/sysctl.h>
 
 #define DUMMYUNIONNAME   u
 #define DUMMYUNIONNAME2  u2

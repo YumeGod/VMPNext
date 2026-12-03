@@ -1,93 +1,42 @@
 import os
-import platform
+from pathlib import Path
 import sys
-sys.path.append("../..")
-import fileop
 
-def get_arg(arg_str):
-	return int((ARGUMENTS.get(arg_str, '0'))) != 0
+release = bool(int(ARGUMENTS.get("release", 0)))
+amd64 = bool(int(ARGUMENTS.get("amd64", 0)))
+if int(ARGUMENTS.get("clean", 0)):
+    SetOption("clean", True)
 
-release = get_arg('release')
-clean = get_arg('clean')
-amd64 = get_arg('amd64')
+arch = "amd64" if amd64 else "i386"
+configuration = "Release" if release else "Debug"
+root = Path(Dir("#").abspath).parents[1]
+obj_dir = root / "tmp" / "x86disasm" / "scons" / arch / configuration
+bin_dir = root / "bin" / arch / configuration
+udis_dir = root / "third-party" / "libudis86"
+SConsignFile(str(obj_dir / ".sconsign"))
 
-system = platform.system().lower()
-linux = (system == 'linux')
-macosx = (system == 'darwin')
-win = (system == 'windows')
-assert win or linux or macosx, 'Unsupported platform'
-
-defs = {}
-
-if win:
-	if release:
-		compiler_flags = '-MD -Ox -Oy '
-		defs['NDEBUG'] = None
-	else:
-		compiler_flags = '-WX -MTd -Zi -Od '
-		defs['_DEBUG'] = None
-		defs['_DPRINT'] = None
-	compiler_flags += ' -GS -GF -EHsc '
-	defs['WIN'] = None
-	defs['_CRT_SECURE_NO_DEPRECATE'] = None
-	defs['_FILE_OFFSET_BITS'] = '64'
-	defs['WIN32'] = None
-	defs['_CONSOLE'] = None
-	linker_flags = '-debug -opt:ref'
-elif linux or macosx:
-	if release:
-		compiler_flags = '-O3 -fomit-frame-pointer'
-		defs['NDEBUG'] = None
-	else:
-		compiler_flags = '-g'
-		defs['_DPRINT'] = None
-	if linux:
-		defs['LIN'] = None
-	else:
-		defs['MACOSX'] = None
-	linker_flags = ' -pthread '
+defs = ["UNITTEST", "AMD64" if amd64 else "I386"]
+env = Environment(ENV=os.environ.copy(), TARGET_ARCH="x86_64" if amd64 else "x86",
+                  CPPPATH=[str(udis_dir)], CPPDEFINES=defs)
+if os.name == "nt":
+    env.Append(CPPDEFINES=["WIN", "WIN32", "_CONSOLE", "_CRT_SECURE_NO_WARNINGS"],
+               CCFLAGS=["/GS", "/GF"], CXXFLAGS=["/EHsc"], LINKFLAGS=["/OPT:REF"])
+    if release:
+        env.Append(CPPDEFINES=["NDEBUG"], CCFLAGS=["/MD", "/O2"])
+    else:
+        env.Append(CPPDEFINES=["_DEBUG", "_DPRINT"], CCFLAGS=["/WX", "/MTd", "/Od"])
+    env["PDB"] = str(bin_dir / "x86disasm.pdb")
+elif sys.platform in ("linux", "darwin"):
+    arch_flags = (["-arch", "x86_64" if amd64 else "i386"] if sys.platform == "darwin"
+                  else ["-m64" if amd64 else "-m32"])
+    env.Append(CCFLAGS=arch_flags, LINKFLAGS=arch_flags + ["-pthread"], CXXFLAGS=["-std=c++11"])
+    env.Append(CPPDEFINES=["LIN" if sys.platform == "linux" else "MACOSX",
+                           "NDEBUG" if release else "_DPRINT"],
+               CCFLAGS=["-O3", "-fomit-frame-pointer"] if release else ["-g"])
 else:
-	assert False, 'Unsupported OS'
+    Exit("Unsupported platform: " + sys.platform)
 
-defs['UNITTEST'] = None
-
-incdirs = ['../../third-party/libudis86']
-
-if amd64:
-	defs['AMD64'] = None
-	target_arch = 'x86_64'
-else:
-	defs['I386'] = None
-	target_arch = 'x86'
-
-project_name = 'x86disasm'
-
-env = Environment(
-					ENV       = os.environ,
-					CCFLAGS   = compiler_flags,
-					CPPPATH   = incdirs,
-					CPPDEFINES = defs,
-					LINKFLAGS = linker_flags,
-					NAME      = project_name,
-					TARGET_ARCH = target_arch
-					)
-
-if win:
-	obj_ext = '.obj'
-elif linux or macosx:
-	obj_ext = '.o'
-else:
-	assert False
-
-dirs = ['.', '../../third-party/libudis86']
-
-if clean:
-	fileop.clean_dirs(dirs, obj_ext)
-else:
-	# Build file list
-	sources = []
-	sources += Glob('./*.cc')
-	sources += Glob('../../third-party/libudis86/*.c')
-	# Perform build
-	env.Program(project_name, sources)
-
+sources = Glob("*.cc") + Glob(str(udis_dir / "*.c"))
+objects = [env.Object(str(obj_dir / Path(src.name).stem), src) for src in sources]
+program = env.Program(str(bin_dir / "x86disasm"), objects)
+Default(program)

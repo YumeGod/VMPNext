@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <Document>
-    <Protection InputFileName="../bin/64/Ultimate/VMProtectCon.exe" Options="333640" CompressionMode="1" VMCodeSectionName=".UPX" VMExecutorCount="10">
+    <Protection InputFileName="../bin/64/Release/VMProtectCon.exe" Options="333640" CompressionMode="1" VMCodeSectionName=".UPX" VMExecutorCount="10">
         <Messages />
         <Folders />
         <Procedures />
@@ -167,8 +167,6 @@ end
 -- parse key file
 local key_found = false
 key = nil
-local prid_found = false
-local built_product_id = -1
 local command_line = vmprotect.commandLine()
 for _, arg in ipairs(command_line) do
 	if (key_found == true) and (not key) then
@@ -181,12 +179,6 @@ for _, arg in ipairs(command_line) do
 	end
 	if (arg == "-key") then
 		key_found = true
-	end
-	if (prid_found == true) then
-		built_product_id = tonumber(arg)
-	end
-	if (arg == "-product") then
-		prid_found = true
 	end
 	if (arg == "-f") then
 		local watermark_name = vmprotect.core():watermarkName()
@@ -229,7 +221,7 @@ if key then
 			error("Status: Expired")
 		end
 	end
-	local product_id = -1
+	local product_id = 0
 	if bit32.btest(info:flags(), 64) then
 		local user_data = info:userData()
 		if user_data:len() >= 1 then
@@ -237,8 +229,10 @@ if key then
 		end
 	end
 	print("Product ID: ", product_id)
-	if (built_product_id ~= -1) and (product_id ~= -1) then
-		if (product_id ~= built_product_id) then
+	if product_id ~= 0 then
+		-- The serial stores platform-specific personal and company license IDs.
+		local personal_id = ({ PE = 5, ["Mach-O"] = 11, ELF = 23 })[vmprotect.core():inputFile():format()]
+		if not personal_id or (product_id ~= personal_id and product_id ~= personal_id + 1) then
 			error("Status: Wrong Product ID")
 		end
 	end
@@ -250,14 +244,10 @@ if vmprotect.core():inputFile() then
 	local format = vmprotect.core():inputFile():format()
 	if (format == "PE") then
 	        -- x32
-		AddFunction("_WinMainCRTStartup")
-		AddFunction("_WinMain@16")
 		AddFunction("_wmainCRTStartup")
 		AddFunction("_wmain")
 		AddFunction("___security_init_cookie")
 	        -- x64
-		AddFunction("WinMainCRTStartup")
-		AddFunction("WinMain")
 		AddFunction("wmainCRTStartup")
 		AddFunction("wmain")
 		AddFunction("__security_init_cookie")
@@ -268,8 +258,6 @@ if vmprotect.core():inputFile() then
 		AddFunction("BaseFunction::AddWatermark(class Watermark *,int)")
 		AddFunction("IntelFunction::AddWatermarkReference(unsigned __int64,class std::basic_string<char,struct std::char_traits<char>,class std::allocator<char> > const &)")
 		AddFunction("BaseArchitecture::Compile(struct CompileOptions &,class IArchitecture *)")
-		AddFunction("AboutDialog::AboutDialog(class QWidget *)");
-		AddFunction("AboutDialog::purchaseLicense(void)")
 	elseif (format == "ELF") then
 		AddFunction("main")
 		AddFunction("ConsoleApplication::Run()")
@@ -278,8 +266,6 @@ if vmprotect.core():inputFile() then
 		AddFunction("BaseFunction::AddWatermark(Watermark*, int)")
 		AddFunction("IntelFunction::AddWatermarkReference(unsigned long, std::string const&)")
 		AddFunction("BaseArchitecture::Compile(CompileOptions&, IArchitecture*)")
-		AddFunction("AboutDialog::AboutDialog(QWidget*)");
-		AddFunction("AboutDialog::purchaseLicense()")
 	else
 		AddFunction("_main")
 		AddFunction("ConsoleApplication::Run()")
@@ -288,8 +274,6 @@ if vmprotect.core():inputFile() then
 		AddFunction("BaseFunction::AddWatermark(Watermark*, int)")
 		AddFunction("IntelFunction::AddWatermarkReference(unsigned long long, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)")
 		AddFunction("BaseArchitecture::Compile(CompileOptions&, IArchitecture*)")
-		AddFunction("AboutDialog::AboutDialog(QWidget*)");
-		AddFunction("AboutDialog::purchaseLicense()")
 	end
 end]]>
 </Script>

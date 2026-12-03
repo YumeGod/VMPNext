@@ -36,7 +36,6 @@ ConsoleApplication::ConsoleApplication(const std::vector<std::string> &args)
 	log_ << string_format("%s v %s (build %s) %s", Core::edition(), Core::version(), Core::build(), Core::copyright()) << endl;
 }
 
-#ifdef ULTIMATE	
 static bool checkdate(int y, int m, int d)
 {
 	if (m < 1 || m > 12)
@@ -51,13 +50,9 @@ static bool checkdate(int y, int m, int d)
 		max_days = 31;
 	return (d >= 1 && d <= max_days);
 }
-#endif
 
 int ConsoleApplication::Run()
 {
-#ifdef DEMO
-	log_ << language[lsDemoVersion] << endl;
-#else
 	bool is_registered = false;
 	{
 		VMProtectSerialNumberData serial_data;
@@ -74,26 +69,18 @@ int ConsoleApplication::Run()
 	if (!is_registered) {
 		log_ << language[lsUnregisteredVersion] << endl;
 	}
-#endif
 	log_ << endl;
 
 	if (args_.size() < 2) {
-		log_ << string_format("%s: %s %s [%s] [-pf %s] [-sf %s]"
-#ifdef ULTIMATE
-								" [-lf %s]"
-								" [-bd %s]"
-#endif
-								" [-wm %s] [-we]",
+		log_ << string_format("%s: %s %s [%s] [-pf %s] [-sf %s] [-lf %s] [-bd %s] [-wm %s] [-we]",
 								language[lsUsage].c_str(),
 								os::ExtractFileName(args_[0].c_str()).c_str(),
 								language[lsFile].c_str(),
 								language[lsOutputFile].c_str(),
 								language[lsProjectFile].c_str(),
 								language[lsScriptFile].c_str(),
-#ifdef ULTIMATE
 								language[lsLicensingParametersFile].c_str(),
 								language[lsBuildDate].c_str(),
-#endif
 								language[lsWatermark].c_str()
 								) << endl;
 		return 1;
@@ -104,10 +91,8 @@ int ConsoleApplication::Run()
 	std::string project_file_name;
 	std::string script_file_name;
 	std::string watermark_name;
-#ifdef ULTIMATE
 	std::string licensing_params_file_name;
 	uint32_t build_date = 0;
-#endif
 	//std::string invalid_param;
 	for (size_t i = 1; i < args_.size(); i++) {
 		std::string param = args_[i];
@@ -129,9 +114,7 @@ int ConsoleApplication::Run()
 				invalid_value = true;
 			else
 				watermark_name = args_[++i];
-		} 
-#ifdef ULTIMATE		
-		else if (param == "-lf") {
+		} else if (param == "-lf") {
 			if (is_last)
 				invalid_value = true;
 			else
@@ -146,9 +129,7 @@ int ConsoleApplication::Run()
 				else
 					invalid_value = true;
 			}
-		}
-#endif
-		else if (param == "-we") {
+		} else if (param == "-we") {
 			log_.set_warnings_as_errors(true);
 		} else {
 			switch (i) {
@@ -177,7 +158,6 @@ int ConsoleApplication::Run()
 			return 1;
 		}
 	}
-#ifdef ULTIMATE
 	if (!licensing_params_file_name.empty()) {
 		licensing_params_file_name = os::CombinePaths(current_path.c_str(), licensing_params_file_name.c_str());
 		if (!os::FileExists(licensing_params_file_name.c_str())) {
@@ -185,15 +165,10 @@ int ConsoleApplication::Run()
 			return 1;
 		}
 	}
-#endif
 
 	Core core(&log_);
 	try {
-		if (!core.Open(input_file_name, project_file_name
-#ifdef ULTIMATE
-			, licensing_params_file_name
-#endif
-			))
+		if (!core.Open(input_file_name, project_file_name, licensing_params_file_name))
 			return 1;
 
 		if (!output_file_name.empty())
@@ -210,10 +185,8 @@ int ConsoleApplication::Run()
 		if (!watermark_name.empty())
 			core.set_watermark_name(watermark_name);
 
-#ifdef ULTIMATE
 		if (build_date)
 			core.licensing_manager()->set_build_date(build_date);
-#endif
 
 		if (!core.Compile())
 			return 1;

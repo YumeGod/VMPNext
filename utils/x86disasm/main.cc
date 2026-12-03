@@ -11,7 +11,8 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	if (argc >= 3) {
-		x64 = (0 == _strnicmp(argv[2], "x64", 3));
+		const std::string mode(argv[2]);
+		x64 = mode.compare(0, 3, "x64") == 0 || mode.compare(0, 3, "X64") == 0;
 	} else {
 		x64 = false;
 	}

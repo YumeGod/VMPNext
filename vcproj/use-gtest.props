@@ -5,8 +5,8 @@
   <PropertyGroup />
   <ItemDefinitionGroup>
     <ClCompile>
-      <AdditionalIncludeDirectories>$(SolutionDir)third-party/gtest;$(SolutionDir)third-party/gtest/include;$(SolutionDir)third-party/gmock;$(SolutionDir)third-party/gmock/include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
-      <PreprocessorDefinitions>WIN;_UNICODE;UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory)..\third-party/gtest;$(MSBuildThisFileDirectory)..\third-party/gtest/include;$(MSBuildThisFileDirectory)..\third-party/gmock;$(MSBuildThisFileDirectory)..\third-party/gmock/include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>GTEST_USE_OWN_TR1_TUPLE=1;WIN;_UNICODE;UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup />

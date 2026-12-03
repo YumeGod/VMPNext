@@ -82,6 +82,38 @@ TEST(CoreTest, UTF8Validator)
 }
 TEST(CoreTest, FromACP)
 {
-	ASSERT_TRUE(os::FromACP(std::string("кириллица 1251")) == os::unicode_string(L"кириллица 1251"));
+	// The same bytes can represent different characters in different ANSI code pages.
+	const std::string encoded = "ANSI \xC3\xA9";
+	wchar_t expected[16];
+	const int size = MultiByteToWideChar(CP_ACP, 0, encoded.data(), static_cast<int>(encoded.size()),
+		expected, _countof(expected));
+	ASSERT_GT(size, 0);
+	EXPECT_EQ(os::unicode_string(expected, size), os::FromACP(encoded));
+	EXPECT_TRUE(os::FromACP("").empty());
 }
 #endif
+
+TEST(CoreTest, LicenseProductIds)
+{
+	VMProtectSerialNumberData license = {};
+	license.bUserData[0] = 255;
+	EXPECT_TRUE(Core::check_license_edition(license)); // Legacy serial with no product data.
+	license.nUserDataLength = 1;
+	license.bUserData[0] = 0;
+	EXPECT_TRUE(Core::check_license_edition(license)); // Explicit legacy product ID.
+
+#if defined(__APPLE__)
+	const int personal = 11, company = 12;
+#elif defined(__unix__)
+	const int personal = 23, company = 24;
+#else
+	const int personal = 5, company = 6;
+#endif
+	for (int id = 1; id <= 255; ++id) {
+		license.bUserData[0] = static_cast<uint8_t>(id);
+		EXPECT_EQ(id == personal || id == company, Core::check_license_edition(license)) << id;
+	}
+	license.bUserData[0] = static_cast<uint8_t>(personal);
+	license.nState = SERIAL_STATE_FLAG_INVALID;
+	EXPECT_FALSE(Core::check_license_edition(license));
+}

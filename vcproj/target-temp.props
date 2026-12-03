@@ -3,7 +3,7 @@
   <ImportGroup Label="PropertySheets" />
   <PropertyGroup Label="UserMacros" />
   <PropertyGroup>
-    <OutDir>$(SolutionDir)tmp\$(ProjectName)\$(PlatformArchitecture)\$(Configuration)\</OutDir>
+    <OutDir>$(MSBuildThisFileDirectory)..\tmp\$(ProjectName)\$(PlatformArchitecture)\$(Configuration)\</OutDir>
     <IntDir>$(OutDir)</IntDir>
   </PropertyGroup>
   <ItemDefinitionGroup />

@@ -5,10 +5,14 @@
   <PropertyGroup />
   <ItemDefinitionGroup>
     <CustomBuildStep>
-      <Command>call $(SolutionDir)core\gen_inc.bat $(SolutionDir)</Command>
+      <Command>pushd "$(MSBuildThisFileDirectory).."
+call core\gen_inc.bat .\
+set "code=%errorlevel%"
+popd
+exit /b %code%</Command>
       <Message>Generate include files (version, lang)</Message>
-      <Outputs>$(SolutionDir)core\lang_def.inc;$(SolutionDir)core\lang_info.inc;$(SolutionDir)core\lang_enum.inc;$(SolutionDir)core\version.h;$(SolutionDir)app\vmprotect_gui.app\Contents\Info.plist</Outputs>
-      <Inputs>$(SolutionDir)langs\en.lng</Inputs>
+      <Outputs>$(MSBuildThisFileDirectory)..\core\lang_def.inc;$(MSBuildThisFileDirectory)..\core\lang_info.inc;$(MSBuildThisFileDirectory)..\core\lang_enum.inc;$(MSBuildThisFileDirectory)..\core\version.h</Outputs>
+      <Inputs>$(MSBuildThisFileDirectory)..\langs\en.lng;$(MSBuildThisFileDirectory)..\core\lang.bat;$(MSBuildThisFileDirectory)..\core\version.bat;$(MSBuildThisFileDirectory)..\core\gen_inc.bat</Inputs>
     </CustomBuildStep>
   </ItemDefinitionGroup>
   <ItemGroup />

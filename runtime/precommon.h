@@ -55,17 +55,12 @@ typedef void *LPVOID;
 typedef void *HMODULE;
 
 #if defined(__APPLE__)
+#include <mach/mach_types.h>
 typedef mach_port_t HPROCESS;
 #endif
 
 #if defined(__unix__)
 typedef int HPROCESS;
-inline size_t strlcpy(char *dst, const char *src, size_t size)
-{
-    dst[size - 1] = '\0';
-    strncpy(dst, src, size - 1);
-    return strlen(dst);
-}
 #endif
 
 #define INVALID_HANDLE_VALUE ((HANDLE)-1)
@@ -78,10 +73,14 @@ typedef unsigned short VMP_WCHAR;
 inline void strncpy_s(char *strDestination, size_t sz, const char *strSource, size_t src_sz) { strncpy(strDestination, strSource, sz + 0 * src_sz); }
 #ifdef __cplusplus
 namespace os {
-	typedef unsigned short unicode_char;
-	typedef std::basic_string<unicode_char, std::char_traits<unicode_char>, std::allocator<unicode_char> > unicode_string;
+	typedef char16_t unicode_char;
+	typedef std::u16string unicode_string;
 };
-template <size_t sz> void strcpy_s(char (&strDestination)[sz], const char *strSource) { strlcpy(strDestination, strSource, sz); }
+template <size_t size> void strcpy_s(char (&destination)[size], const char *source)
+{
+	strncpy(destination, source, size - 1);
+	destination[size - 1] = '\0';
+}
 template <size_t sz> void strncpy_s(char (&strDestination)[sz], const char *strSource, size_t src_sz) { strncpy_s(&strDestination[0], sz, strSource, src_sz); }
 #endif
 #define _TRUNCATE ((size_t)-1)

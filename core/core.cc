@@ -21,7 +21,8 @@
 
 #ifdef __unix__
 namespace OpenSSL {
- #include <openssl/rsa.h>
+#include <openssl/bn.h>
+#include <openssl/rsa.h>
 }
 #endif //__unix__
 
@@ -430,10 +431,8 @@ Core::Core(ILog *log /*=NULL*/)
 	: IObject(), log_(log), input_file_(NULL), output_file_(NULL), watermark_(NULL), output_architecture_(NULL),
 	options_(0), vm_options_(0)
 {
-#ifdef ULTIMATE
 	licensing_manager_ = new LicensingManager(this);
 	file_manager_ = new FileManager(this);
-#endif
 	watermark_manager_ = new WatermarkManager(this);
 	template_manager_ = new ProjectTemplateManager(this);
 	script_ = new Script(this);
@@ -462,10 +461,8 @@ Core::~Core()
 	delete script_;
 	delete watermark_manager_;
 	delete template_manager_;
-#ifdef ULTIMATE
 	delete file_manager_;
 	delete licensing_manager_;
-#endif
 }
 
 static std::string GetProjectFileName(std::string &exe_file_name)
@@ -513,18 +510,12 @@ std::string Core::default_output_file_name() const
 	return os::ChangeFileExt(res.c_str(), ".vmp") + ext;
 }
 
-#ifdef ULTIMATE
 std::string Core::default_license_data_file_name() const
 {
 	return os::ExtractFileName(project_file_name_.c_str());
 }
-#endif
 
-#ifdef ULTIMATE
 bool Core::Open(const std::string &file_name, const std::string &user_project_file_name, const std::string &user_licensing_params_file_name)
-#else
-bool Core::Open(const std::string &file_name, const std::string &user_project_file_name)
-#endif
 {
 	std::string exe_file_name;
 	size_t i;
@@ -598,10 +589,6 @@ bool Core::Open(const std::string &file_name, const std::string &user_project_fi
 			return false;
 	}
 
-#ifndef ULTIMATE
-	if (!input_file_)
-		return false;
-#endif
 
 	// set default values
 	ProjectTemplate *default_template = template_manager_->item(0);
@@ -628,14 +615,12 @@ bool Core::Open(const std::string &file_name, const std::string &user_project_fi
 	if (output_file_name_.empty())
 		output_file_name_ = default_output_file_name();
 
-#ifdef ULTIMATE
 	if (!user_licensing_params_file_name.empty())
 		license_data_file_name_ = user_licensing_params_file_name;
 	if (license_data_file_name_.empty())
 		license_data_file_name_ = default_license_data_file_name();
 
 	licensing_manager_->Open(os::CombinePaths(project_path().c_str(), license_data_file_name_.c_str()));
-#endif
 
 	return true;
 }
@@ -700,10 +685,8 @@ bool Core::LoadFromXML(const char *project_file_name)
 			protection_node->QueryStringAttribute("VMCodeSectionName", &vm_section_name_);
 			protection_node->QueryStringAttribute("OutputFileName", &output_file_name_);
 			protection_node->QueryStringAttribute("WaterMarkName", &watermark_name_);
-#ifdef ULTIMATE
 			protection_node->QueryStringAttribute("HWID", &hwid_);
 			protection_node->QueryStringAttribute("LicenseDataFileName", &license_data_file_name_);
-#endif
 
 			messages_node = protection_node->FirstChildElement("Messages");
 			if (messages_node) {
@@ -900,7 +883,6 @@ bool Core::LoadFromXML(const char *project_file_name)
 			log_->EndProgress();
 	}
 
-#ifdef ULTIMATE
 	TiXmlElement *files_node = root_node ? root_node->FirstChildElement("DLLBox") : NULL;
 	if (files_node) {
 		std::vector<FileFolder *> folder_list;
@@ -954,7 +936,6 @@ bool Core::LoadFromXML(const char *project_file_name)
 			file_node = file_node->NextSiblingElement(file_node->Value());
 		}
 	}
-#endif
 
 	script_node = root_node ? root_node->FirstChildElement("Script") : NULL;
 	if (script_node) {
@@ -1069,14 +1050,12 @@ bool Core::LoadFromIni(const char *project_file_name)
 			log_->EndProgress();
 	}
 
-#ifdef ULTIMATE
 	c = doc.ReadInt("DLLs", "Count");
 	for (i = 0; i < c; i++) {
 		file_manager_->Add(doc.ReadString("DLLs", string_format("DLLName%d", i).c_str()), 
 							doc.ReadString("DLLs", string_format("DLLFileName%d", i).c_str()),
 							faNone, NULL);
 	}
-#endif
 
 	std::string script_file_name = os::ChangeFileExt(doc.file_name().c_str(), ".vms");
 	if (os::FileExists(script_file_name.c_str()))
@@ -1127,31 +1106,23 @@ bool Core::SaveAs(const std::string &file_name)
 	std::string old_project_file_name = project_file_name_;
 	std::string old_input_file_name = input_file_name_;
 	std::string old_output_file_name = output_file_name_;
-#ifdef ULTIMATE
 	std::string old_license_data_file_name = license_data_file_name_;
-#endif
 	std::string new_project_path = os::ExtractFilePath(file_name.c_str());
 
 	input_file_name_ = os::SubtractPath(new_project_path.c_str(), os::CombinePaths(project_path().c_str(), input_file_name().c_str()).c_str());
 	output_file_name_ = os::SubtractPath(new_project_path.c_str(), os::CombinePaths(project_path().c_str(), output_file_name().c_str()).c_str());
-#ifdef ULTIMATE
 	license_data_file_name_ = os::SubtractPath(new_project_path.c_str(), os::CombinePaths(project_path().c_str(), license_data_file_name().c_str()).c_str());
-#endif
 	project_file_name_ = file_name;
 	if (!Save()) {
 		input_file_name_ = old_input_file_name;
 		output_file_name_ = old_output_file_name;
 		project_file_name_ = old_project_file_name;
-#ifdef ULTIMATE
 		license_data_file_name_ = old_license_data_file_name;
-#endif
 		return false;
 	}
 
 	if (output_file_name_ != old_output_file_name 
-#ifdef ULTIMATE
 		|| license_data_file_name_ != old_license_data_file_name
-#endif		
 		)
 		Notify(mtChanged, this);
 	return true;
@@ -1186,7 +1157,6 @@ bool Core::Save()
 		protection_node->SetAttribute("Options", options_);
 		protection_node->SetAttribute("VMCodeSectionName", vm_section_name_);
 
-#ifdef ULTIMATE
 		if (!hwid_.empty())
 			protection_node->SetAttribute("HWID", hwid_);
 		else
@@ -1197,7 +1167,6 @@ bool Core::Save()
 		} else {
 			protection_node->RemoveAttribute("LicenseDataFileName");
 		}
-#endif
 
 		if (output_file_name_ != default_output_file_name()) {
 			protection_node->SetAttribute("OutputFileName", output_file_name_);
@@ -1575,7 +1544,6 @@ bool Core::Save()
 			}
 		}
 
-#ifdef ULTIMATE
 		{
 			TiXmlElement *files_node = root_node->FirstChildElement("DLLBox");
 			if (!files_node) {
@@ -1632,7 +1600,6 @@ bool Core::Save()
 					file_node->SetAttribute("Folder", (int)(it - folder_list.begin()));
 			}
 		}
-#endif
 
 		TiXmlElement *script_node = root_node->FirstChildElement("Script");
 		if (!script_node) {
@@ -1659,9 +1626,7 @@ bool Core::Save()
 			return false;
 	}
 
-#ifdef ULTIMATE
 	licensing_manager_->Save();
-#endif
 
 	return true;
 }
@@ -1673,12 +1638,10 @@ void Core::Close()
 	watermark_name_.clear();
 	script_->clear();
 	script_->set_need_compile(true);
-#ifdef ULTIMATE
 	hwid_.clear();
 	licensing_manager_->clear();
 	file_manager_->clear();
 	license_data_file_name_.clear();
-#endif
 	if (input_file_) {
 		delete input_file_;
 		input_file_ = NULL;
@@ -1700,7 +1663,9 @@ bool Core::Compile()
 #endif
 
 	rand_seed = 0;
+#ifndef VMP_GNU
 	OutputDebugStringA(string_format("rand_seed:%d\n", rand_seed).c_str());
+#endif
 
 	srand(rand_seed);
 	
@@ -1731,33 +1696,21 @@ bool Core::Compile()
 	options.flags &= ~input_file_->disable_options();
 	if ((options.flags & cpCheckDebugger) == 0)
 		options.flags &= ~cpCheckKernelDebugger;
-#ifndef DEMO
 	if (VMProtectGetSerialNumberState() == SERIAL_STATE_SUCCESS) {
 		options.flags |= cpEncryptBytecode;
 		if ((options.flags & cpMemoryProtection) == 0)
 			options.flags |= cpLoaderCRC;
 	} else 
 		options.flags |= cpUnregisteredVersion;
-#endif
 
 	options.section_name = vm_section_name_;
 	options.vm_flags = vm_options_;
-	options.vm_count = 
-#ifdef DEMO
-		true
-#else
-		((options.flags & cpUnregisteredVersion) != 0 || (options.vm_flags & 2) != 0)
-#endif	
-		? 1 : 10;
+	options.vm_count = ((options.flags & cpUnregisteredVersion) || (options.vm_flags & 2)) ? 1 : 10;
 	for (size_t i = 0; i < _countof(options.messages); i++) {
 		options.messages[i] = messages_[i];
 	}
 
-#ifdef DEMO
-	if (true)
-#else
 	if (options.flags & cpUnregisteredVersion)
-#endif
 		options.messages[MESSAGE_HWID_MISMATCHED] = 
 #ifdef VMP_GNU
 				VMProtectDecryptStringA(MESSAGE_UNREGISTERED_VERSION_STR);
@@ -1768,12 +1721,10 @@ bool Core::Compile()
 	options.watermark = watermark;
 	options.script = script_;
 	options.architecture = &output_architecture_;
-#ifdef ULTIMATE
 	options.hwid = hwid_;
 	options.licensing_manager = licensing_manager_;
 	if (file_manager_->need_compile() && file_manager_->count())
 		options.file_manager = file_manager_;
-#endif
 
 	if (log_)
 		log_->StartProgress(string_format("%s...", language[lsCompiling].c_str()), 1);
@@ -1901,7 +1852,6 @@ void Core::set_message(size_t type, const std::string &message)
 	}
 }
 
-#ifdef ULTIMATE
 void Core::set_hwid(const std::string &hwid)
 {
 	if (hwid_ != hwid) {
@@ -1926,7 +1876,6 @@ void Core::set_activation_server(const std::string &activation_server)
 		Notify(mtChanged, this);
 	}
 }
-#endif
 
 std::string Core::project_path() const 
 { 
@@ -1990,25 +1939,9 @@ bool Core::check_license_edition(const VMProtectSerialNumberData &lic)
 	if (lic.nState != SERIAL_STATE_SUCCESS)
 		return false;
 
-	uint8_t productId = (lic.nUserDataLength > 0) ? lic.bUserData[0] : VPI_NOT_SPECIFIED;
-	VMProtectProductId allowed[] = {
-#if defined(ULTIMATE)
-		VPI_NOT_SPECIFIED, VPI_ULTM_PERSONAL, VPI_ULTM_COMPANY
-#elif defined(LITE)
-		VPI_NOT_SPECIFIED, VPI_ULTM_PERSONAL, VPI_ULTM_COMPANY, VPI_PROF_PERSONAL, VPI_PROF_COMPANY, VPI_LITE_PERSONAL, VPI_LITE_COMPANY
-#else
-		VPI_NOT_SPECIFIED, VPI_ULTM_PERSONAL, VPI_ULTM_COMPANY, VPI_PROF_PERSONAL, VPI_PROF_COMPANY
-#endif
-	};
-
-	for (size_t i = 0; i < _countof(allowed); i++) {
-		if (productId == allowed[i])
-			return true;
-	}
-	return false;
+	const uint8_t product_id = lic.nUserDataLength > 0 ? lic.bUserData[0] : VPI_NOT_SPECIFIED;
+	return product_id == VPI_NOT_SPECIFIED || product_id == VPI_ULTM_PERSONAL || product_id == VPI_ULTM_COMPANY;
 }
-
-#ifdef ULTIMATE
 
 /**
  * License
@@ -3095,7 +3028,6 @@ size_t FileManager::server_count() const
 	return res;
 }
 
-#endif
 
 /**
  * RSA
@@ -3208,29 +3140,33 @@ bool RSA::CreateKeyPair(size_t key_length)
 {
 	bool res = false;
 #ifdef __unix__
-	OpenSSL::BIGNUM *bne = OpenSSL::BN_new();
-	if (OpenSSL::BN_set_word(bne, RSA_F4) == 1)
-	{
-		OpenSSL::RSA *r = OpenSSL::RSA_new();
-		if (OpenSSL::RSA_generate_key_ex(r, key_length, bne, NULL) == 1)
-		{
-			delete private_exp_;
-			delete public_exp_;
-			delete modulus_;
-			bool bInv = false;
-			uint8_t *data = new uint8_t[key_length / 8 + 1];
-			OpenSSL::BN_bn2bin(r->n, data);
-			modulus_ = new BigNumber(data, BN_num_bytes(r->n), bInv);
-			OpenSSL::BN_bn2bin(r->e, data);
-			public_exp_ = new BigNumber(data, BN_num_bytes(r->e), bInv);
-			OpenSSL::BN_bn2bin(r->d, data);
-			private_exp_ = new BigNumber(data, BN_num_bytes(r->d), bInv);
-			delete data;
-			res = true;
-		}
-		OpenSSL::RSA_free(r);
-	}
-	OpenSSL::BN_free(bne);
+	std::unique_ptr<OpenSSL::BIGNUM, decltype(&OpenSSL::BN_free)> exponent(OpenSSL::BN_new(), OpenSSL::BN_free);
+	std::unique_ptr<OpenSSL::RSA, decltype(&OpenSSL::RSA_free)> key(OpenSSL::RSA_new(), OpenSSL::RSA_free);
+	if (!exponent || !key || OpenSSL::BN_set_word(exponent.get(), RSA_F4) != 1
+		|| OpenSSL::RSA_generate_key_ex(key.get(), static_cast<int>(key_length), exponent.get(), NULL) != 1)
+		return false;
+
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L
+	const OpenSSL::BIGNUM *n, *e, *d;
+	OpenSSL::RSA_get0_key(key.get(), &n, &e, &d);
+#else
+	const OpenSSL::BIGNUM *n = key->n, *e = key->e, *d = key->d;
+#endif
+	std::vector<uint8_t> buffer(BN_num_bytes(n));
+	const auto read_component = [&buffer](const OpenSSL::BIGNUM *component) {
+		const int length = OpenSSL::BN_bn2bin(component, buffer.data());
+		return std::unique_ptr<BigNumber>(new BigNumber(buffer.data(), length));
+	};
+	auto modulus = read_component(n);
+	auto public_exp = read_component(e);
+	auto private_exp = read_component(d);
+	delete modulus_;
+	delete public_exp_;
+	delete private_exp_;
+	modulus_ = modulus.release();
+	public_exp_ = public_exp.release();
+	private_exp_ = private_exp.release();
+	res = true;
 #elif defined(__APPLE__)
 	CFMutableDictionaryRef parameters = CFDictionaryCreateMutable(
 		NULL,

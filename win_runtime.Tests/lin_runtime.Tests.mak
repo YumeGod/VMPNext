@@ -6,11 +6,14 @@ BIN_DIR       := ../bin/$(ARCH_DIR)/Release
 TMP_DIR       := ../tmp/lin/$(PROJECT)/$(ARCH_DIR)/$(PROJECT)
 PCH_DIR       := $(TMP_DIR)/$(PROJECT).gch
 DEFINES       := -D TIXML_USE_STL -D _CONSOLE
-LFLAGS        := 
-LIBS           = $(SDK_LIBS) -lpthread -L../bin -lVMProtectSDK$(ARCH_DIR) ~/curl-7.35.0-$(ARCH_DIR)/lib/libcurl.so -ldl
+LFLAGS        := -Wl,-rpath,'$$ORIGIN/../..'
+LIBS           = $(SDK_LIBS) -lpthread $(shell pkg-config --libs libcurl) -ldl
 OBJCOMP       := ../bin/$(ARCH_DIR)/Release/gtests.a
-DYLIBS        :=
-INCFLAGS      := -I ../third-party/gmock/include/ -I ../third-party/gtest/include/ -I ../third-party/gmock/ -I ../third-party/gtest/ -I ~/curl-7.35.0-$(ARCH_DIR)/include
+DYLIBS        := ../bin/libVMProtectSDK$(ARCH_DIR).so
+
+INCFLAGS      := -I ../third-party/gmock/include/ -I ../third-party/gtest/include/ -I ../third-party/gmock/ -I ../third-party/gtest/
+
+INCFLAGS      += $(shell pkg-config --cflags libcurl)
 
 include ../lin_common.mak
 include ../gnu_simple.mak

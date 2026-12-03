@@ -6,6 +6,7 @@
  * -----------------------------------------------------------------------------
  */
 
+#include <assert.h>
 #include "types.h"
 #include "itab.h"
 #include "input.h"

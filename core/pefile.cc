@@ -17,17 +17,10 @@
 #include "script.h"
 #include "pdb.h"
 
-#ifdef DEMO
-#include "win_runtime32demo.dll.inc"
-#include "win_runtime64demo.dll.inc"
-#include "win_runtime32demo.sys.inc"
-#include "win_runtime64demo.sys.inc"
-#else
 #include "win_runtime32.dll.inc"
 #include "win_runtime64.dll.inc"
 #include "win_runtime32.sys.inc"
 #include "win_runtime64.sys.inc"
-#endif
 
 #include "dotnet20_runtime32.dll.inc"
 #include "dotnet20_runtime64.dll.inc"
@@ -4390,10 +4383,8 @@ bool PEArchitecture::Prepare(CompileContext &ctx)
 	} else {
 		if (ctx.options.flags & cpResourceProtection)
 			ctx.options.flags &= ~cpResourceProtection;
-#ifdef ULTIMATE
 		if (ctx.options.file_manager)
 			ctx.options.file_manager = NULL;
-#endif
 	}
 
 	if (!BaseArchitecture::Prepare(ctx))

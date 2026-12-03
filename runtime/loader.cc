@@ -958,7 +958,6 @@ uint32_t WINAPI SetupImage()
 #endif
 	cpu_salt = peb->OSBuildNumber << 7;
 
-#ifndef DEMO
 	if (LoaderGetProcAddress(ntdll, reinterpret_cast<const char *>(FACE_WINE_GET_VERSION_NAME), true) == NULL) {
 #ifndef _WIN64
 		BOOL is_wow64 = FALSE;
@@ -1693,7 +1692,6 @@ uint32_t WINAPI SetupImage()
 		}
 #endif
 	}
-#endif
 #endif
 
 	// detect a debugger
@@ -2651,7 +2649,6 @@ uint32_t WINAPI SetupImage()
 	if (data.memory_crc_info_size()) {
 		bool is_valid_crc = true;
 
-#ifndef DEMO
 #ifdef VMP_GNU
 #elif defined(WIN_DRIVER)
 #else
@@ -2687,7 +2684,6 @@ uint32_t WINAPI SetupImage()
 					is_valid_crc = false;
 			}
 		}
-#endif
 #endif
 
 		if (data.memory_crc_info_hash() != CalcCRC(image_base + data.memory_crc_info(), data.memory_crc_info_size()))

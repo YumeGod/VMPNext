@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup Condition="'$(VmpLibffiDir)' == '' And '$(Platform)' == 'x64' And Exists('$(MSBuildThisFileDirectory)..\.deps\libffi\lib\ffi.lib')">
+    <VmpLibffiDir>$(MSBuildThisFileDirectory)..\.deps\libffi</VmpLibffiDir>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(VmpLibffiDir)' == '' And '$(Platform)' == 'Win32' And Exists('$(MSBuildThisFileDirectory)..\.deps\libffi-x86\lib\ffi.lib')">
+    <VmpLibffiDir>$(MSBuildThisFileDirectory)..\.deps\libffi-x86</VmpLibffiDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(VmpLibffiDir)' != ''">
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(VmpLibffiDir)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>VMP_EXTERNAL_LIBFFI;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <AdditionalLibraryDirectories Condition="'$(Configuration)' == 'Debug'">$(VmpLibffiDir)\debug\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories Condition="'$(Configuration)' != 'Debug'">$(VmpLibffiDir)\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+    </Link>
+  </ItemDefinitionGroup>
+</Project>

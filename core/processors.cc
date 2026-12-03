@@ -6,7 +6,9 @@
 #include "core.h"
 #include "processors.h"
 #include "lang.h"
+#ifdef _MSC_VER
 #include <intrin.h>
+#endif
 
 /**
  * AddressRange
@@ -1127,7 +1129,6 @@ void CommandBlock::Compile(MemoryManager &manager)
 		}
 	} else {
 		alignment = 0;
-#ifndef DEMO
 		ICommand *stor_command = NULL;
 		for (i = start_index_; i <= end_index_; i++) {
 			command = func->item(i);
@@ -1143,7 +1144,6 @@ void CommandBlock::Compile(MemoryManager &manager)
 				stor_command = command;
 			}
 		}
-#endif
 		for (i = start_index_; i <= end_index_; i++) {
 			command = func->item(i);
 			for (size_t j = 0; j < command->count(); j++) {

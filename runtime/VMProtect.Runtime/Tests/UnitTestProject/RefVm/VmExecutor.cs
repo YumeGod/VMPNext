@@ -4963,38 +4963,14 @@ namespace UnitTestProject.RefVm
 			    }
 			    return true;
 		    }
-		    if (declaringType == SimpleTypeHelper.TypedReferenceType)
+		    if (declaringType == SimpleTypeHelper.TypedReferenceType && mb.IsPublic && mb.IsStatic)
 		    {
-			    var name = mb.Name;
-			    var i = args.Length;
-			    if (i != 1)
+			    // The boxed argument requires the IL unbox.any instruction for TypedReference.
+			    var parameters = mb.GetParameters();
+			    if (parameters.Length > 0 && parameters[0].ParameterType == SimpleTypeHelper.TypedReferenceType)
 			    {
-				    if (i == 2)
-				    {
-					    if (name == StringDecryptor.GetString(-1550345495) /* SetTypedReference */)
-					    {
-						    TypedReference.SetTypedReference((TypedReference)args[0], args[1]);
-						    return true;
-					    }
-				    }
-			    }
-			    else
-			    {
-				    if (name == StringDecryptor.GetString(-1550345682) /* GetTargetType */)
-				    {
-					    result = TypedReference.GetTargetType((TypedReference)args[0]);
-					    return true;
-				    }
-				    if (name == StringDecryptor.GetString(-1550345534) /* TargetTypeToken */)
-				    {
-					    result = TypedReference.TargetTypeToken((TypedReference)args[0]);
-					    return true;
-				    }
-				    if (name == StringDecryptor.GetString(-1550345512) /* ToObject */)
-				    {
-					    result = TypedReference.ToObject((TypedReference)args[0]);
-					    return true;
-				    }
+			        result = DynamicFor(mb, false)(obj, args);
+			        return true;
 			    }
 		    }
 		    else if (declaringType == AssemblyType)

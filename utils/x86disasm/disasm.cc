@@ -6,6 +6,7 @@
 #include <assert.h>
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 
 #include "disasm.h"
 #include "../../third-party/libudis86/extern.h"
@@ -19,7 +20,7 @@ static void GenerateBuffer(std::vector<uint8_t> * buf)
 	size_t i;
 	buf->resize(kBufSize);
 	for (i = 0; i < kBufSize; i++)
-		(*buf)[i] = 0x10 + i;
+		(*buf)[i] = static_cast<uint8_t>(0x10 + i);
 }
 
 typedef unsigned int operand_encoding_t;
@@ -55,13 +56,7 @@ struct InsnDef {
 	}
 };
 
-struct InsnDefCompare {
-	bool operator() (const InsnDef & left, const InsnDef & right)
-	{
-		return left < right;
-	}
-};
-typedef std::set<InsnDef, InsnDefCompare> insn_set_t;
+typedef std::set<InsnDef> insn_set_t;
 
 InsnDef::InsnDef(const struct ud & u)
 	: count(0)
@@ -146,21 +141,12 @@ static const struct {
 	{"int3", "int 03"}
 };
 
-/* trim from start */
-static inline std::string &ltrim(std::string &s) {
-	s.erase(s.begin(), std::find_if(s.begin(), s.end(), std::not1(std::ptr_fun<int, int>(std::isspace))));
+static std::string &trim(std::string &s)
+{
+	const auto nonspace = [](unsigned char c) { return !std::isspace(c); };
+	s.erase(std::find_if(s.rbegin(), s.rend(), nonspace).base(), s.end());
+	s.erase(s.begin(), std::find_if(s.begin(), s.end(), nonspace));
 	return s;
-}
-
-/* trim from end */
-static inline std::string &rtrim(std::string &s) {
-	s.erase(std::find_if(s.rbegin(), s.rend(), std::not1(std::ptr_fun<int, int>(std::isspace))).base(), s.end());
-	return s;
-}
-
-/* trim from both ends */
-static inline std::string &trim(std::string &s) {
-	return ltrim(rtrim(s));
 }
 
 static const char *pfx[] = {
@@ -176,8 +162,8 @@ static std::string FixDisassembly(const std::string & disasm)
 	s = ReplaceAll(s, "o16 ", "");
 	s = ReplaceAll(s, "a16 ", "");
 	s = ReplaceAll(s, "a32 ", "");
-	for (i = 0; i < _countof(repl); i++) {
-		s2 = ReplaceAll(s, repl[i].from, repl[i].to);
+	for (const auto &replacement : repl) {
+		s2 = ReplaceAll(s, replacement.from, replacement.to);
 		if (s2 != s) {
 			s = s2;
 			break;

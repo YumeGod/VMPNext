@@ -20,9 +20,7 @@ enum ProjectOption {
 	cpStripDebugInfo		= 0x00040000,
 
 	cpLoaderCRC				= 0x10000000,
-#ifndef DEMO
 	cpUnregisteredVersion   = 0x40000000,
-#endif
 	cpEncryptBytecode       = 0x80000000,
 	cpVirtualFiles			= 0x08000000,
 	cpInternalMemoryProtection = 0x04000000,
@@ -84,7 +82,6 @@ private:
 	RSA &operator =(const RSA &);
 };
 
-#ifdef ULTIMATE
 class LicensingManager;
 
 struct LicenseInfo {
@@ -310,7 +307,6 @@ private:
 	FileManager &operator =(const FileManager &);
 };
 
-#endif
 
 class WatermarkManager;
 class IniFile;
@@ -374,64 +370,21 @@ private:
 	Core *owner_;
 };
 
+// Values stored in the user-data byte of existing VMProtect licenses.
 enum VMProtectProductId
 {
-	VPI_NOT_SPECIFIED,		//0 legacy
-	VPI_LITE_WIN_PERSONAL,	//1 VMProtect Lite for Windows (Personal License)
-	VPI_LITE_WIN_COMPANY,	//2 VMProtect Lite for Windows (Company License)
-	VPI_PROF_WIN_PERSONAL,	//3 VMProtect Professional for Windows (Personal License)
-	VPI_PROF_WIN_COMPANY,	//4 VMProtect Professional for Windows (Company License)
-	VPI_ULTM_WIN_PERSONAL,	//5 VMProtect Ultimate for Windows (Personal License)
-	VPI_ULTM_WIN_COMPANY,	//6 VMProtect Ultimate for Windows (Company License)
-	VPI_LITE_OSX_PERSONAL,	//7 VMProtect Lite for Mac OS X (Personal License)
-	VPI_LITE_OSX_COMPANY,	//8 VMProtect Lite for Mac OS X (Company License)
-	VPI_PROF_OSX_PERSONAL,	//9 VMProtect Professional for Mac OS X (Personal License)
-	VPI_PROF_OSX_COMPANY,	//10 VMProtect Professional for Mac OS X (Company License)
-	VPI_ULTM_OSX_PERSONAL,	//11 VMProtect Ultimate for Mac OS X (Personal License)
-	VPI_ULTM_OSX_COMPANY,	//12 VMProtect Ultimate for Mac OS X (Company License)
-	VPI_WLM_PERSONAL,		//13 VMProtect Web License Manager (Personal License)
-	VPI_WLM_COMPANY,		//14 VMProtect Web License Manager (Company License)
-	VPI_YEAR_PESONAL,		//15 Yearly Subscription Plan (Personal License)
-	VPI_YEAR_COMPANY,		//16 Yearly Subscription Plan (Company License)
-	VPI_SENS_WIN_PERSONAL,	//17 VMProtect SE for Windows (Personal License)
-	VPI_SENS_WIN_COMPANY,	//18 VMProtect SE for Windows (Company License)
-	VPI_LITE_LIN_PERSONAL,	//19 VMProtect Lite for Linux (Personal License)
-	VPI_LITE_LIN_COMPANY,	//20 VMProtect Lite for Linux (Company License)
-	VPI_PROF_LIN_PERSONAL,	//21 VMProtect Professional for Linux (Personal License)
-	VPI_PROF_LIN_COMPANY,	//22 VMProtect Professional for Linux (Company License)
-	VPI_ULTM_LIN_PERSONAL,	//23 VMProtect Ultimate for Linux (Personal License)
-	VPI_ULTM_LIN_COMPANY,	//24 VMProtect Ultimate for Linux (Company License)
+	VPI_NOT_SPECIFIED = 0,
 #ifdef __unix__
-	VPI_LITE_PERSONAL = VPI_LITE_LIN_PERSONAL,
-	VPI_LITE_COMPANY = VPI_LITE_LIN_COMPANY,
-	VPI_PROF_PERSONAL = VPI_PROF_LIN_PERSONAL,
-	VPI_PROF_COMPANY = VPI_PROF_LIN_COMPANY,
-	VPI_ULTM_PERSONAL = VPI_ULTM_LIN_PERSONAL,
-	VPI_ULTM_COMPANY = VPI_ULTM_LIN_COMPANY,
+	VPI_ULTM_PERSONAL = 23,
+	VPI_ULTM_COMPANY = 24
 #elif defined(__APPLE__)
-	VPI_LITE_PERSONAL = VPI_LITE_OSX_PERSONAL,
-	VPI_LITE_COMPANY = VPI_LITE_OSX_COMPANY,
-	VPI_PROF_PERSONAL = VPI_PROF_OSX_PERSONAL,
-	VPI_PROF_COMPANY = VPI_PROF_OSX_COMPANY,
-	VPI_ULTM_PERSONAL = VPI_ULTM_OSX_PERSONAL,
-	VPI_ULTM_COMPANY = VPI_ULTM_OSX_COMPANY,
+	VPI_ULTM_PERSONAL = 11,
+	VPI_ULTM_COMPANY = 12
 #else
-	VPI_LITE_PERSONAL = VPI_LITE_WIN_PERSONAL,
-	VPI_LITE_COMPANY = VPI_LITE_WIN_COMPANY,
-	VPI_PROF_PERSONAL = VPI_PROF_WIN_PERSONAL,
-	VPI_PROF_COMPANY = VPI_PROF_WIN_COMPANY,
-	VPI_ULTM_PERSONAL = VPI_ULTM_WIN_PERSONAL,
-	VPI_ULTM_COMPANY = VPI_ULTM_WIN_COMPANY,
+	VPI_ULTM_PERSONAL = 5,
+	VPI_ULTM_COMPANY = 6
 #endif
 };
-
-#if defined(ULTIMATE)
-#define EDITION "Ultimate"
-#elif defined(LITE)
-#define EDITION "Lite"
-#else
-#define EDITION "Professional"
-#endif
 
 #define STR_HELPER(x) #x
 #define STR(x) STR_HELPER(x)
@@ -505,11 +458,7 @@ class Core : public IObject
 public:
 	explicit Core(ILog *log = NULL);
 	virtual ~Core();
-#ifdef ULTIMATE
 	bool Open(const std::string &file_name, const std::string &user_project_file_name = "", const std::string &user_licensing_params_file_name = "");
-#else
-	bool Open(const std::string &file_name, const std::string &user_project_file_name = "");
-#endif
 	bool Save();
 	bool SaveAs(const std::string &file_name);
 	void Close();
@@ -531,7 +480,6 @@ public:
 	void set_output_file_name(const std::string &output_file_name);
 	std::string message(size_t type) const { return messages_[type]; }
 	void set_message(size_t type, const std::string &message);
-#ifdef ULTIMATE
 	std::string hwid() const { return hwid_; }
 	void set_hwid(const std::string &hwid);
 	LicensingManager *licensing_manager() const { return licensing_manager_; }
@@ -541,7 +489,6 @@ public:
 	std::string activation_server() const { return licensing_manager_->activation_server(); }
 	void set_activation_server(const std::string &activation_server);
 	std::string default_license_data_file_name() const;
-#endif
 	std::string project_path() const;
 	void Notify(MessageType type, IObject *sender, const std::string &message = "");
 	std::string absolute_output_file_name() const;
@@ -550,7 +497,7 @@ public:
 	ProjectTemplateManager *template_manager() const { return template_manager_; }
 	Script *script() const { return script_; }
 	static const char *copyright() { return "Copyright 2003-2021 VMProtect Software"; }
-	static const char *edition() { return "VMProtect " EDITION; }
+	static const char *edition() { return "VMProtect Ultimate"; }
 	static const char *version();
 	static const char *build();
 	static bool check_license_edition(const VMProtectSerialNumberData &lic);
@@ -583,12 +530,10 @@ private:
 	WatermarkManager *watermark_manager_;
 	Script *script_;
 	IArchitecture *output_architecture_;
-#ifdef ULTIMATE
 	std::string hwid_;
 	std::string license_data_file_name_;
 	LicensingManager *licensing_manager_;
 	FileManager *file_manager_;
-#endif
 
 	// no copy ctr or assignment op
 	Core(const Core &);

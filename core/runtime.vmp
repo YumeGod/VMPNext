@@ -77,7 +77,7 @@
 end
 
 function OnAfterCompilation()
-	local array_name = string.gsub(string.gsub(vmprotect.extractFileName(core:outputFileName()), "%.", "_"), "demo", "")
+	local array_name = string.gsub(vmprotect.extractFileName(core:outputFileName()), "%.", "_")
 
 	local lines = {}
 	table.insert(lines, string.format('const uint8_t %s_code[] = {', array_name))

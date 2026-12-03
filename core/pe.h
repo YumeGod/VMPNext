@@ -633,6 +633,8 @@ typedef struct _UNWIND_INFO
 	#define UNW_FLAG_NHANDLER  0
 	#define UNW_FLAG_EHANDLER  1
 	#define UNW_FLAG_UHANDLER  2
+#endif
+#ifndef UNW_FLAG_CHAININFO
 	#define UNW_FLAG_CHAININFO 4
 #endif
 

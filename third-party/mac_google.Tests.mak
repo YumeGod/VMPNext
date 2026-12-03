@@ -14,11 +14,13 @@ OBJECTS       := $(addprefix $(TMP_DIR)/, $(SOURCES:.cc=.o))
 include ../mac_common.mak
 
 clean: 
-	-$(DEL_FILE) $(abspath $(OBJECTS))
+	-$(DEL_FILE) $(abspath $(OBJECTS)) $(addsuffix .d,$(abspath $(OBJECTS)))
 	-$(DEL_FILE) $(BIN_TARGET)
 
-$(TMP_DIR)/%.o: %.cc $(TMP_DIR)/%/../.sentinel
-	$(CXX) -c $(CXXFLAGS) $(INCFLAGS) -o $(abspath $@) $(abspath $<)
+$(TMP_DIR)/%.o: %.cc $(TMP_DIR)/%/../.sentinel $(filter-out %.d,$(MAKEFILE_LIST))
+	$(CXX) $(DEPFLAGS) -c $(CXXFLAGS) $(INCFLAGS) -o $(abspath $@) $(abspath $<)
 
 $(BIN_TARGET): $(OBJECTS) $(BIN_DIR)/.sentinel $(OBJCOMP)
 	libtool $(SLIBFLAGS) -o $(BIN_TARGET) $(abspath $(OBJECTS)) $(OBJCOMP)
+
+-include $(addsuffix .d,$(OBJECTS))

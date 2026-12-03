@@ -292,8 +292,6 @@ int main(int argc, char **argv)
 	/* Set up heap verifying. */
 	_CrtSetDbgFlag(
 		_CrtSetDbgFlag( _CRTDBG_REPORT_FLAG ) | _CRTDBG_LEAK_CHECK_DF);
-#elif MACOSX
-    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
 #endif
 	std::cout << "Unit test application #1\n";
 	testing::InitGoogleTest(&argc, argv);
@@ -301,9 +299,5 @@ int main(int argc, char **argv)
 	remove("test.bin");
 	remove("test1.bin");
 	remove("test2.bin");
-    
-#ifdef MACOSX
-    [pool release];
-#endif
 	return rc;
 }

@@ -10,16 +10,14 @@
 #include "../core/packer.h"
 #include "../third-party/lzma/LzmaDecode.h"
 
-#ifdef DEMO
- #include "../core/win_runtime32demo.dll.inc"
- #include "../core/win_runtime64demo.dll.inc"
-#else
  #include "../core/win_runtime32.dll.inc"
  #include "../core/win_runtime64.dll.inc"
-#endif
 
 #ifdef VMP_GNU
  #include <stdlib.h>
+ #ifdef __unix__
+  #include <sys/wait.h>
+ #endif
 #endif
 
 TEST(PEFileTest, OpenEXE)
@@ -419,7 +417,6 @@ TEST(PEFileTest, CalcCheckSum)
 	EXPECT_EQ(sum, 0x0000b8c9ul);
 }
 
-#ifndef DEMO
 #ifndef __APPLE__
 static bool execFile(const std::string &fileName, DWORD &exitCode)
 {
@@ -524,6 +521,15 @@ TEST(PEFileTest, SEH_x32)
 	options.section_name = ".vmp";
 	ASSERT_TRUE(f->Compile(options));
 	delete f;
+#ifdef __unix__
+	const int wine_status = system("command -v wine >/dev/null 2>&1");
+	ASSERT_NE(wine_status, -1);
+	ASSERT_TRUE(WIFEXITED(wine_status));
+	if (WEXITSTATUS(wine_status) != 0) {
+		std::cout << "[  SKIPPED ] Windows fixture execution requires Wine. PE compilation passed.\n";
+		return;
+	}
+#endif
 	DWORD ret;
 	ASSERT_TRUE(execFile(file_name, ret));
 	ASSERT_EQ(ret, 0u);
@@ -549,5 +555,4 @@ TEST(PEFileTest, SEH_x64)
 	ASSERT_TRUE(execFile(file_name, ret));
 	ASSERT_EQ(ret, 0u);
 }
-#endif
 #endif

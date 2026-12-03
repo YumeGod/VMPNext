@@ -72,15 +72,7 @@ inline uint64_t _rotr64(uint64_t value, int shift)
 	return (value >> shift) | (value << (sizeof(value) * 8 - shift));
 }
 
-inline uint64_t __rdtsc()
-{
-	uint32_t hi, lo;
-	__asm__ __volatile__ ("rdtsc" 
-							: "=a"(lo), "=d"(hi)
-							);
-	return static_cast<uint64_t>(lo) | static_cast<uint64_t>(hi) << 32;
-}
-
+#define __rdtsc() __builtin_ia32_rdtsc()
 
 inline void __cpuid(int regs[4], uint32_t value)
 {

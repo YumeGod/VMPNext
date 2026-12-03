@@ -368,7 +368,6 @@ TEST(MacFileTest, Compile_x64)
 }
 
 #ifdef __APPLE__
-#ifndef DEMO
 static bool execFile(const std::string &fileName, DWORD &exitCode)
 {
 	exitCode = 0xFFFFFFF;
@@ -458,5 +457,4 @@ TEST(MacFileTest, EXC_x64)
 	ASSERT_TRUE(execFile(file_name, ret));
 	ASSERT_EQ(ret, 0u);
 }
-#endif
 #endif

@@ -681,10 +681,8 @@ private:
 	uint32_t strings_size_;
 	ILCommand *trial_hwid_entry_;
 	uint32_t trial_hwid_size_;
-#ifdef ULTIMATE
 	ILCommand *license_data_entry_;
 	uint32_t license_data_size_;
-#endif
 };
 
 class ILRuntimeCRCTable : public ILFunction

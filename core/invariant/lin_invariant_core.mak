@@ -2,42 +2,7 @@ SOURCES := \
  $(addprefix ../../third-party/tinyxml/, \
     tinyxml.cpp \
     tinyxmlparser.cpp \
-    tinyxmlerr.cpp) \
- $(addprefix ../../third-party/scintilla/, \
-    XPM.cxx \
-    WordList.cxx \
-    ViewStyle.cxx \
-    UniConversion.cxx \
-    StyleContext.cxx \
-    Style.cxx \
-    Selection.cxx \
-    ScintillaBase.cxx \
-    RunStyles.cxx \
-    RESearch.cxx \
-    PropSetSimple.cxx \
-    PositionCache.cxx \
-    PerLine.cxx \
-    LineMarker.cxx \
-    LexerSimple.cxx \
-    LexerModule.cxx \
-    LexerBase.cxx \
-    LexLua.cxx \
-    KeyMap.cxx \
-    Indicator.cxx \
-    ExternalLexer.cxx \
-    Editor.cxx \
-    Document.cxx \
-    Decoration.cxx \
-    ContractionState.cxx \
-    CharacterSet.cxx \
-    CharClassify.cxx \
-    CellBuffer.cxx \
-    Catalogue.cxx \
-    CaseFolder.cxx \
-    CaseConvert.cxx \
-    CallTip.cxx \
-    AutoComplete.cxx \
-    Accessor.cxx)
+    tinyxmlerr.cpp)
 
 SOURCES_C := \
  $(addprefix ../../third-party/demangle/, \
@@ -86,7 +51,7 @@ PROJECT       := invariant_core
 TARGET        := $(PROJECT).a
 BIN_DIR       := ../../bin/$(ARCH_DIR)
 TMP_DIR       := ../../tmp/lin/$(PROJECT)/$(ARCH_DIR)/ICORE
-DEFINES       := -DSCI_NAMESPACE -DTIXML_USE_STL -DSPV_LIBRARY -DSCI_LEXER -DSPV_LIBRARY -D_7ZIP_ST -DLUA_USE_MKSTEMP -DFFI_BUILDING -DLUA_USE_POSIX
+DEFINES       := -DTIXML_USE_STL -D_7ZIP_ST -DLUA_USE_MKSTEMP -DFFI_BUILDING -DLUA_USE_POSIX
 CFLAGS        := -Wno-deprecated-declarations
 LFLAGS        :=
 LIBS          :=
@@ -104,21 +69,26 @@ PCH_DIR              := $(TMP_DIR_CORE_INVAR)
 
 PCH_C                := $(TMP_DIR_CORE_INVAR_C)/precompiled_c.h.gch
 
-$(PCH_C): precompiled_c.h $(TMP_DIR_CORE_INVAR_C)/.sentinel
-	$(CC) $(CFLAGS) $(INCFLAGS) -x c-header precompiled_c.c -o $(PCH_C)
-
 include ../../lin_common.mak
 
+$(PCH_C): precompiled_c.c precompiled_c.h $(filter-out %.d,$(MAKEFILE_LIST)) $(TMP_DIR_CORE_INVAR_C)/.sentinel
+	$(CC) $(DEPFLAGS) $(CFLAGS) $(INCFLAGS) -x c-header -c precompiled_c.c -o $(PCH_C)
+
 clean: 
-	-$(DEL_FILE) $(abspath $(OBJECTS))
-	-$(DEL_FILE) $(PCH_CPP) $(PCH_C)
+	-$(DEL_FILE) $(abspath $(OBJECTS)) $(addsuffix .d,$(abspath $(OBJECTS)))
+	-$(DEL_FILE) $(PCH_CPP) $(PCH_CPP).d $(PCH_C) $(PCH_C).d
 	-$(DEL_FILE) $(BIN_TARGET)
 
 $(TMP_DIR_CORE_INVAR)/%.o: % $(PCH_CPP) $(TMP_DIR_CORE_INVAR)/%/../.sentinel
-	$(CXX) -c -include-pch $(PCH_CPP) $(CXXFLAGS) $(INCFLAGS) -o $(abspath $@) $(abspath $<)
+	$(CXX) $(DEPFLAGS) -c -include-pch $(PCH_CPP) $(CXXFLAGS) $(INCFLAGS) -o $(abspath $@) $(abspath $<)
 
 $(TMP_DIR_CORE_INVAR_C)/%.o: % $(PCH_C) $(TMP_DIR_CORE_INVAR_C)/%/../.sentinel
-	$(CC) -c -include-pch $(PCH_C) $(CFLAGS) $(INCFLAGS) -o $(abspath $@) $(abspath $<)
+	$(CC) $(DEPFLAGS) -c -include-pch $(PCH_C) $(CFLAGS) $(INCFLAGS) -o $(abspath $@) $(abspath $<)
 
-$(BIN_TARGET): $(OBJECTS) $(BIN_DIR)/.sentinel $(OBJCOMP)
+$(BIN_TARGET): $(OBJECTS) $(BIN_DIR)/.sentinel $(OBJCOMP) $(filter-out %.d,$(MAKEFILE_LIST))
+	$(DEL_FILE) $(BIN_TARGET)
 	ar $(SLIBFLAGS) $(BIN_TARGET) $(abspath $(OBJECTS)) $(OBJCOMP)
+
+-include $(PCH_C).d
+
+-include $(addsuffix .d,$(OBJECTS))

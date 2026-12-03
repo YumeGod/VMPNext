@@ -1,9 +1,6 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
-    <Filter Include="scintilla">
-      <UniqueIdentifier>{737cec8d-3da4-473a-8e06-51f9575fa674}</UniqueIdentifier>
-    </Filter>
     <Filter Include="xml">
       <UniqueIdentifier>{fe31d7ba-5fee-4a5c-8723-68e453682ddb}</UniqueIdentifier>
     </Filter>
@@ -18,132 +15,6 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="..\third-party\scintilla\Accessor.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\AutoComplete.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\CallTip.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\CaseConvert.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\CaseFolder.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\Catalogue.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\CellBuffer.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\CharacterSet.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\CharClassify.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\ContractionState.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\Decoration.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\Document.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\Editor.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\ExternalLexer.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\FontQuality.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\ILexer.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\Indicator.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\KeyMap.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\LexAccessor.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\LexerBase.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\LexerModule.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\LexerSimple.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\LineMarker.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\Partitioning.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\PerLine.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\Platform.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\PositionCache.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\PropSetSimple.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\RESearch.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\RunStyles.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\SciLexer.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\Scintilla.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\ScintillaBase.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\Selection.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\SplitVector.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\Style.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\StyleContext.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\UnicodeFromUTF8.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\UniConversion.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\ViewStyle.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\WordList.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
-    <ClInclude Include="..\third-party\scintilla\XPM.h">
-      <Filter>scintilla</Filter>
-    </ClInclude>
     <ClInclude Include="..\third-party\tinyxml\tinystr.h">
       <Filter>xml</Filter>
     </ClInclude>
@@ -251,108 +122,6 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\core\invariant\precompiled.cc" />
-    <ClCompile Include="..\third-party\scintilla\Accessor.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\AutoComplete.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\CallTip.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\CaseConvert.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\CaseFolder.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\Catalogue.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\CellBuffer.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\CharacterSet.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\CharClassify.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\ContractionState.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\Decoration.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\Document.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\Editor.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\ExternalLexer.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\Indicator.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\KeyMap.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\LexerBase.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\LexerModule.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\LexerSimple.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\LexLua.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\LineMarker.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\PerLine.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\PositionCache.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\PropSetSimple.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\RESearch.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\RunStyles.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\ScintillaBase.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\Selection.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\Style.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\StyleContext.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\UniConversion.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\ViewStyle.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\WordList.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
-    <ClCompile Include="..\third-party\scintilla\XPM.cxx">
-      <Filter>scintilla</Filter>
-    </ClCompile>
     <ClCompile Include="..\third-party\tinyxml\tinystr.cpp">
       <Filter>xml</Filter>
     </ClCompile>
@@ -486,10 +255,5 @@
     <ClCompile Include="..\third-party\tinyxml\tinyxmlerr.cpp">
       <Filter>xml</Filter>
     </ClCompile>
-  </ItemGroup>
-  <ItemGroup>
-    <None Include="..\third-party\scintilla\SciTE.properties">
-      <Filter>scintilla</Filter>
-    </None>
   </ItemGroup>
 </Project>

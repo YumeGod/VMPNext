@@ -6,10 +6,10 @@ BIN_DIR       := ../bin/$(ARCH_DIR)/Release
 TMP_DIR       := ../tmp/mac/$(PROJECT)/$(ARCH_DIR)/$(PROJECT)
 PCH_DIR       := $(TMP_DIR)/$(PROJECT).gch
 DEFINES       := -D TIXML_USE_STL -D _CONSOLE
-LFLAGS        := 
+LFLAGS        := -Wl,-rpath,@loader_path/../..
 LIBS           = $(SDK_LIBS)  -framework DiskArbitration
 OBJCOMP       := ../bin/$(ARCH_DIR)/Release/gtests.a
-DYLIBS        := ../bin/libVMProtectSDK.dylib
+DYLIBS        := ../bin/libVMProtectSDK$(ARCH_DIR).dylib
 INCFLAGS      := -I ../third-party/gmock/include/ -I ../third-party/gtest/include/ -I ../third-party/gmock/ -I ../third-party/gtest/
 
 include ../mac_common.mak

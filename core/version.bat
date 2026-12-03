@@ -2,7 +2,6 @@
 echo version.bat: generating build number...
 
 SET version_h=%1core\version.h
-SET info_plist=%1app\vmprotect_gui.app\Contents\Info.plist
 
 SET major=1
 SET minor=0
@@ -47,71 +46,3 @@ if "%major%.%minor%.%patch%.%build%" neq "%has_major%.%has_minor%.%has_patch%.%h
 ) else (
  ECHO  version.bat: build number at %version_h% = %major%.%minor%.%patch%.%build% is up to date
 )
-
-ECHO ^<?xml version="1.0" encoding="UTF-8"?^> > %info_plist%
-ECHO ^<^!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"^> >> %info_plist%
-ECHO ^<plist version="1.0"^> >> %info_plist%
-ECHO ^<dict^> >> %info_plist%
-ECHO ^<key^>CFBundleDevelopmentRegion^</key^> >> %info_plist%
-ECHO ^<string^>en^</string^> >> %info_plist%
-ECHO ^<key^>CFBundleExecutable^</key^> >> %info_plist%
-ECHO ^<string^>vmprotect_gui^</string^> >> %info_plist%
-ECHO ^<key^>CFBundleIconFile^</key^> >> %info_plist%
-ECHO ^<string^>logo.icns^</string^> >> %info_plist%
-ECHO ^<key^>CFBundleIdentifier^</key^> >> %info_plist%
-ECHO ^<string^>com.vmpsoft.vmprotect^</string^> >> %info_plist%
-ECHO ^<key^>CFBundleInfoDictionaryVersion^</key^> >> %info_plist%
-ECHO ^<string^>6.0^</string^> >> %info_plist%
-ECHO ^<key^>CFBundleName^</key^> >> %info_plist%
-ECHO ^<string^>VMProtect^</string^> >> %info_plist%
-ECHO ^<key^>CFBundlePackageType^</key^> >> %info_plist%
-ECHO ^<string^>APPL^</string^> >> %info_plist%
-ECHO ^<key^>CFBundleShortVersionString^</key^> >> %info_plist%
-ECHO ^<string^>%major%.%minor%.%patch%^</string^> >> %info_plist%
-ECHO ^<key^>CFBundleVersion^</key^> >> %info_plist%
-ECHO ^<string^>%build%^</string^> >> %info_plist%
-ECHO ^<key^>CFBundleSignature^</key^> >> %info_plist%
-ECHO ^<string^>vmpg^</string^> >> %info_plist%
-ECHO ^<key^>LSMinimumSystemVersion^</key^> >> %info_plist%
-ECHO ^<string^>10.7.0^</string^> >> %info_plist%
-ECHO ^<key^>CFBundleDocumentTypes^</key^> >> %info_plist%
-ECHO ^<array^> >> %info_plist%
-ECHO ^<dict^> >> %info_plist%
-ECHO ^<key^>LSItemContentTypes^</key^> >> %info_plist%
-ECHO ^<array^> >> %info_plist%
-ECHO ^<string^>public.executable^</string^> >> %info_plist%
-ECHO ^<string^>com.microsoft.windows-executable^</string^> >> %info_plist%
-ECHO ^<string^>com.microsoft.windows-dynamic-link-library^</string^> >> %info_plist%
-ECHO ^</array^> >> %info_plist%
-ECHO ^<key^>CFBundleTypeRole^</key^> >> %info_plist%
-ECHO ^<string^>Editor^</string^> >> %info_plist%
-ECHO ^</dict^> >> %info_plist%
-ECHO ^<dict^> >> %info_plist%
-ECHO ^<key^>LSItemContentTypes^</key^> >> %info_plist%
-ECHO ^<array^> >> %info_plist%
-ECHO ^<string^>com.vmpsoft.vmprotect.vmp^</string^> >> %info_plist%
-ECHO ^</array^> >> %info_plist%
-ECHO ^<key^>CFBundleTypeRole^</key^> >> %info_plist%
-ECHO ^<string^>Editor^</string^> >> %info_plist%
-ECHO ^<key^>LSHandlerRank^</key^> >> %info_plist%
-ECHO ^<string^>Owner^</string^> >> %info_plist%
-ECHO ^</dict^> >> %info_plist%
-ECHO ^</array^> >> %info_plist%
-ECHO ^<key^>UTExportedTypeDeclarations^</key^> >> %info_plist%
-ECHO ^<array^> >> %info_plist%
-ECHO ^<dict^> >> %info_plist%
-ECHO ^<key^>UTTypeConformsTo^</key^> >> %info_plist%
-ECHO ^<array^> >> %info_plist%
-ECHO ^<string^>public.xml^</string^> >> %info_plist%
-ECHO ^</array^> >> %info_plist%
-ECHO ^<key^>UTTypeIdentifier^</key^> >> %info_plist%
-ECHO ^<string^>com.vmpsoft.vmprotect.vmp^</string^> >> %info_plist%
-ECHO ^<key^>UTTypeTagSpecification^</key^> >> %info_plist%
-ECHO ^<dict^> >> %info_plist%
-ECHO ^<key^>public.filename-extension^</key^> >> %info_plist%
-ECHO ^<string^>vmp^</string^> >> %info_plist%
-ECHO ^</dict^> >> %info_plist%
-ECHO ^</dict^> >> %info_plist%
-ECHO ^</array^> >> %info_plist%
-ECHO ^</dict^> >> %info_plist%
-ECHO ^</plist^> >> %info_plist%

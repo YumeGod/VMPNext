@@ -305,58 +305,44 @@ TEST(HardwareIDTests, GetCurrentHWID)
 
 TEST(HardwareIDTests, Compare)
 {
-	uint32_t cur[100], test[100];
 	HardwareID hardware_id;
-	size_t size = 0;
-	ASSERT_NO_THROW(size = hardware_id.Copy(reinterpret_cast<uint8_t *>(cur), sizeof(cur)) / sizeof(uint32_t));
-	ASSERT_GT(size, 1u);
+	uint32_t blocks[100];
+	const size_t count = hardware_id.Copy(blocks, sizeof(blocks)) / sizeof(blocks[0]);
 
-	// change one id
-	for (size_t i = 0; i < size; i++) {
-		test[i] = cur[i];
-		switch (test[i] & 3) {
-			case 3:	
-				test[i] ^= 4;
-				break;
+	// A machine can expose several IDs per type or lack a disk or network ID.
+	std::vector<uint32_t> representatives;
+	unsigned available = 0;
+	for (size_t i = 0; i < count; ++i) {
+		const unsigned bit = 1u << (blocks[i] & 3);
+		if (!(available & bit)) {
+			representatives.push_back(blocks[i]);
+			available |= bit;
 		}
 	}
-	EXPECT_TRUE(hardware_id.IsCorrect(reinterpret_cast<uint8_t *>(test), size * sizeof(uint32_t)));
+	ASSERT_NE(available & 1u, 0u); // The CPU is mandatory.
 
-	// change two ids
-	for (size_t i = 0; i < size; i++) {
-		test[i] = cur[i];
-		switch (test[i] & 3) {
-			case 2:	
-			case 3:	
-				test[i] ^= 4;
-				break;
+	for (unsigned mask = 0; mask < 16; ++mask) {
+		std::vector<uint32_t> candidate;
+		for (size_t i = 0; i < representatives.size(); ++i) {
+			if (mask & (1u << (representatives[i] & 3)))
+				candidate.push_back(representatives[i]);
 		}
+		const bool complete = candidate.size() == representatives.size();
+		const bool expected = (mask & 1u) && (complete || candidate.size() >= 3);
+		EXPECT_EQ(expected, hardware_id.IsCorrect(reinterpret_cast<uint8_t *>(candidate.data()),
+			candidate.size() * sizeof(uint32_t))) << "available types " << available << ", selected " << mask;
 	}
-	EXPECT_FALSE(hardware_id.IsCorrect(reinterpret_cast<uint8_t *>(test), size * sizeof(uint32_t)));
 
-	// change three ids
-	for (size_t i = 0; i < size; i++) {
-		test[i] = cur[i];
-		switch (test[i] & 3) {
-			case 1:	
-			case 2:	
-			case 3:	
-				test[i] ^= 4;
-				break;
-		}
+	// Keep every optional ID and replace the CPU value with an unreported CPU ID.
+	uint32_t forged_cpu = 0;
+	while (std::find(blocks, blocks + count, forged_cpu) != blocks + count)
+		forged_cpu += 4;
+	for (size_t i = 0; i < representatives.size(); ++i) {
+		if ((representatives[i] & 3) == 0)
+			representatives[i] = forged_cpu;
 	}
-	EXPECT_FALSE(hardware_id.IsCorrect(reinterpret_cast<uint8_t *>(test), size * sizeof(uint32_t)));
-
-	// change cpu`s id
-	for (size_t i = 0; i < size; i++) {
-		test[i] = cur[i];
-		switch (test[i] & 3) {
-			case 0:	
-				test[i] ^= 4;
-				break;
-		}
-	}
-	EXPECT_FALSE(hardware_id.IsCorrect(reinterpret_cast<uint8_t *>(test), size * sizeof(uint32_t)));
+	EXPECT_FALSE(hardware_id.IsCorrect(reinterpret_cast<uint8_t *>(representatives.data()),
+		representatives.size() * sizeof(uint32_t)));
 }
 
 #ifndef VMP_GNU

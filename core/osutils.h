@@ -49,7 +49,12 @@ namespace os
 {
 unicode_string FromUTF8(const std::string &src);
 std::string ToUTF8(const unicode_string &src);
-#ifndef VMP_GNU
+#ifdef VMP_GNU
+template <size_t size> std::string ToUTF8(const unsigned short (&value)[size])
+{
+	return ToUTF8(unicode_string(value, std::find(value, value + size, 0)));
+}
+#else
 std::string ToOEM(const unicode_string &src);
 unicode_string FromACP(const std::string &src);
 bool ValidateUTF8(const std::string &src);

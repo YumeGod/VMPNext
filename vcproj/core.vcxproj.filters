@@ -86,9 +86,6 @@
     <ClInclude Include="..\core\osutils.h">
       <Filter>src</Filter>
     </ClInclude>
-    <ClInclude Include="..\core\resources.h">
-      <Filter>src</Filter>
-    </ClInclude>
     <ClInclude Include="..\core\packer.h">
       <Filter>src</Filter>
     </ClInclude>

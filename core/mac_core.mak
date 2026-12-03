@@ -23,9 +23,9 @@ SOURCES := \
 
 PROJECT       := core
 TARGET        := $(PROJECT).a
-BIN_DIR       := ../bin/$(ARCH_DIR)/$(CFG_DIR)
-TMP_DIR       := ../tmp/mac/$(PROJECT)/$(ARCH_DIR)/$(CFG_DIR)/$(PROJECT)
-DEFINES       := $(CONFIG) -DTIXML_USE_STL -DSPV_LIBRARY -DFFI_BUILDING
+BIN_DIR       := ../bin/$(ARCH_DIR)/Release
+TMP_DIR       := ../tmp/mac/$(PROJECT)/$(ARCH_DIR)/Release/$(PROJECT)
+DEFINES       := -DTIXML_USE_STL
 LFLAGS        :=
 LIBS          :=
 OBJCOMP       :=
@@ -34,15 +34,18 @@ OBJECTS       := $(addsuffix .o, $(addprefix $(TMP_DIR)/, $(SOURCES)))
 
 PCH_DIR       := $(TMP_DIR)
 
+INCFLAGS      += $(shell pkg-config --cflags libffi)
+
 include ../mac_common.mak
 
 clean: 
-	-$(DEL_FILE) $(abspath $(OBJECTS))
-	-$(DEL_FILE) $(PCH_CPP)
+	-$(DEL_FILE) $(abspath $(OBJECTS)) $(addsuffix .d,$(abspath $(OBJECTS)))
+	-$(DEL_FILE) $(PCH_CPP) $(PCH_CPP).d
 	-$(DEL_FILE) $(BIN_TARGET)
 
 $(TMP_DIR)/%.o: % $(PCH_CPP) $(TMP_DIR)/%/../.sentinel
-	$(CXX) -c -include-pch $(PCH_CPP) $(CXXFLAGS) $(INCFLAGS) -o $(abspath $@) $(abspath $<)
+	$(CXX) $(DEPFLAGS) -c -include-pch $(PCH_CPP) $(CXXFLAGS) $(INCFLAGS) -o $(abspath $@) $(abspath $<)
 
 $(BIN_TARGET): $(OBJECTS) $(BIN_DIR)/.sentinel $(LIBS) $(OBJCOMP)
 	libtool $(SLIBFLAGS) -o $(BIN_TARGET) $(abspath $(OBJECTS)) $(OBJCOMP)
+-include $(addsuffix .d,$(OBJECTS))

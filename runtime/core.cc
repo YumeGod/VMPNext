@@ -241,7 +241,6 @@ bool WINAPI ExportedIsValidImageCRC()
 		}
 	}
 
-#ifndef DEMO
 #ifdef VMP_GNU
 #elif defined(WIN_DRIVER)
 #else
@@ -255,7 +254,6 @@ bool WINAPI ExportedIsValidImageCRC()
 		if (NT_SUCCESS(status) && memory_info.AllocationBase == image_base)
 			res = false;
 	}
-#endif
 #endif
 
 	return res;
@@ -481,7 +479,6 @@ bool WINAPI ExportedIsDebuggerPresent(bool check_kernel_mode)
 	uint32_t sc_query_information_process = 0;
 
 	if (ntdll) {
-#ifndef DEMO
 		if (InternalGetProcAddress(ntdll, VMProtectDecryptStringA("wine_get_version")) == NULL) {
 #ifndef _WIN64
 			BOOL is_wow64 = FALSE;
@@ -753,7 +750,6 @@ bool WINAPI ExportedIsDebuggerPresent(bool check_kernel_mode)
 			}
 #endif
 		}
-#endif
 	}
 
 #ifdef _WIN64

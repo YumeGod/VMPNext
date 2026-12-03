@@ -31,13 +31,13 @@ void __cdecl operator delete[](void *p);
 #include <ifaddrs.h>
 #include <sys/types.h>
 #include <sys/mman.h>
-#include <sys/sysctl.h>
 #include <sys/socket.h>
 #include <sys/param.h>
 #include <sys/mount.h>
 #include <sys/ptrace.h>
 
 #ifdef __APPLE__
+#include <sys/sysctl.h>
 #include <net/if_dl.h>
 #include <net/if_types.h>
 #include <sys/syslimits.h>

@@ -1270,12 +1270,10 @@ int ILCommand::GetStackLevel(size_t *pop_ref) const
 ILVMCommand *ILCommand::AddVMCommand(const CompileContext &ctx, ILCommandType command_type, uint64_t value, uint32_t options, TokenReference *token_reference, ILCommand *to_command)
 {
 	ILVMCommand *vm_command = NULL;
-#ifdef ULTIMATE
 	if ((owner()->compilation_options() & coLockToKey) && command_type == icLdc_i4 && (options & voNoCryptValue) == 0) {
 		vm_command = new ILVMCommand(this, command_type, value, token_reference);
 		vm_command->set_crypt_command(icAdd, osDWord, ctx.options.licensing_manager->product_code());
 	}
-#endif
 	if (!vm_command)
 		vm_command = new ILVMCommand(this, command_type, value, token_reference);
 	AddObject(vm_command);
@@ -4997,10 +4995,7 @@ bool ILCRCTable::Init(const CompileContext &ctx)
 
 ILRuntimeData::ILRuntimeData(IFunctionList *owner, OperandSize cpu_address_size)
 	: ILFunction(owner, cpu_address_size), strings_entry_(NULL), strings_size_(0), trial_hwid_entry_(NULL), trial_hwid_size_(0),
-	resources_entry_(NULL), resources_size_(0)
-#ifdef ULTIMATE
-	, license_data_entry_(NULL), license_data_size_(0)
-#endif
+	resources_entry_(NULL), resources_size_(0), license_data_entry_(NULL), license_data_size_(0)
 {
 	set_compilation_type(ctMutation);
 	rc5_key_.Create();
@@ -5028,7 +5023,6 @@ bool ILRuntimeData::Init(const CompileContext &ctx)
 
 	resources_entry_ = NULL;
 	resources_size_ = 0;
-#ifdef ULTIMATE
 	if (ctx.options.file_manager) {
 		FileManager *file_manager = ctx.options.file_manager;
 		if (!file_manager->OpenFiles())
@@ -5103,7 +5097,6 @@ bool ILRuntimeData::Init(const CompileContext &ctx)
 
 		file_manager->CloseFiles();
 	}
-#endif
 
 	if ((ctx.options.flags & cpResourceProtection) && ctx.file->resource_list()->count()) {
 		std::string assembly_name;
@@ -5234,7 +5227,6 @@ bool ILRuntimeData::Init(const CompileContext &ctx)
 		}
 	}
 
-#ifdef ULTIMATE
 	license_data_entry_ = NULL;
 	license_data_size_ = 0;
 	if (ctx.options.licensing_manager) {
@@ -5245,16 +5237,10 @@ bool ILRuntimeData::Init(const CompileContext &ctx)
 			license_data_size_ = static_cast<uint32_t>(license_data.size());
 		}
 	}
-#endif
 
 	trial_hwid_entry_ = NULL;
 	trial_hwid_size_ = 0;
-#ifdef DEMO
-	if (true)
-#else
-	if (ctx.options.flags & cpUnregisteredVersion)
-#endif
-	{
+	if (ctx.options.flags & cpUnregisteredVersion) {
 		size_t size = VMProtectGetCurrentHWID(NULL, 0);
 		std::vector<char> hwid;
 		hwid.resize(size);
@@ -5271,9 +5257,7 @@ bool ILRuntimeData::Init(const CompileContext &ctx)
 		trial_hwid_size_ = static_cast<uint32_t>(std::min(size, data.size()));
 		trial_hwid_entry_ = AddCommand(data);
 		trial_hwid_entry_->include_option(roCreateNewBlock);
-	}
-#ifdef ULTIMATE
-	else if (!ctx.options.hwid.empty()) {
+	} else if (!ctx.options.hwid.empty()) {
 		std::string hwid = ctx.options.hwid;
 		size_t size = hwid.size();
 
@@ -5293,7 +5277,6 @@ bool ILRuntimeData::Init(const CompileContext &ctx)
 		trial_hwid_entry_ = AddCommand(data);
 		trial_hwid_entry_->include_option(roCreateNewBlock);
 	}
-#endif
 
 	for (i = 0; i < count(); i++) {
 		item(i)->CompileToNative();
@@ -5354,7 +5337,6 @@ bool ILRuntimeData::Init(const CompileContext &ctx)
 						command->CompileToNative();
 					}
 					break;
-#ifdef ULTIMATE
 				case FACE_LICENSE_INFO:
 					if (license_data_entry_) {
 						link = command->AddLink(0, ltOffset, license_data_entry_);
@@ -5368,13 +5350,6 @@ bool ILRuntimeData::Init(const CompileContext &ctx)
 					command->set_operand_value(0, license_data_size_);
 					command->CompileToNative();
 					break;
-#else
-				case FACE_LICENSE_INFO:
-				case FACE_LICENSE_INFO_SIZE:
-					command->set_operand_value(0, 0);
-					command->CompileToNative();
-					break;
-#endif
 				case FACE_TRIAL_HWID:
 					if (trial_hwid_entry_) {
 						link = command->AddLink(0, ltOffset, trial_hwid_entry_);
@@ -5457,14 +5432,12 @@ size_t ILRuntimeData::WriteToFile(IArchitecture &file)
 			size = resources_size_;
 			break;
 
-#ifdef ULTIMATE
 			/*
 		case 2:
 			command = license_data_entry_;
 			size = license_data_size_;
 			break;
 			*/
-#endif
 		default:
 			command = NULL;
 			size = 0;
@@ -7424,11 +7397,7 @@ bool NETLoader::Prepare(const CompileContext &ctx)
 	loader_string_list[FACE_INITIALIZATION_ERROR] = AddCommand(EncryptString(os::FromUTF8("Initialization error {0}").c_str(), string_key));
 	VMProtectBeginVirtualization("Loader Strings");
 	loader_string_list[FACE_UNREGISTERED_VERSION] = AddCommand(EncryptString(
-#ifdef DEMO
-		true
-#else
 		(ctx.options.flags & cpUnregisteredVersion) 
-#endif
 		? os::FromUTF8(VMProtectDecryptStringA("This application is protected with unregistered version of VMProtect.")).c_str() : os::unicode_string().c_str(), string_key));
 	VMProtectEnd();
 	loader_string_list[FACE_NTDLL_NAME] = AddCommand(EncryptString("ntdll.dll", string_key));

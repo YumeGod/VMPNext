@@ -251,7 +251,6 @@ TEST(ELFFileTest, Runtime_x64)
 }
 
 #ifdef __unix__
-#ifndef DEMO
 static bool execFile(const std::string &fileName, DWORD &exitCode)
 {
 	exitCode = 0xFFFFFFF;
@@ -341,5 +340,4 @@ TEST(ELFFileTest, EXC_x64)
 	ASSERT_TRUE(execFile(file_name, ret));
 	ASSERT_EQ(ret, 0u);
 }
-#endif // DEMO
 #endif // __unix__

@@ -3,9 +3,13 @@
   <ImportGroup Label="PropertySheets" />
   <PropertyGroup Label="UserMacros" />
   <PropertyGroup>
-    <OutDir>$(SolutionDir)bin\$(PlatformArchitecture)\$(Configuration)\</OutDir>
-    <IntDir>$(SolutionDir)tmp\$(ProjectName)\$(PlatformArchitecture)\$(Configuration)\</IntDir>
+    <OutDir>$(MSBuildThisFileDirectory)..\bin\$(PlatformArchitecture)\$(Configuration)\</OutDir>
+    <IntDir>$(MSBuildThisFileDirectory)..\tmp\$(ProjectName)\$(PlatformArchitecture)\$(Configuration)\</IntDir>
   </PropertyGroup>
   <ItemDefinitionGroup />
   <ItemGroup />
+  <Target Name="CopyCheckedSDK" AfterTargets="Build" Condition="'$(Configuration)' == 'Checked'">
+    <Copy SourceFiles="$(OutDir)..\Release\VMProtectSDK$(PlatformArchitecture).dll"
+          DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
 </Project>

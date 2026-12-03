@@ -17,8 +17,4 @@
 #include <memory>
 #include <stdexcept>
 
-#ifndef SCI_LEXER
-#error "Please define SCI_LEXER macro for syntax highlighter"
-#endif
-
 #endif //ICORE_PCH
