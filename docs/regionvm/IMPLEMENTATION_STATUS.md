@@ -1,0 +1,72 @@
+# RegionVM 实施状态
+
+整轮状态为 **In Progress**。基线提交为 `dd40a8303afbd73a60471ef6d604d68aa37b03eb`，源树为 `01a76359ee04f2f391082fd935a658ce75c0ba4d`。开始时 `main` 与本地 `origin/main` 一致，暂存区和已跟踪文件干净。唯一未跟踪文件为 `docs/regionvm/VMPNext_RegionVM_Implementation_Spec.md`。原件保留在原路径；指定名称下的规格是其逐字节副本。规格原始字节的 SHA-256 为 `cba9d2776097fce068f4ab2244d5ada99e998a4fd40fb27858a1aa6c886d0530`。
+
+## 里程碑
+
+| 阶段 | 状态 | 可核对结果与剩余条件 |
+| --- | --- | --- |
+| M0.1 基线环境 | Completed | Windows Release x64 真实构建、三个既有套件与部署回归已复核。适用范围和复跑命令见下文。 |
+| M0.2 旧产品基线 | In Progress | 经普通 CLI 生成 Virtualization、Ultra、Mutation 对照。核对共同输入、执行结果、SDK 配置与公开样本。 |
+| M0.3 独立协议 | Pending | 依赖 M0.2 的有效对照。主 B 选择、独立判卷、隐藏样本承诺均待核实。 |
+| M1.1–M1.3 配置与入口 | Pending | 依赖 M0.1、M0.2。XML 往返、按来源选择、拒绝事务和 Lua 生命周期待测。 |
+| M2.1–M2.3 源语义 | Pending | 依赖 M1。所有权、提升、外调与回调绑定待验证。 |
+| M3.1–M3.2 语义验证 | Pending | 依赖 M2。原生差分、参考执行器和实例化证明待验证。 |
+| M4.1–M4.3 区域生成 | Pending | 依赖 M3。联合表示和四项机制均待实现及验证。 |
+| M5.1–M5.2 PE 与公开入口 | Pending | 依赖 M4。最终 PE 的代码、权限、展开和真实入口执行待验证。 |
+| M6.1–M6.3 策略与事务 | Pending | 依赖 M5。许可、发布故障、完整覆盖对账待验证。 |
+| M7.1–M7.2 筛选与复现 | Pending | 依赖 M5、M6。公开工程集选取及跨线程、跨进程重放待验证。 |
+| M8.1 工程复跑 | Pending | 依赖 M0.1、M0.2 与 M1–M7。 |
+| M8.2–M8.3 独立评估 | Pending | 依赖有效冻结协议、独立采集与判分。无实测保护强度结论。 |
+
+## 需求、验收与证据
+
+| 需求 | 状态 | 所需验收与所属阶段 |
+| --- | --- | --- |
+| RVM-01 | Pending | M1/M6，后端配置往返、产品分派和旧模式回归。 |
+| RVM-02 | Pending | M2/M4，C02、C07 的入口、出口和调用闭包。 |
+| RVM-03 | Pending | M2/M3，C01 原生差分、定义位与活位证明。 |
+| RVM-04 | Pending | M2–M6，效果序列、异常、原子和别名的正反例。 |
+| RVM-05 | Pending | M4/M5，编码转移证明和最终机器码的有限投影检查。 |
+| RVM-06 | Pending | M2/M4/M5，分支、回边与返回续点的执行证据。 |
+| RVM-07 | Pending | M4/M5/M7/M8，同一区域的两份已验证候选和同一窗口的两种电路族，分别生成实际 PE 并执行。 |
+| RVM-08 | Pending | M4/M5/M7/M8，双臂及合流的执行轨迹、单次效果提交，两个索引下含容量尾部的完整物理访问序列与逐字节结果。 |
+| RVM-09 | Pending | M2–M6，递归、回调、线程、ABI 与展开的实测。 |
+| RVM-10 | Pending | M5/M6，许可、SDK、最终 PE 公开入口与策略覆盖。 |
+| RVM-11 | Pending | M1/M7/M8，固定 seed、并发重放及陌生业务迁移。 |
+| RVM-12 | Pending | M1/M6，请求对账、拒绝、旧输出保全、原子发布。 |
+| RVM-13 | Pending | M0/M8，样本承诺、对照、独立提交、判卷与统计。 |
+| RVM-14 | In Progress | M0–M8，本页登记各阶段、运行证据和缺口。 |
+
+## M0.1 的 Windows 工程证据
+
+从干净的独立检出执行以下命令，使用仓库已有的 x64 静态 libffi 依赖。测试入口退出 0，耗时 36.294 秒。核心 GTest 报告 65/65，运行时 GTest 23/23，CLI 5/5。部署入口退出 0，耗时 0.817 秒。另从部署目录的实际可执行文件复跑公开 CLI 套件，5/5，退出 0。
+
+```powershell
+$ffi = 'C:\Users\Yume\Desktop\VMPNext\.deps\libffi'
+.\build.bat -Target Test -LibffiDirectory $ffi
+$deploy = Join-Path $PWD 'bin\m0-console'
+.\build.bat -Target Console -LibffiDirectory $ffi -DeployDirectory $deploy
+python tests\console\test_console.py (Join-Path $deploy 'VMProtectCon.exe') -v
+```
+
+Windows 11 x64 25H2，构建 26200.9974。MSBuild 18.12.3.55912，v145，MSVC 14.52.37025，SDK 10.0.26100.0，libffi 3.8.2，Python 3.14.7。
+
+| 当次构建产物 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| VMProtectCon.exe | 11964928 | `9ddb5837d7f27ff03da8434f931c194cf6475931bb076385bd08d4b3f3c656fb` |
+| unit-tests.exe | 16664576 | `56814ed2b1c0b58e4d68eee3685e6ce7fce6c0a0292af1710f2e8d4d109e8f26` |
+| win_runtime.Tests.exe | 313344 | `d9ec0bae224c1455b14e34359b253563d7abec500d57d8ef75300f018f1607e0` |
+| VMProtectSDK64.dll | 138240 | `df94b128b1d3ab7ce8e38853388e1f609f28f5d55643a6b58d721abfdc981480` |
+
+完整记录位于 `tmp/regionvm/20261203T111636Z-m0.1-windows-release-x64-dd40a83/`。复核了命令日志、三个报告的关联字段和当前产物散列。工程证据 `evidence.json` 的 SHA-256 为 `b943c74d0bc31d678c3dc692fdcef37d9f5010706e289c8b1c12541e0871d8ad`。六项 Gate 中，功能实现对基线取证不适用；真实构建、已有功能回归、普通 CLI 集成、Windows 回归及证据已通过。当地运行目录保留逐项记录，以上摘要与 Git 一并保存。
+
+`IntelTest.x86` 在读取指令语料前提前返回；该语料未执行。32 位 Windows 专用指令差分未编入 x64 测试。Linux 和 Intel macOS 宿主未取得，本次未运行其 `make test`。自定义 Console 部署显示未注册，另经构建脚本的默认部署得到同哈希 CLI，其原样 SDK 配置显示注册横幅。两者具体业务效果归 M0.2。
+
+### 旧产品严格请求误报反例
+
+对基线 CLI 的三次调用均退出 0。输入为仓库 `tests/fixtures/win64-app-msvc-amd64`（41,472 字节，SHA-256 `c0c5e1818b517b4578de3381bb72b22b016c64e58ea7ce23a0e064fc11ae415f`）。在隔离运行目录经位置参数传入声明 RegionVM 的空选区项目，再用 `fixture.exe output.exe -pf explicit-member.vmp` 形式传入声明 `entry` 区域和 `RVA="0x13ec"` 的项目，最后移除 RegionVM 声明作 legacy 对照。三者均显示 `[V] 1400013EC EntryPoint` 及 `Compilation completed`，生成的文件逐字节相同（1,664,512 字节，SHA-256 `f35e97a1bf97f4f701ae1ca247da46268687a5c57a25d1848aadad5b7088aa29`）。项目、日志和 PE 在 `tmp/regionvm/m0-strict-dd40a830/`。该结果是 RVM-12 在固定基线上的失败见证。
+
+## 产品与强度结论
+
+RegionVM 产品区域数、四项机制的产品实证、形式化证明和独立实测均尚缺。当前未授予 `Functional` 或 `SecurityValidated`。性能、体积和编译耗时按实测产物登记。
