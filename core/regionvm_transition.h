@@ -48,6 +48,11 @@ struct TransitionSchedule {
 	uint32_t peak_slots = 0;
 };
 
+struct TransitionFailure {
+	const char *check = nullptr;
+	uint32_t index = uint32_t(-1);
+};
+
 bool SynthesizeLocalRelation(const LocalRelation &relation, CircuitFamily family, BooleanNetwork &network);
 bool VerifyLocalRelation(const LocalRelation &relation, const BooleanNetwork &network);
 bool EvaluateBooleanNetwork(const BooleanNetwork &network, uint8_t encoded, uint8_t &output);
@@ -55,8 +60,9 @@ bool EvaluateBooleanNetwork(const BooleanNetwork &network, const std::vector<uin
 bool BuildEncodedTransition(const EncodingPlan &entry, const EncodingPlan &exit, const std::vector<LayoutBitBinding> &bindings,
 	CircuitFamily family, BooleanNetwork &network);
 bool BuildTransitionNetwork(const EncodingPlan &entry, const std::vector<TransitionArmPlan> &arms, CircuitFamily family,
-	TransitionNetwork &network);
-bool VerifyTransitionNetwork(const EncodingPlan &entry, const std::vector<TransitionArmPlan> &arms, const TransitionNetwork &network);
+	TransitionNetwork &network, TransitionFailure *failure = nullptr);
+bool VerifyTransitionNetwork(const EncodingPlan &entry, const std::vector<TransitionArmPlan> &arms, const TransitionNetwork &network,
+	TransitionFailure *failure = nullptr);
 bool BuildTransitionSchedule(const TransitionNetwork &network, TransitionSchedule &schedule);
 bool CountTransitionTemporaryCodes(const EncodingPlan &entry, const TransitionArmPlan &arm, size_t &count);
 

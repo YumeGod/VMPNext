@@ -358,7 +358,8 @@ uint32_t MatchImportedExport(const Json &callee, const SourceImport &import, con
 	}
 	if (pdb && !match.has_compiler_signature) {
 		std::string error;
-		if (!ReadWin64PdbSignature(*architecture, pdb->resolved_path, pdb->sha256, expected_rva, match.compiler_signature, error))
+		if (!ReadWin64PdbSignature(*architecture, pdb->resolved_path, pdb->sha256, expected_rva, match.compiler_signature, error,
+			&match.compiler_callbacks))
 			throw InvalidEvidence(error.c_str());
 		match.has_compiler_signature = true;
 		match.pdb_sha256 = pdb->sha256;

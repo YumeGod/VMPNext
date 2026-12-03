@@ -23,8 +23,10 @@ struct VerifiedInterfaceContract {
 	bool source_target_is_iat = false;
 	uint32_t callee_rva = 0;
 	uint32_t callback_rva = 0;
+	uint32_t callback_argument = uint32_t(-1);
 	std::string callee_sha256;
 	std::string pdb_sha256;
+	std::string callback_pdb_sha256;
 	std::string source_region;
 	uint32_t source_effect = uint32_t(-1);
 	bool synchronous_callback = false;
@@ -32,7 +34,7 @@ struct VerifiedInterfaceContract {
 	std::vector<ReviewedBorrowWindow> borrowed_stack;
 };
 
-bool VerifyReviewedInterfaces(const ProjectConfig &project, const IArchitecture &image, const SourceAnalysis &source,
+bool VerifyReviewedInterfaces(const ProjectConfig &project, IArchitecture &image, const SourceAnalysis &source,
 	const RegionOwnershipPlan &ownership, const InterfaceBindingPlan &bindings,
 	const std::vector<Win64CallFrame> &frames, const std::vector<InterfaceEvidenceMatch> &matches,
 	std::vector<VerifiedInterfaceContract> &verified, ProjectError &error);

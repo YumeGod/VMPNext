@@ -94,13 +94,15 @@ public:
 	SymbolSession() : lock_(dbghelp_mutex), prior_options_(SymGetOptions()) {}
 	~SymbolSession();
 	bool Load(HANDLE pdb, const std::wstring &path, DWORD span, const CodeViewIdentity &identity, std::string &error);
-	bool ReadSignature(uint32_t rva, InterfaceSignature &signature) const;
+	bool ReadSignature(uint32_t rva, InterfaceSignature &signature, std::vector<CompilerCallbackSignature> *callbacks) const;
 private:
 	bool Query(ULONG type, IMAGEHLP_SYMBOL_TYPE_INFO query, void *value) const
 	{
 		return SymGetTypeInfo(session_, base_, type, query, value) != FALSE;
 	}
-	bool ReadType(ULONG index, InterfaceType &type) const;
+	bool PeelTypedef(ULONG &index, DWORD &tag) const;
+	bool ReadType(ULONG index, InterfaceType &type, ULONG *pointed_procedure = nullptr) const;
+	bool ReadProcedure(ULONG procedure, InterfaceSignature &signature, std::vector<CompilerCallbackSignature> *callbacks) const;
 	std::unique_lock<std::mutex> lock_;
 	DWORD prior_options_;
 	HANDLE session_ = nullptr;
@@ -151,17 +153,24 @@ enum CodeViewTag : DWORD {
 	Function = 5, FunctionType = 13, PointerType = 14, BaseType = 16, Typedef = 17, FunctionArgument = 20
 };
 
-bool SymbolSession::ReadType(ULONG index, InterfaceType &type) const
+bool SymbolSession::PeelTypedef(ULONG &index, DWORD &tag) const
 {
-	DWORD tag = 0;
-	for (unsigned nesting = 0; ; ++nesting) {
-		if (!index || nesting == 16 || !Query(index, TI_GET_SYMTAG, &tag))
+	for (unsigned nesting = 0; nesting < 16; ++nesting) {
+		if (!index || !Query(index, TI_GET_SYMTAG, &tag))
 			return false;
 		if (tag != Typedef)
-			break;
+			return true;
 		if (!Query(index, TI_GET_TYPEID, &index))
 			return false;
 	}
+	return false;
+}
+
+bool SymbolSession::ReadType(ULONG index, InterfaceType &type, ULONG *pointed_procedure) const
+{
+	DWORD tag = 0;
+	if (!PeelTypedef(index, tag))
+		return false;
 	DWORD64 bytes = 0;
 	if (!Query(index, TI_GET_LENGTH, &bytes))
 		return false;
@@ -170,9 +179,11 @@ bool SymbolSession::ReadType(ULONG index, InterfaceType &type) const
 		DWORD pointed_tag = 0;
 		BOOL reference = FALSE;
 		if (bytes != 8 || (Query(index, TI_GET_IS_REFERENCE, &reference) && reference) ||
-			!Query(index, TI_GET_TYPEID, &pointed) || !Query(pointed, TI_GET_SYMTAG, &pointed_tag))
+			!Query(index, TI_GET_TYPEID, &pointed) || !PeelTypedef(pointed, pointed_tag))
 			return false;
 		type = pointed_tag == FunctionType ? InterfaceType::FunctionPointer : InterfaceType::Pointer;
+		if (pointed_procedure && type == InterfaceType::FunctionPointer)
+			*pointed_procedure = pointed;
 		return true;
 	}
 	DWORD basic = 0;
@@ -198,7 +209,7 @@ bool SymbolSession::ReadType(ULONG index, InterfaceType &type) const
 	}
 }
 
-bool SymbolSession::ReadSignature(uint32_t rva, InterfaceSignature &signature) const
+bool SymbolSession::ReadSignature(uint32_t rva, InterfaceSignature &signature, std::vector<CompilerCallbackSignature> *callbacks) const
 {
 	alignas(SYMBOL_INFO) std::array<char, sizeof(SYMBOL_INFO) + MAX_SYM_NAME> storage{};
 	auto *symbol = reinterpret_cast<SYMBOL_INFO *>(storage.data());
@@ -207,9 +218,14 @@ bool SymbolSession::ReadSignature(uint32_t rva, InterfaceSignature &signature) c
 	DWORD64 displacement = 0;
 	if (!SymFromAddr(session_, base_ + rva, &displacement, symbol) || displacement || symbol->Tag != Function || !symbol->TypeIndex)
 		return false;
-	const ULONG procedure = symbol->TypeIndex;
+	return ReadProcedure(symbol->TypeIndex, signature, callbacks);
+}
+
+bool SymbolSession::ReadProcedure(ULONG procedure, InterfaceSignature &signature, std::vector<CompilerCallbackSignature> *callbacks) const
+{
 	DWORD tag = 0, convention = 0, return_type = 0, number_of_parameters = 0, number_of_children = 0;
 	InterfaceSignature result;
+	std::vector<CompilerCallbackSignature> callback_types;
 	if (!Query(procedure, TI_GET_SYMTAG, &tag) || tag != FunctionType ||
 		!Query(procedure, TI_GET_CALLING_CONVENTION, &convention) || convention != 0 ||
 		!Query(procedure, TI_GET_TYPEID, &return_type) || !ReadType(return_type, result.returns) ||
@@ -224,26 +240,48 @@ bool SymbolSession::ReadSignature(uint32_t rva, InterfaceSignature &signature) c
 			return false;
 		for (DWORD index = 0; index < number_of_children; ++index) {
 			const ULONG child = children->ChildId[index];
-			DWORD argument_type = 0;
+			DWORD argument_type = 0, pointed_procedure = 0;
 			InterfaceArgument argument;
 			if (!Query(child, TI_GET_SYMTAG, &tag) || tag != FunctionArgument || !Query(child, TI_GET_TYPEID, &argument_type) ||
-				!ReadType(argument_type, argument.type) || argument.type == InterfaceType::Void)
+				!ReadType(argument_type, argument.type, &pointed_procedure) || argument.type == InterfaceType::Void)
 				return false;
+			if (callbacks && pointed_procedure) {
+				CompilerCallbackSignature callback;
+				callback.argument = index;
+				if (!ReadProcedure(pointed_procedure, callback.signature, nullptr))
+					return false;
+				callback_types.push_back(std::move(callback));
+			}
 			result.arguments.push_back(argument);
 		}
 	}
 	signature = std::move(result);
+	if (callbacks)
+		*callbacks = std::move(callback_types);
 	return true;
 }
 
 } // namespace
 
 bool ReadWin64PdbSignature(PEArchitecture &image, const std::string &path, const std::string &sha256,
-	uint32_t export_rva, InterfaceSignature &signature, std::string &error)
+	uint32_t entry_rva, InterfaceSignature &signature, std::string &error,
+	std::vector<CompilerCallbackSignature> *callbacks)
 {
 	CodeViewIdentity identity{};
-	if (!ReadCodeViewIdentity(image, identity)) {
-		error = "Callee PE has no unique RSDS identity for compiler type evidence";
+	AbstractStream *stream = image.owner()->stream();
+	const uint64_t position = stream ? stream->Tell() : uint64_t(-1);
+	bool identified = false;
+	if (position <= uint64_t(std::numeric_limits<int64_t>::max())) {
+		try {
+			identified = ReadCodeViewIdentity(image, identity);
+		} catch (const std::runtime_error &) {
+			identified = false;
+		}
+		if (stream->Seek(static_cast<int64_t>(position), soBeginning) != position)
+			identified = false;
+	}
+	if (!identified) {
+		error = "PE has no unique RSDS identity for compiler type evidence";
 		return false;
 	}
 	const std::wstring path_wide = os::FromUTF8(path);
@@ -257,8 +295,8 @@ bool ReadWin64PdbSignature(PEArchitecture &image, const std::string &path, const
 	if (!symbols.Load(pdb.file(), path_wide, GetImageSpan(image), identity, error)) {
 		return false;
 	}
-	if (!symbols.ReadSignature(export_rva, signature)) {
-		error = "Compiler PDB does not supply a supported Win64 signature at the actual export RVA";
+	if (!symbols.ReadSignature(entry_rva, signature, callbacks)) {
+		error = "Compiler PDB does not supply a supported Win64 signature at the actual entry RVA";
 		return false;
 	}
 	return true;
@@ -270,7 +308,8 @@ bool ReadWin64PdbSignature(PEArchitecture &image, const std::string &path, const
 
 namespace regionvm {
 
-bool ReadWin64PdbSignature(PEArchitecture &, const std::string &, const std::string &, uint32_t, InterfaceSignature &, std::string &error)
+bool ReadWin64PdbSignature(PEArchitecture &, const std::string &, const std::string &, uint32_t, InterfaceSignature &, std::string &error,
+	std::vector<CompilerCallbackSignature> *)
 {
 	error = "Win64 compiler type evidence requires the Windows Debug Help reader";
 	return false;

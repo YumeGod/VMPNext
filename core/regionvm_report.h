@@ -23,6 +23,7 @@ struct Win64CallFrame;
 struct InterfaceEvidenceMatch;
 struct VerifiedInterfaceContract;
 struct SourceVerification;
+struct RegionRewrite;
 
 struct ReportMember {
 	std::string region_id;
@@ -59,6 +60,7 @@ struct BuildResult {
 	std::shared_ptr<const std::vector<InterfaceEvidenceMatch>> interface_evidence;
 	std::shared_ptr<const std::vector<VerifiedInterfaceContract>> verified_contracts;
 	std::shared_ptr<const std::vector<SourceVerification>> source_verifications;
+	std::shared_ptr<const std::vector<RegionRewrite>> region_rewrites;
 	bool source_analysis_complete = false;
 	bool source_lift_complete = false;
 	bool call_frames_complete = false;

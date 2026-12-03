@@ -44,6 +44,7 @@ struct NativeRegionTransitionView {
 	const EncodingPlan *entry = nullptr;
 	const std::vector<TransitionArmPlan> *arms = nullptr;
 	const TransitionNetwork *network = nullptr;
+	const std::vector<SourceEdgeId> *preceding_edges = nullptr;
 };
 
 struct NativeRegionSpan {

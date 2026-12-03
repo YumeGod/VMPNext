@@ -160,10 +160,10 @@
         "C03-R",
         "C06-R"
       ],
-      "implementation": ["core/regionvm_call_binding.cc", "core/regionvm_abi_win64.cc", "core/regionvm_pdb_signature.cc"],
-      "positive_tests": ["tests/regionvm/replay/verify_reviewed_abi.py"],
-      "negative_tests": ["tests/core/regionvm_call_binding_tests.cc", "tests/regionvm/fixtures/stack-borrow/contract.json"],
-      "source_analysis_evidence": ["tmp/regionvm/source-reference-integrated-main/evidence.json"],
+      "implementation": ["core/regionvm_call_binding.cc", "core/regionvm_abi_win64.cc", "core/regionvm_pdb_signature.cc", "core/regionvm_reviewed_contracts.cc"],
+      "positive_tests": ["tests/regionvm/replay/verify_reviewed_abi.py", "tests/regionvm/replay/verify_business.py"],
+      "negative_tests": ["tests/core/regionvm_call_binding_tests.cc", "tests/regionvm/fixtures/stack-borrow/contract.json", "tests/regionvm/fixtures/source-ownership/make_business_projects.py"],
+      "source_analysis_evidence": ["tmp/regionvm/source-reference-integrated-main/evidence.json", "tmp/regionvm/business-observed-main/ordinary-win64-frame.json"],
       "product_evidence": []
     },
     {
@@ -217,7 +217,7 @@
     {
       "capability_id": "whole-region-rewriting",
       "stage": "M4–M8",
-      "state": "Pending",
+      "state": "In Progress",
       "required_forms": [
         "Default eight whole-region candidates and at least two distinguishable legal rewrites executed as real PEs in the named positive case"
       ],
@@ -231,15 +231,16 @@
         "section-11-rewrite-positive"
       ],
       "required_negative_cases": [],
-      "implementation": [],
-      "positive_tests": [],
-      "negative_tests": [],
+      "implementation": ["core/regionvm_rewrite.cc", "core/regionvm_product.cc"],
+      "positive_tests": ["tests/core/regionvm_encoding_tests.cc", "tests/regionvm/fixtures/source-ownership/run_business_console.py"],
+      "negative_tests": ["tests/core/regionvm_encoding_tests.cc"],
+      "source_analysis_evidence": ["tmp/regionvm/business-observed-main/ordinary/window-partition-review.json"],
       "product_evidence": []
     },
     {
       "capability_id": "multi-output-circuits",
       "stage": "M4–M8",
-      "state": "Pending",
+      "state": "In Progress",
       "required_forms": [
         "Bitwise and grouped carry families selected for the same real cross-instruction window, each built and executed as a PE"
       ],
@@ -253,7 +254,7 @@
         "section-11-circuit-positive"
       ],
       "required_negative_cases": [],
-      "implementation": [],
+      "implementation": ["core/regionvm_rewrite.cc", "core/regionvm_transition.cc", "core/regionvm_native.cc"],
       "positive_tests": [],
       "negative_tests": [],
       "product_evidence": []

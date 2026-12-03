@@ -66,6 +66,7 @@
     <ClCompile Include="..\core\regionvm_regions.cc" />
     <ClCompile Include="..\core\regionvm_report.cc" />
     <ClCompile Include="..\core\regionvm_reviewed_contracts.cc" />
+    <ClCompile Include="..\core\regionvm_rewrite.cc" />
     <ClCompile Include="..\core\regionvm_selection.cc" />
     <ClCompile Include="..\core\regionvm_source_ir.cc" />
     <ClCompile Include="..\core\regionvm_transaction.cc" />
@@ -113,6 +114,7 @@
     <ClInclude Include="..\core\regionvm_regions.h" />
     <ClInclude Include="..\core\regionvm_report.h" />
     <ClInclude Include="..\core\regionvm_reviewed_contracts.h" />
+    <ClInclude Include="..\core\regionvm_rewrite.h" />
     <ClInclude Include="..\core\regionvm_selection.h" />
     <ClInclude Include="..\core\regionvm_source_ir.h" />
     <ClInclude Include="..\core\regionvm_transaction.h" />

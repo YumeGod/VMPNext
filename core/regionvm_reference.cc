@@ -297,7 +297,8 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 		Require(bits.defined_mask == WidthMask(argument.width), "A reviewed call observes undefined argument bits",
 			SourceExecutionStatus::UndefinedObservation);
 		if (argument.type == InterfaceType::FunctionPointer && proof->synchronous_callback) {
-			Require(bits.value == CheckedAddress(input_.image_base, proof->callback_rva, "A callback address overflows"),
+			Require(request.arguments.size() == proof->callback_argument &&
+				bits.value == CheckedAddress(input_.image_base, proof->callback_rva, "A callback address overflows"),
 				"The source callback identity differs from the reviewed public entry", unmodeled);
 			++synchronous_callbacks;
 		}

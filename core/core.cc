@@ -1912,6 +1912,7 @@ bool Core::Compile()
 	report.interface_evidence.reset();
 	report.verified_contracts.reset();
 	report.source_verifications.reset();
+	report.region_rewrites.reset();
 	report.source_analysis_complete = false;
 	report.source_lift_complete = false;
 	report.call_frames_complete = false;
@@ -2208,6 +2209,7 @@ bool Core::CompileRegionVM(CompileOptions &options)
 	report.interface_evidence = build.interface_evidence;
 	report.verified_contracts = build.verified_contracts;
 	report.source_verifications = build.source_verifications;
+	report.region_rewrites = build.region_rewrites;
 	report.source_analysis_complete = build.source_analysis_complete;
 	report.source_lift_complete = build.source_lift_complete;
 	report.call_frames_complete = build.call_frames_complete;

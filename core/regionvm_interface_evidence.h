@@ -2,6 +2,7 @@
 #define REGIONVM_INTERFACE_EVIDENCE_H
 
 #include "regionvm_abi_win64.h"
+#include "regionvm_pdb_signature.h"
 
 namespace regionvm {
 
@@ -25,6 +26,7 @@ struct InterfaceEvidenceMatch {
 	uint32_t callee_rva = 0;
 	bool has_compiler_signature = false;
 	InterfaceSignature compiler_signature;
+	std::vector<CompilerCallbackSignature> compiler_callbacks;
 	std::string pdb_sha256;
 	std::vector<uint32_t> source_callsites;
 	std::vector<InterfaceEvidenceClaim> claims;

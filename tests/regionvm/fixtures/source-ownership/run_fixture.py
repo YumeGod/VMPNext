@@ -456,7 +456,7 @@ def console_suite(name, manifest, console, output):
     if name == "business":
         from run_business_console import observe
 
-        return observe(console, manifest.parent, output)
+        return observe(console, manifest, output)
     from replay_product import replay
 
     if name == "native-effects":

@@ -239,11 +239,15 @@ def measure(folder, artifacts, contract, oracles):
             rows.append({**case, "expected": predicted, "expected_details": expectation,
                          "actual": {"exe": exe_output, "dll": dll_output}, "command": cmd})
 
-    chosen = [next(row for row in contract["mini"] if row["id"] == case) for case in contract["mini_concurrent"]]
+    chosen = [next(row for row in rows if row["id"] == case) for case in contract["mini_concurrent"]]
+    return rows, measure_concurrency(dll, chosen)
+
+
+def measure_concurrency(dll, chosen):
     barrier = Barrier(len(chosen))
 
     def concurrent(case):
-        expected, _ = mini_model(case["args"])
+        expected = case["expected"]
         barrier.wait(timeout=10)
         started = perf_counter_ns()
         ids = set()
@@ -261,7 +265,7 @@ def measure(folder, artifacts, contract, oracles):
     require(len({row["thread_id"] for row in threads}) == len(chosen), "fixture workers must run on distinct native threads")
     overlap = min(row["end_ns"] for row in threads) - max(row["start_ns"] for row in threads)
     require(overlap > 0, "fixture worker intervals did not overlap")
-    return rows, {"workers": threads, "overlap_ms": overlap / 1e6}
+    return {"workers": threads, "overlap_ms": overlap / 1e6}
 
 
 def verify(folder):
@@ -278,7 +282,7 @@ def verify(folder):
     require(before == {key: identity(folder / row["input"]["file"]) for key, row in artifacts.items()}, "native binary was changed")
     projects = make_projects(folder, artifacts, oracles, identity)
     native_sources = ("business.h", "business.cpp", "business.def", "ledger.cpp", "mini.asm", "controls.asm", "driver.cpp", "cases.json")
-    drivers = ("build_business.py", "business_model.py", "verify_business.py", "make_business_projects.py")
+    drivers = ("build_business.py", "business_model.py", "verify_business.py", "make_business_projects.py", "business_call_evidence.py")
     manifest = {"format_version": 1, "profile": build["profile"], "fixture_version": contract["version"],
                 "native_exe_and_dll": "passed", "source_ir_reference_execution": "not_run", "generation_container": "not_run",
                 "protected_product": "not_run", "original_native_dynamic_pc_trace": "not_run",

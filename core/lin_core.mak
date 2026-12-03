@@ -31,6 +31,7 @@ SOURCES := \
 	regionvm_regions.cc \
 	regionvm_report.cc \
 	regionvm_reviewed_contracts.cc \
+	regionvm_rewrite.cc \
 	regionvm_selection.cc \
 	regionvm_source_ir.cc \
 	regionvm_transition.cc \

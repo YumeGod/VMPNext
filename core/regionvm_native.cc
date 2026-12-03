@@ -505,13 +505,42 @@ bool SourcePredicateMatches(const SourceRegionIR &source, const SourceEdge &edge
 		guard.operands.size() == 1 && guard.operands.front() == bit.source;
 }
 
+const SourceBlock &GetSourceCut(const SourceRegionIR &source, SourceBlockId id)
+{
+	Require(id.index < source.blocks.size() && source.blocks[id.index].id == id,
+		"native-region-cut", "A transition is missing an original cut");
+	const auto &cut = source.blocks[id.index];
+	Require(cut.effects.empty(), "native-region-effect", "The native trial container has no bridge for this source cut's effects");
+	return cut;
+}
+
+const SourceBlock &FindWindowExit(const SourceRegionIR &source, const RegionViews &indexed, const NativeRegionTransitionView &view)
+{
+	const SourceBlock *cut = &GetSourceCut(source, view.entry->cut);
+	if (!view.preceding_edges)
+		return *cut;
+	std::set<SourceBlockId> visited{cut->id};
+	for (const auto edge_id : *view.preceding_edges) {
+		Require(cut->outgoing.size() == 1 && cut->outgoing.front() == edge_id && edge_id.index < source.edges.size(),
+			"native-region-window", "A merged transition cuts across a source fork or missing edge");
+		const auto &edge = source.edges[edge_id.index];
+		Require(edge.id == edge_id && edge.from.block == cut->id && edge.role == SourceEdgeRole::Direct &&
+			!edge.guard.valid() && !edge.effect.valid() && edge.to.block.valid() && !edge.to.exit.valid() &&
+			edge.to.position == 0 && visited.insert(edge.to.block).second,
+			"native-region-window", "A merged transition does not follow a single total pure path");
+		Require(std::count_if(source.edges.begin(), source.edges.end(), [&](const SourceEdge &incoming) {
+			return incoming.to.block == edge.to.block;
+		}) == 1 && std::none_of(indexed.begin(), indexed.end(), [&](const RegionViews::value_type &entry) {
+			return entry.second->entry->cut == edge.to.block;
+		}), "native-region-window", "A merged transition bypasses another original or installed entry");
+		cut = &GetSourceCut(source, edge.to.block);
+	}
+	return *cut;
+}
+
 std::vector<RegionRoute> RegionRoutes(const SourceRegionIR &source, const RegionViews &indexed, const NativeRegionTransitionView &view)
 {
-	const auto block_id = view.entry->cut;
-	Require(block_id.index < source.blocks.size() && source.blocks[block_id.index].id == block_id,
-		"native-region-cut", "The entry layout is missing its source cut");
-	const auto &block = source.blocks[block_id.index];
-	Require(block.effects.empty(), "native-region-effect", "The native trial container has no bridge for this source cut's effects");
+	const auto &block = FindWindowExit(source, indexed, view);
 	Require(!view.arms->empty() && view.arms->size() <= 2 && view.arms->size() == block.outgoing.size(),
 		"native-region-edge", "The native transition does not cover every source edge of its cut");
 	std::set<SourceEdgeId> found;
@@ -521,7 +550,7 @@ std::vector<RegionRoute> RegionRoutes(const SourceRegionIR &source, const Region
 			std::find(block.outgoing.begin(), block.outgoing.end(), arm.edge) != block.outgoing.end() && found.insert(arm.edge).second,
 			"native-region-edge", "A native arm has an unknown or duplicate source edge");
 		const auto &edge = source.edges[arm.edge.index];
-		Require(edge.id == arm.edge && edge.from.block == block_id && !edge.effect.valid() &&
+		Require(edge.id == arm.edge && edge.from.block == block.id && !edge.effect.valid() &&
 			SourcePredicateMatches(source, edge, arm, *view.entry),
 			"native-region-trigger", "The native arm does not establish the original source edge's trigger");
 		if (edge.role == SourceEdgeRole::Exit && !edge.to.block.valid() && edge.to.exit.index < source.exits.size() &&

@@ -7,6 +7,7 @@
 #include "../../../core/regionvm_reference.h"
 #include "../../../core/regionvm_report.h"
 #include "../../../core/regionvm_reviewed_contracts.h"
+#include "../fixtures/business/business.h"
 
 #include <algorithm>
 #include <iomanip>
@@ -22,6 +23,9 @@ constexpr uint64_t fixture_stack = 0xa008;
 constexpr uint64_t cell = 0x6000;
 constexpr uint64_t inaccessible = 0x6100;
 constexpr uint64_t external_base = 0x300000000;
+constexpr uint64_t business_context = 0x6200;
+constexpr uint64_t batch_input = 0x6400;
+constexpr uint64_t batch_output = 0x6800;
 
 SourceRuntimeBits Known(uint16_t width, uint64_t value)
 {
@@ -32,7 +36,10 @@ SourceRuntimeBits Known(uint16_t width, uint64_t value)
 class AbiEnvironment final : public SourceEnvironment {
 public:
 	AbiEnvironment(const BuildResult &build, IArchitecture &image, uint32_t fault_rva, bool supply_proofs);
-	SourceExecutionResult Execute(const SourceRegionIR &region, uint32_t entry, uint64_t stack, std::vector<uint64_t> args);
+	SourceExecutionResult Execute(const SourceRegionIR &region, uint32_t entry, uint64_t stack,
+		const std::vector<uint64_t> &args, uint64_t return_port = 0);
+	void RunBusinessCase(const SourceRegionIR &region, uint32_t entry, const std::string &id, const std::string &mode,
+		const std::vector<uint32_t> &operands);
 	uint32_t ReadCell() const { return static_cast<uint32_t>(Read(cell, 32).value); }
 	std::string CallerStorage() const;
 	uint32_t ReadGlobal(const char *symbol) const;
@@ -48,7 +55,13 @@ private:
 	SourceRuntimeBits Read(uint64_t address, uint16_t width) const;
 	void Write(uint64_t address, SourceRuntimeBits value);
 	SourceEffectReply Call(const SourceEffectRequest &request);
-	SourceExecutionResult Reenter(const SourceEffectRequest &request, std::vector<uint64_t> args);
+	void PrintBusinessCalls() const;
+	SourceExecutionResult Reenter(const SourceEffectRequest &request, const std::vector<uint64_t> &args,
+		uint32_t stack_delta = 0x100, uint32_t resume_rva = 0);
+	uint64_t LedgerCall(const SourceEffectRequest &request);
+	uint64_t MiniCall(const SourceEffectRequest &request);
+	void WriteRecord(uint64_t address, const FixtureRecord &record);
+	void PrintRecords(uint64_t address, uint32_t count) const;
 	const BuildResult &build_;
 	std::map<uint64_t, SourceRuntimeBits> memory_;
 	std::map<std::string, uint64_t> globals_;
@@ -56,6 +69,8 @@ private:
 	uint64_t image_base_;
 	size_t depth_ = 0;
 	bool supply_proofs_;
+	bool mini_readable_ = true;
+	std::vector<std::vector<uint64_t>> business_calls_;
 };
 
 AbiEnvironment::AbiEnvironment(const BuildResult &build, IArchitecture &image, uint32_t fault_rva, bool supply_proofs)
@@ -124,9 +139,10 @@ bool AbiEnvironment::InspectCallStack(uint64_t address, uint16_t width, SourceRu
 	}
 }
 
-SourceExecutionResult AbiEnvironment::Execute(const SourceRegionIR &region, uint32_t entry, uint64_t stack, std::vector<uint64_t> args)
+SourceExecutionResult AbiEnvironment::Execute(const SourceRegionIR &region, uint32_t entry, uint64_t stack,
+	const std::vector<uint64_t> &args, uint64_t return_port)
 {
-	const uint64_t outside_return = 0x400001000 + depth_ * 16;
+	const uint64_t outside_return = return_port ? return_port : 0x400001000 + depth_ * 16;
 	Write(stack, Known(64, outside_return));
 	SourceExecutionInput input;
 	input.entry_rva = entry;
@@ -141,8 +157,12 @@ SourceExecutionResult AbiEnvironment::Execute(const SourceRegionIR &region, uint
 	input.state.rflags_rest = Known(64, 0x202);
 	input.state.registers[4] = Known(64, stack);
 	const unsigned argument_registers[] = {1, 2, 8, 9};
-	for (size_t i = 0; i < args.size(); ++i)
-		input.state.registers[argument_registers[i]] = Known(64, args[i]);
+	for (size_t i = 0; i < args.size(); ++i) {
+		if (i < 4)
+			input.state.registers[argument_registers[i]] = Known(64, args[i]);
+		else
+			Write(stack + 40 + (i - 4) * 8, Known(64, args[i]));
+	}
 	++depth_;
 	max_depth = std::max(max_depth, depth_);
 	const auto outcome = ExecuteSourceRegion(region, input, *this);
@@ -152,7 +172,8 @@ SourceExecutionResult AbiEnvironment::Execute(const SourceRegionIR &region, uint
 	return outcome;
 }
 
-SourceExecutionResult AbiEnvironment::Reenter(const SourceEffectRequest &request, std::vector<uint64_t> args)
+SourceExecutionResult AbiEnvironment::Reenter(const SourceEffectRequest &request, const std::vector<uint64_t> &args,
+	uint32_t stack_delta, uint32_t resume_rva)
 {
 	const auto &proof = *request.reviewed_call;
 	const auto &regions = *build_.source_regions;
@@ -164,9 +185,86 @@ SourceExecutionResult AbiEnvironment::Reenter(const SourceEffectRequest &request
 		throw std::runtime_error("A synchronous fixture callback has no admitted source activation");
 	++callbacks;
 	events.push_back("callback-enter");
-	const auto result = Execute(*region, proof.callback_rva, request.callee_stack - 0x100, std::move(args));
+	const auto result = Execute(*region, proof.callback_rva, request.callee_stack - stack_delta, args,
+		resume_rva ? external_base + resume_rva : 0);
 	events.push_back("callback-exit");
 	return result;
+}
+
+void AbiEnvironment::WriteRecord(uint64_t address, const FixtureRecord &record)
+{
+	Write(address + offsetof(FixtureRecord, key), Known(32, record.key));
+	Write(address + offsetof(FixtureRecord, amount), Known(32, record.amount));
+	Write(address + offsetof(FixtureRecord, flags), Known(32, record.flags));
+}
+
+uint64_t CallbackResult(const SourceExecutionResult &result)
+{
+	const auto &value = result.state.registers[0];
+	if (result.status != SourceExecutionStatus::Returned || value.defined_mask != ~uint64_t(0))
+		throw std::runtime_error("The business callback did not produce a fully defined Win64 result at its original return port");
+	return value.value;
+}
+
+uint64_t AbiEnvironment::LedgerCall(const SourceEffectRequest &request)
+{
+	const auto value = [&](size_t index) { return request.arguments.at(index).value; };
+	const uint64_t ledger = value(0);
+	const uint64_t next = value(1);
+	const auto score = static_cast<uint32_t>(value(2));
+	const auto flags = static_cast<uint32_t>(value(4));
+	const auto read = [&](size_t offset) { return static_cast<uint32_t>(Read(ledger + offset, 32).value); };
+	const auto set = [&](size_t offset, uint32_t data) { Write(ledger + offset, Known(32, data)); };
+	const auto append = [&](uint32_t event) {
+		const auto count = read(offsetof(FixtureLedger, event_count));
+		if (count < 16) {
+			set(offsetof(FixtureLedger, events) + count * sizeof(uint32_t), event);
+			set(offsetof(FixtureLedger, event_count), count + 1);
+		}
+	};
+	append(0x10000000u | (score & 0xffffu));
+	if (next) {
+		const auto address = next + offsetof(FixtureRecord, amount);
+		const auto amount = static_cast<uint32_t>(Read(address, 32).value) + (score & 7u) + 1;
+		Write(address, Known(32, amount));
+		append(0x20000000u | (amount & 0xffffu));
+	}
+	if ((flags & fixture_reenter) && !read(offsetof(FixtureLedger, depth))) {
+		set(offsetof(FixtureLedger, depth), 1);
+		set(offsetof(FixtureLedger, reentries), read(offsetof(FixtureLedger, reentries)) + 1);
+		append(0x30000000u);
+		// Win64 callee push RDI and the original 0x70-byte stack allocation.
+		const uint64_t input = request.callee_stack - 0x78 + 0x40;
+		const uint64_t output = request.callee_stack - 0x78 + 0x50;
+		WriteRecord(input, {17, 3, 0});
+		WriteRecord(output, {});
+		const auto callback = Reenter(request, {input, output, 1, ledger}, 0x80, 0x11b4);
+		Write(ledger + offsetof(FixtureLedger, nested_result), Known(64, CallbackResult(callback)));
+		append(0x40000000u | (static_cast<uint32_t>(Read(output + offsetof(FixtureRecord, amount), 32).value) & 0xffffu));
+		set(offsetof(FixtureLedger, depth), read(offsetof(FixtureLedger, depth)) - 1);
+	}
+	if (!(flags & fixture_audit_error))
+		return 0;
+	append(0x50000000u);
+	return 1;
+}
+
+uint64_t AbiEnvironment::MiniCall(const SourceEffectRequest &request)
+{
+	const auto a = static_cast<uint32_t>(request.arguments.at(0).value);
+	const auto b = static_cast<uint32_t>(request.arguments.at(1).value);
+	const uint64_t context = request.arguments.at(2).value;
+	const auto read = [&](size_t offset) { return static_cast<uint32_t>(Read(context + offset, 32).value); };
+	const auto set = [&](size_t offset, uint32_t data) { Write(context + offset, Known(32, data)); };
+	set(offsetof(FixtureMiniContext, calls), read(offsetof(FixtureMiniContext, calls)) + 1);
+	if (read(offsetof(FixtureMiniContext, reenter)) && !read(offsetof(FixtureMiniContext, depth))) {
+		set(offsetof(FixtureMiniContext, depth), 1);
+		set(offsetof(FixtureMiniContext, reentries), read(offsetof(FixtureMiniContext, reentries)) + 1);
+		const auto callback = Reenter(request, {context}, 0x40, 0x12c4);
+		Write(context + offsetof(FixtureMiniContext, nested_result), Known(64, CallbackResult(callback)));
+		set(offsetof(FixtureMiniContext, depth), read(offsetof(FixtureMiniContext, depth)) - 1);
+	}
+	return (uint64_t(a + 0x23u) << 32) | (b ^ 0xa5u);
 }
 
 SourceEffectReply AbiEnvironment::Call(const SourceEffectRequest &request)
@@ -200,6 +298,12 @@ SourceEffectReply AbiEnvironment::Call(const SourceEffectRequest &request)
 		if (callback.status != SourceExecutionStatus::Returned || (callback.state.registers[0].defined_mask & 0xffffffff) != 0xffffffff)
 			throw std::runtime_error("The scalar callback failed to return an observable value");
 		reply.results.push_back(Known(32, callback.state.registers[0].value + value(4)));
+	} else if (proof.id == "business-ledger/FixturePostLedger") {
+		business_calls_.push_back({proof.call_rva, request.callee_stack, value(0), value(1), value(2), value(3), value(4)});
+		reply.results.push_back(Known(32, LedgerCall(request)));
+	} else if (proof.id == "business-ledger/FixtureMiniFinalize") {
+		business_calls_.push_back({proof.call_rva, request.callee_stack, value(0), value(1), value(2), value(3)});
+		reply.results.push_back(Known(64, MiniCall(request)));
 	} else if (import.name == "WriteThenRead" && value(1) == inaccessible && fault_rva_) {
 		Write(value(0), Known(32, 0x201e1a17));
 		events.push_back("external-write");
@@ -225,6 +329,10 @@ SourceEffectReply AbiEnvironment::Perform(const SourceEffectRequest &request)
 	if (!request.has_address)
 		return reply;
 	if (effect.kind == SourceEffectKind::Load) {
+		if (!mini_readable_ && request.address == cell) {
+			reply.outcome = SourceOutcome::Fault;
+			return reply;
+		}
 		reply.outcome = SourceOutcome::Normal;
 		reply.results.push_back(Read(request.address, effect.contract.width));
 	} else if (effect.kind == SourceEffectKind::Store) {
@@ -232,6 +340,96 @@ SourceEffectReply AbiEnvironment::Perform(const SourceEffectRequest &request)
 		Write(request.address, request.arguments.at(0));
 	}
 	return reply;
+}
+
+void AbiEnvironment::PrintRecords(uint64_t address, uint32_t count) const
+{
+	std::cout << '[';
+	for (uint32_t index = 0; index < count; ++index) {
+		const auto current = address + index * sizeof(FixtureRecord);
+		if (index)
+			std::cout << ',';
+		std::cout << '[' << Read(current + offsetof(FixtureRecord, key), 32).value << ','
+			<< Read(current + offsetof(FixtureRecord, amount), 32).value << ','
+			<< Read(current + offsetof(FixtureRecord, flags), 32).value << ']';
+	}
+	std::cout << ']';
+}
+
+void AbiEnvironment::PrintBusinessCalls() const
+{
+	std::cout << "[";
+	for (size_t call = 0; call < business_calls_.size(); ++call) {
+		if (call)
+			std::cout << ',';
+		std::cout << '[';
+		const auto &data = business_calls_[call];
+		for (size_t field = 0; field < data.size(); ++field) {
+			if (field)
+				std::cout << ',';
+			std::cout << data[field];
+		}
+		std::cout << ']';
+	}
+	std::cout << ']';
+}
+
+void AbiEnvironment::RunBusinessCase(const SourceRegionIR &region, uint32_t entry, const std::string &id, const std::string &mode,
+	const std::vector<uint32_t> &data)
+{
+	std::ostringstream record;
+	if (mode == "business-mini") {
+		if (data.size() != 6 || data[4] > 1 || data[5] > 1)
+			throw std::runtime_error("A Mini run requires six original input fields");
+		mini_readable_ = data[4] != 0;
+		Write(cell, Known(32, data[3]));
+		Write(business_context + offsetof(FixtureMiniContext, reenter), Known(32, data[5]));
+		const auto result = Execute(region, entry, fixture_stack, {data[0], data[1], data[2], cell, business_context});
+		const bool fault = result.status == SourceExecutionStatus::Fault && result.fault == SourceFaultKind::Memory;
+		if (!fault && result.status != SourceExecutionStatus::Returned)
+			throw std::runtime_error("Mini source execution failed at RVA " + std::to_string(result.origin.instruction_rva) + ": " + result.detail);
+		const uint64_t value = fault ? UINT64_C(0xfedcba9876543210) : CallbackResult(result);
+		record << "\"returned\":\"0x" << std::hex << value << "\",\"calls\":" << std::dec
+			<< Read(business_context + offsetof(FixtureMiniContext, calls), 32).value
+			<< ",\"reentries\":" << Read(business_context + offsetof(FixtureMiniContext, reentries), 32).value
+			<< ",\"depth_after\":" << Read(business_context + offsetof(FixtureMiniContext, depth), 32).value
+			<< ",\"nested_result\":\"0x" << std::hex << Read(business_context + offsetof(FixtureMiniContext, nested_result), 64).value
+			<< "\",\"exception_code\":\"" << (fault ? "0xc0000005" : "0x0")
+			<< "\",\"exception_access\":0,\"fault_rva\":" << std::dec << (fault ? result.origin.instruction_rva : 0);
+	} else {
+		if (data.size() < 2 || data[0] > 1 || data[1] > 16 || data.size() != 2 + 3 * data[1])
+			throw std::runtime_error("A batch run requires the original alias flag and complete record array");
+		const uint32_t count = data[1];
+		for (uint32_t index = 0; index < count; ++index) {
+			WriteRecord(batch_input + index * sizeof(FixtureRecord), {data[2 + index * 3], data[3 + index * 3], data[4 + index * 3]});
+			WriteRecord(batch_output + index * sizeof(FixtureRecord), {0xaaaaaaaa, 0xbbbbbbbb, 0xcccccccc});
+		}
+		const auto input = count ? batch_input : 0;
+		const auto output = count ? (data[0] ? batch_input : batch_output) : 0;
+		const auto result = Execute(region, entry, fixture_stack, {input, output, count, business_context});
+		if (result.status != SourceExecutionStatus::Returned)
+			throw std::runtime_error("Batch source execution failed at RVA " + std::to_string(result.origin.instruction_rva) + ": " + result.detail);
+		const auto value = CallbackResult(result);
+		std::cout << id << " {\"returned\":\"0x" << std::hex << value << "\",\"input\":" << std::dec;
+		PrintRecords(input, count);
+		std::cout << ",\"output\":";
+		PrintRecords(output, count);
+		std::cout << ",\"events\":[";
+		const auto recorded = Read(business_context + offsetof(FixtureLedger, event_count), 32).value;
+		for (uint32_t index = 0; index < recorded; ++index) {
+			if (index)
+				std::cout << ',';
+			std::cout << Read(business_context + offsetof(FixtureLedger, events) + index * sizeof(uint32_t), 32).value;
+		}
+		record << "],\"reentries\":" << Read(business_context + offsetof(FixtureLedger, reentries), 32).value
+			<< ",\"depth_after\":" << Read(business_context + offsetof(FixtureLedger, depth), 32).value
+			<< ",\"nested_result\":\"0x" << std::hex << Read(business_context + offsetof(FixtureLedger, nested_result), 64).value << '"';
+	}
+	if (mode == "business-mini")
+		std::cout << id << " {";
+	std::cout << record.str() << ",\"reference_callback_activations\":" << std::dec << callbacks << ",\"reference_calls\":";
+	PrintBusinessCalls();
+	std::cout << "}\n";
 }
 
 } // namespace
@@ -244,8 +442,13 @@ int RunAbiReplay(int argc, char **argv)
 	core.SetRegionVMReportRoot(argv[3]);
 	if (!core.Open(argv[2]))
 		return 3;
-	if (core.Compile())
+	try {
+		if (core.Compile())
+			return 3;
+	} catch (const std::exception &failure) {
+		std::cerr << core.regionvm_result().stage << ' ' << core.regionvm_result().reason << ": " << failure.what() << '\n';
 		return 3;
+	}
 	const auto &build = core.regionvm_result();
 	if (!build.interface_contracts_verified || !build.verified_contracts || !build.source_regions ||
 		build.source_regions->size() != 1 || !build.call_frames || !build.interface_bindings) {
@@ -254,6 +457,29 @@ int RunAbiReplay(int argc, char **argv)
 	}
 	uint64_t supplied = 0;
 	const std::string mode = argv[4];
+	if (mode == "business-mini" || mode == "business-batch") {
+		std::string line;
+		while (std::getline(std::cin, line)) {
+			std::istringstream row(line);
+			uint32_t entry = 0, operand = 0;
+			std::string id;
+			std::vector<uint32_t> operands;
+			if (!(row >> id >> entry))
+				return 2;
+			while (row >> operand)
+				operands.push_back(operand);
+			if (!row.eof())
+				return 2;
+			try {
+				AbiEnvironment environment(build, *core.input_file()->item(0), 0, true);
+				environment.RunBusinessCase(build.source_regions->front(), entry, id, mode, operands);
+			} catch (const std::exception &failure) {
+				std::cerr << id << ": " << failure.what() << '\n';
+				return 4;
+			}
+		}
+		return 0;
+	}
 	if (mode != "borrow" && mode != "caller" && mode != "fault" && mode != "unreviewed")
 		return 2;
 	while (std::cin >> std::hex >> supplied) {

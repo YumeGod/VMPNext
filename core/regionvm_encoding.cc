@@ -8,6 +8,7 @@
 #include <iterator>
 #include <limits>
 #include <numeric>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -280,8 +281,43 @@ EncodingPlan BuildLayout(const SourceRegionIR &source, SourceBlockId cut, Layout
 	return layout;
 }
 
+bool PreservesRegister(const SourceRegionIR &source, size_t reg)
+{
+	for (const SourceBlock &block : source.blocks) {
+		if (!block.input.registers[reg].valid() || block.input.registers[reg] != block.output.registers[reg])
+			return false;
+		const auto phi = std::find_if(block.phis.begin(), block.phis.end(), [&](const SourcePhi &node) { return node.value == block.input.registers[reg]; });
+		if (phi == block.phis.end())
+			return false;
+		for (const SourcePhiInput &incoming : phi->incoming) {
+			if (incoming.edge.index >= source.edges.size())
+				return false;
+			const SourceEdge &edge = source.edges[incoming.edge.index];
+			if (edge.from.block.valid()) {
+				if (edge.from.block.index >= source.blocks.size() ||
+					source.blocks[edge.from.block.index].output.registers[reg] != incoming.value)
+					return false;
+			} else {
+				const auto entry = std::find_if(source.entries.begin(), source.entries.end(), [&](const SourceEntry &root) { return root.edge == edge.id; });
+				if (entry == source.entries.end() || entry->state.registers[reg] != incoming.value)
+					return false;
+			}
+		}
+	}
+	for (const SourceEdge &edge : source.edges) {
+		if (edge.to.exit.index < source.exits.size() && (edge.from.block.index >= source.blocks.size() ||
+			source.exits[edge.to.exit.index].state.registers[reg] != source.blocks[edge.from.block.index].input.registers[reg]))
+			return false;
+	}
+	return true;
+}
+
 bool CollectLiveValues(const SourceRegionIR &source, std::vector<bool> &needed)
 {
+	std::array<bool, 16> unchanged{};
+	// The Win64 native fragment leaves these registers in their original ABI locations.
+	for (unsigned reg : {3u, 5u, 6u, 7u, 12u, 13u, 14u, 15u})
+		unchanged[reg] = PreservesRegister(source, reg);
 	std::vector<std::vector<SourceValueId>> predecessors(source.values.size());
 	for (const SourceBlock &block : source.blocks) {
 		for (const SourcePhi &phi : block.phis) {
@@ -306,7 +342,10 @@ bool CollectLiveValues(const SourceRegionIR &source, std::vector<bool> &needed)
 		}
 	}
 	for (const SourceExit &exit : source.exits) {
-		pending.insert(pending.end(), exit.state.registers.begin(), exit.state.registers.end());
+		for (size_t reg = 0; reg < exit.state.registers.size(); ++reg) {
+			if (!unchanged[reg])
+				pending.push_back(exit.state.registers[reg]);
+		}
 		pending.insert(pending.end(), exit.state.flags.begin(), exit.state.flags.end());
 		pending.push_back(exit.state.rflags_rest);
 		if (exit.destination.valid())

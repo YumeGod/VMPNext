@@ -144,6 +144,15 @@ bool CompileRegionVMArchitecture(IArchitecture &architecture, Script *script, Bu
 		}
 	}
 
+	build.stage = "region-rewrite";
+	build.region_rewrites = std::make_shared<std::vector<RegionRewrite>>();
+	for (const SourceRegionIR &source : *build.source_regions) {
+		RegionRewrite rewrite;
+		rewrite.region_id = source.region_id;
+		if (!PlanRegionCandidates(source, rewrite.candidates, build.error))
+			return false;
+		build.region_rewrites->push_back(std::move(rewrite));
+	}
 	build.stage = "backend";
 	return project_xml::Fail(build.error, SourceLocation(), "backend-not-ready", language[lsRegionVMBackendNotReady]);
 }

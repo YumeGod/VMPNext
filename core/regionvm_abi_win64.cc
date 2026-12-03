@@ -12,6 +12,7 @@
 #include "intel.h"
 
 #include <algorithm>
+#include <deque>
 #include <set>
 
 namespace regionvm {
@@ -19,7 +20,10 @@ namespace {
 
 using project_xml::Fail;
 constexpr int64_t maximum_frame = int64_t(1) << 30;
+constexpr int64_t first_incoming_stack_argument = 40;
 const std::array<uint8_t, 4> argument_registers{{regECX, regEDX, regR8, regR9}};
+const std::array<uint8_t, 7> volatile_registers{{regEAX, regECX, regEDX, regR8, regR9, regR10, regR11}};
+constexpr uint8_t no_register = uint8_t(-1);
 
 struct Value {
 	Win64ValueOrigin origin = Win64ValueOrigin::RegisterValue;
@@ -27,7 +31,63 @@ struct Value {
 	uint32_t code_rva = 0;
 	uint32_t definition_rva = 0;
 	uint8_t width = 0;
+	uint8_t incoming_register = no_register;
+	bool may_be_null = false;
+	bool local_dependency = false;
+	bool bounded_offset = false;
+	uint64_t offset_limit = 0;
 };
+
+bool IsCallerAddress(const Value &value)
+{
+	return value.origin == Win64ValueOrigin::CallerAddress ||
+		(value.origin == Win64ValueOrigin::IncomingRegister &&
+			std::find(argument_registers.begin(), argument_registers.end(), value.incoming_register) != argument_registers.end());
+}
+
+bool SameValue(const Value &left, const Value &right)
+{
+	return left.origin == right.origin && left.stack_offset == right.stack_offset && left.code_rva == right.code_rva &&
+		left.definition_rva == right.definition_rva && left.width == right.width && left.incoming_register == right.incoming_register &&
+		left.may_be_null == right.may_be_null && left.local_dependency == right.local_dependency &&
+		left.bounded_offset == right.bounded_offset && left.offset_limit == right.offset_limit;
+}
+
+Value MergeValue(const Value &left, const Value &right)
+{
+	if (SameValue(left, right))
+		return left;
+	Value result;
+	result.local_dependency = left.local_dependency || right.local_dependency;
+	if (left.width != right.width)
+		return result;
+	result.width = left.width;
+	result.definition_rva = left.definition_rva == right.definition_rva ? left.definition_rva : 0;
+	const bool same_origin = left.origin == right.origin && left.stack_offset == right.stack_offset &&
+		left.code_rva == right.code_rva && left.incoming_register == right.incoming_register;
+	if (same_origin) {
+		result.origin = left.origin;
+		result.stack_offset = left.stack_offset;
+		result.code_rva = left.code_rva;
+		result.incoming_register = left.incoming_register;
+		result.may_be_null = left.may_be_null || right.may_be_null;
+	} else {
+		const Value &address = left.origin == Win64ValueOrigin::NullAddress ? right : left;
+		const bool null_or_same_caller = left.origin == Win64ValueOrigin::NullAddress || right.origin == Win64ValueOrigin::NullAddress ||
+			(IsCallerAddress(left) && IsCallerAddress(right) && left.incoming_register == right.incoming_register);
+		if (null_or_same_caller && IsCallerAddress(address)) {
+			result.origin = Win64ValueOrigin::CallerAddress;
+			result.incoming_register = address.incoming_register;
+			result.may_be_null = left.may_be_null || right.may_be_null ||
+				left.origin == Win64ValueOrigin::NullAddress || right.origin == Win64ValueOrigin::NullAddress;
+		}
+	}
+	if (left.bounded_offset && right.bounded_offset) {
+		result.bounded_offset = true;
+		result.offset_limit = std::max(left.offset_limit, right.offset_limit);
+	}
+	return result;
+}
 
 bool FrameDisplacement(uint64_t encoded, int64_t &offset)
 {
@@ -49,26 +109,37 @@ bool Overlaps(int64_t left, int64_t left_size, int64_t right, int64_t right_size
 
 class FrameState {
 public:
-	FrameState();
-	bool Observe(const SourceInstruction &instruction, const std::map<uint32_t, uint32_t> &code_addresses);
+	explicit FrameState(uint16_t caller_objects = 0);
+	bool Observe(const SourceInstruction &instruction, const std::map<uint32_t, uint32_t> &code_addresses, bool leaf = false);
 	Value Argument(const Win64Argument &where) const;
+	bool Merge(const FrameState &incoming, bool &changed);
+	void ApplyCall(uint32_t outgoing_bytes, bool frame_escaped);
+	bool RestoredNonvolatile() const;
 	int64_t stack() const { return stack_; }
 
 private:
 	bool StackAddress(const SourceOperand &operand, int64_t &offset) const;
-	bool Move(const SourceInstruction &instruction);
+	bool CallerMemory(const SourceOperand &operand) const;
+	Value Read(const SourceOperand &operand) const;
+	bool Move(const SourceInstruction &instruction, bool leaf);
 	bool MoveStack(int64_t offset);
-	bool DefineScalar(const SourceOperand &destination, uint32_t rva);
+	bool Scalar(const SourceInstruction &instruction);
 	void Store(int64_t stack_offset, const Value &value);
+	void ForgetStack(int64_t start, int64_t size);
 	int64_t stack_ = 0;
+	uint16_t caller_objects_ = 0;
+	bool local_value_lost_ = false;
+	bool incoming_stack_modified_ = false;
 	std::array<Value, 16> registers_{};
 	std::map<int64_t, Value> stack_slots_;
 };
 
-FrameState::FrameState()
+FrameState::FrameState(uint16_t caller_objects) : caller_objects_(caller_objects)
 {
-	for (Value &reg : registers_)
-		reg.origin = Win64ValueOrigin::IncomingRegister;
+	for (size_t index = 0; index < registers_.size(); ++index) {
+		registers_[index].origin = Win64ValueOrigin::IncomingRegister;
+		registers_[index].incoming_register = static_cast<uint8_t>(index);
+	}
 }
 
 bool FrameState::StackAddress(const SourceOperand &operand, int64_t &offset) const
@@ -91,14 +162,94 @@ bool FrameState::StackAddress(const SourceOperand &operand, int64_t &offset) con
 	return offset >= -maximum_frame && offset <= maximum_frame;
 }
 
-void FrameState::Store(int64_t stack_offset, const Value &value)
+bool FrameState::CallerMemory(const SourceOperand &operand) const
+{
+	if (!(operand.native_kind & otMemory) || operand.has_relocation || operand.address_width != 64)
+		return false;
+	const uint16_t addressing = operand.native_kind & ~(otMemory | otValue);
+	const auto caller_object = [this](uint8_t reg) {
+		if (reg >= registers_.size())
+			return false;
+		const Value &base = registers_[reg];
+		return IsCallerAddress(base) && base.incoming_register < registers_.size() &&
+			(caller_objects_ & (uint16_t(1) << base.incoming_register));
+	};
+	if (addressing == otRegistr)
+		return operand.scale_shift == 0 && caller_object(operand.reg);
+	if (addressing != otBaseRegistr && addressing != (otBaseRegistr | otRegistr))
+		return false;
+	if (!caller_object(operand.base_reg))
+		return false;
+	return addressing == otBaseRegistr || (operand.reg < registers_.size() && operand.scale_shift <= 3 &&
+		registers_[operand.reg].bounded_offset && !registers_[operand.reg].local_dependency &&
+		registers_[operand.reg].offset_limit <= (uint64_t(INT64_MAX) >> operand.scale_shift));
+}
+
+Value FrameState::Read(const SourceOperand &operand) const
+{
+	if (operand.native_kind == otRegistr && operand.reg < registers_.size()) {
+		Value value = registers_[operand.reg];
+		if (operand.reg == regESP) {
+			value.origin = Win64ValueOrigin::SourceStackAddress;
+			value.stack_offset = stack_;
+			value.local_dependency = true;
+		}
+		return value;
+	}
+	if (operand.native_kind == otHiPartRegistr && operand.reg < registers_.size()) {
+		Value fragment;
+		fragment.local_dependency = registers_[operand.reg].local_dependency;
+		return fragment;
+	}
+	if (operand.native_kind == otValue && !operand.has_relocation) {
+		Value value;
+		if (operand.value == 0)
+			value.origin = Win64ValueOrigin::NullAddress;
+		value.bounded_offset = operand.value <= UINT32_MAX;
+		value.offset_limit = value.bounded_offset ? operand.value : 0;
+		return value;
+	}
+	int64_t offset = 0;
+	if (StackAddress(operand, offset)) {
+		const auto prior = stack_slots_.find(offset);
+		if (prior != stack_slots_.end() && prior->second.width == operand.width)
+			return prior->second;
+		for (const auto &slot : stack_slots_) {
+			if (slot.second.local_dependency && Overlaps(offset, operand.width / 8, slot.first, slot.second.width / 8)) {
+				Value unknown;
+				unknown.local_dependency = true;
+				return unknown;
+			}
+		}
+		if (!incoming_stack_modified_ && operand.width == 64 && offset >= first_incoming_stack_argument && offset % 8 == 0) {
+			Value incoming;
+			incoming.origin = Win64ValueOrigin::IncomingStackValue;
+			incoming.stack_offset = offset;
+			return incoming;
+		}
+	}
+	Value unknown;
+	unknown.local_dependency = local_value_lost_;
+	return unknown;
+}
+
+void FrameState::ForgetStack(int64_t start, int64_t size)
 {
 	for (auto slot = stack_slots_.begin(); slot != stack_slots_.end();) {
-		if (Overlaps(stack_offset, value.width / 8, slot->first, slot->second.width / 8))
+		if (Overlaps(start, size, slot->first, slot->second.width / 8)) {
+			if (slot->second.local_dependency && (slot->first < start || slot->first + slot->second.width / 8 > start + size))
+				local_value_lost_ = true;
 			slot = stack_slots_.erase(slot);
-		else
+		} else {
 			++slot;
+		}
 	}
+}
+
+void FrameState::Store(int64_t stack_offset, const Value &value)
+{
+	incoming_stack_modified_ |= stack_offset + value.width / 8 > first_incoming_stack_argument;
+	ForgetStack(stack_offset, value.width / 8);
 	stack_slots_[stack_offset] = value;
 }
 
@@ -112,35 +263,59 @@ bool FrameState::MoveStack(int64_t offset)
 	return true;
 }
 
-bool FrameState::DefineScalar(const SourceOperand &destination, uint32_t rva)
-{
-	if (destination.native_kind != otRegistr || destination.reg >= registers_.size() || destination.reg == regESP ||
-		!destination.width || destination.width > 64)
-		return false;
-	registers_[destination.reg] = {Win64ValueOrigin::RegisterValue, 0, 0, rva, static_cast<uint8_t>(destination.width)};
-	return true;
-}
-
-bool FrameState::Move(const SourceInstruction &instruction)
+bool FrameState::Scalar(const SourceInstruction &instruction)
 {
 	const SourceOperand &destination = instruction.operands[0];
 	const SourceOperand &source = instruction.operands[1];
-	if (!destination.width || destination.width > 64)
+	if (destination.native_kind != otRegistr || destination.reg >= registers_.size() || destination.reg == regESP ||
+		!destination.width || destination.width > 64)
 		return false;
+	const Value prior = Read(destination);
+	const Value input = Read(source);
 	Value value;
-	if (source.native_kind == otRegistr && source.reg < registers_.size() && source.width == 64 && destination.width == 64) {
-		value = registers_[source.reg];
-		if (source.reg == regESP) {
-			value.origin = Win64ValueOrigin::SourceStackAddress;
-			value.stack_offset = stack_;
-		}
-	} else if (source.native_kind & otMemory) {
-		int64_t offset = 0;
-		if (StackAddress(source, offset)) {
-			const auto prior = stack_slots_.find(offset);
-			if (prior != stack_slots_.end() && prior->second.width == 64 && destination.width == 64)
-				value = prior->second;
-		}
+	value.definition_rva = instruction.rva;
+	value.width = static_cast<uint8_t>(destination.width);
+	value.local_dependency = prior.local_dependency || input.local_dependency;
+	const bool clears = destination.width >= 32 && instruction.opcode == cmXor &&
+		source.native_kind == otRegistr && source.reg == destination.reg;
+	if (clears) {
+		value.origin = Win64ValueOrigin::NullAddress;
+		value.local_dependency = false;
+		value.bounded_offset = true;
+	} else if (destination.width == 32 && !value.local_dependency) {
+		value.bounded_offset = true;
+		value.offset_limit = UINT32_MAX;
+	}
+	registers_[destination.reg] = value;
+	return true;
+}
+
+bool FrameState::Move(const SourceInstruction &instruction, bool leaf)
+{
+	const SourceOperand &destination = instruction.operands[0];
+	const SourceOperand &source = instruction.operands[1];
+	if (!destination.width || destination.width > 64 || destination.width % 8)
+		return false;
+	Value value = Read(source);
+	const bool pointer_value = value.origin != Win64ValueOrigin::RegisterValue && value.origin != Win64ValueOrigin::NullAddress;
+	if (pointer_value && (destination.width != 64 || source.width != 64)) {
+		const bool local = value.local_dependency;
+		value = {};
+		value.local_dependency = local;
+	}
+	if (destination.width < 32 && destination.native_kind == otRegistr && destination.reg < registers_.size()) {
+		value.local_dependency = value.local_dependency || registers_[destination.reg].local_dependency;
+		value.origin = Win64ValueOrigin::RegisterValue;
+		value.bounded_offset = false;
+		value.offset_limit = 0;
+	}
+	if (instruction.opcode == cmMovsx || instruction.opcode == cmMovsxd) {
+		value.bounded_offset = value.origin == Win64ValueOrigin::NullAddress;
+		value.offset_limit = 0;
+	}
+	if (destination.width == 32 && !value.local_dependency && !value.bounded_offset) {
+		value.bounded_offset = true;
+		value.offset_limit = UINT32_MAX;
 	}
 	value.width = static_cast<uint8_t>(destination.width);
 	value.definition_rva = instruction.rva;
@@ -151,13 +326,20 @@ bool FrameState::Move(const SourceInstruction &instruction)
 		return true;
 	}
 	int64_t offset = 0;
-	if (!StackAddress(destination, offset) || offset < stack_)
+	if (!StackAddress(destination, offset)) {
+		if (leaf || value.local_dependency || !CallerMemory(destination))
+			return false;
+		incoming_stack_modified_ = true;
+		return true;
+	}
+	const int64_t end = offset + destination.width / 8;
+	if (offset < stack_ || Overlaps(offset, destination.width / 8, 0, 8) || (leaf && end > 40))
 		return false;
 	Store(offset, value);
 	return true;
 }
 
-bool FrameState::Observe(const SourceInstruction &instruction, const std::map<uint32_t, uint32_t> &code_addresses)
+bool FrameState::Observe(const SourceInstruction &instruction, const std::map<uint32_t, uint32_t> &code_addresses, bool leaf)
 {
 	const SourceOperand &destination = instruction.operands[0];
 	const SourceOperand &source = instruction.operands[1];
@@ -168,7 +350,7 @@ bool FrameState::Observe(const SourceInstruction &instruction, const std::map<ui
 	case cmMovsx:
 	case cmMovsxd:
 	case cmMovzx:
-		return Move(instruction);
+		return Move(instruction, leaf);
 	case cmAdd:
 	case cmSub: {
 		int64_t displacement = 0;
@@ -188,28 +370,73 @@ bool FrameState::Observe(const SourceInstruction &instruction, const std::map<ui
 				return true;
 			}
 		}
-		return DefineScalar(destination, instruction.rva);
+		if (instruction.opcode == cmAdd && destination.native_kind == otRegistr && destination.reg < registers_.size() &&
+			destination.width == 64 && source.width == 64) {
+			Value &target = registers_[destination.reg];
+			const Value offset = Read(source);
+			if (IsCallerAddress(target) && !target.may_be_null && offset.bounded_offset && !offset.local_dependency) {
+				target.origin = Win64ValueOrigin::CallerAddress;
+				target.definition_rva = instruction.rva;
+				target.width = 64;
+				return true;
+			}
+		}
+		return Scalar(instruction);
+	}
+	case cmImul: {
+		const Value input = Read(source);
+		if (!source.native_kind || !Scalar(instruction))
+			return false;
+		const SourceOperand &multiplier = instruction.operands[2];
+		Value &value = registers_[destination.reg];
+		if (multiplier.native_kind != otValue || multiplier.has_relocation || multiplier.value > INT32_MAX)
+			return true;
+		value.local_dependency = input.local_dependency;
+		if (!input.bounded_offset || input.local_dependency)
+			return true;
+		const uint64_t limit = destination.width == 32 ? UINT32_MAX : uint64_t(INT64_MAX);
+		if (multiplier.value && input.offset_limit > limit / multiplier.value)
+			return true;
+		value.bounded_offset = true;
+		value.offset_limit = input.offset_limit * multiplier.value;
+		return true;
 	}
 	case cmAnd:
 	case cmOr:
 	case cmXor:
 	case cmInc:
 	case cmDec:
-		return DefineScalar(destination, instruction.rva);
+	case cmShl:
+	case cmShr:
+	case cmSar:
+	case cmRol:
+	case cmRor:
+		return Scalar(instruction);
 	case cmLea: {
-		if (destination.native_kind != otRegistr || destination.reg >= registers_.size() || destination.width != 64)
+		if (destination.native_kind != otRegistr || destination.reg >= registers_.size() ||
+			(destination.width != 32 && destination.width != 64))
 			return false;
 		Value value;
-		value.width = 64;
+		value.width = static_cast<uint8_t>(destination.width);
 		value.definition_rva = instruction.rva;
-		if (StackAddress(source, value.stack_offset)) {
+		if (destination.width == 64 && StackAddress(source, value.stack_offset)) {
 			value.origin = Win64ValueOrigin::SourceStackAddress;
+			value.local_dependency = true;
 		} else {
 			const auto code = code_addresses.find(instruction.rva);
-			if (code != code_addresses.end()) {
+			if (destination.width == 64 && code != code_addresses.end()) {
 				value.origin = Win64ValueOrigin::PublicCodeAddress;
 				value.code_rva = code->second;
+			} else {
+				const bool has_base = (source.native_kind & otBaseRegistr) && source.base_reg < registers_.size();
+				const bool has_index = (source.native_kind & otRegistr) && source.reg < registers_.size();
+				value.local_dependency = (has_base && (source.base_reg == regESP || registers_[source.base_reg].local_dependency)) ||
+					(has_index && (source.reg == regESP || registers_[source.reg].local_dependency));
 			}
+		}
+		if (destination.width == 32 && !value.local_dependency) {
+			value.bounded_offset = true;
+			value.offset_limit = UINT32_MAX;
 		}
 		if (destination.reg == regESP)
 			return value.origin == Win64ValueOrigin::SourceStackAddress && MoveStack(value.stack_offset);
@@ -219,15 +446,30 @@ bool FrameState::Observe(const SourceInstruction &instruction, const std::map<ui
 	case cmPush: {
 		if (destination.width != 64 && destination.width != 32)
 			return false;
-		Value value;
-		if (destination.native_kind == otRegistr && destination.reg < registers_.size())
-			value = registers_[destination.reg];
+		if (destination.native_kind != otRegistr && destination.native_kind != otValue)
+			return false;
+		Value value = Read(destination);
 		value.width = 64;
 		value.definition_rva = instruction.rva;
 		if (!MoveStack(stack_ - 8))
 			return false;
 		Store(stack_, value);
 		return true;
+	}
+	case cmPop: {
+		if (destination.native_kind != otRegistr || destination.reg >= registers_.size() || destination.reg == regESP ||
+			destination.width != 64 || stack_ >= 0)
+			return false;
+		const auto prior = stack_slots_.find(stack_);
+		Value value;
+		if (prior != stack_slots_.end() && prior->second.width == 64)
+			value = prior->second;
+		else
+			value.local_dependency = local_value_lost_;
+		value.width = 64;
+		value.definition_rva = instruction.rva;
+		registers_[destination.reg] = value;
+		return MoveStack(stack_ + 8);
 	}
 	case cmCmp:
 	case cmTest:
@@ -250,42 +492,315 @@ Value FrameState::Argument(const Win64Argument &where) const
 		if (slot != stack_slots_.end())
 			return slot->second;
 	}
-	return Value();
+	Value unknown;
+	unknown.local_dependency = local_value_lost_;
+	return unknown;
+}
+
+bool FrameState::Merge(const FrameState &incoming, bool &changed)
+{
+	if (stack_ != incoming.stack_)
+		return false;
+	const bool had_local_value_lost = local_value_lost_;
+	changed |= !incoming_stack_modified_ && incoming.incoming_stack_modified_;
+	incoming_stack_modified_ |= incoming.incoming_stack_modified_;
+	local_value_lost_ |= incoming.local_value_lost_;
+	for (size_t i = 0; i < registers_.size(); ++i) {
+		const Value combined = MergeValue(registers_[i], incoming.registers_[i]);
+		changed |= !SameValue(registers_[i], combined);
+		registers_[i] = combined;
+	}
+	for (auto slot = stack_slots_.begin(); slot != stack_slots_.end();) {
+		const auto other = incoming.stack_slots_.find(slot->first);
+		if (other == incoming.stack_slots_.end() || slot->second.width != other->second.width) {
+			local_value_lost_ |= slot->second.local_dependency;
+			if (other != incoming.stack_slots_.end())
+				local_value_lost_ |= other->second.local_dependency;
+			slot = stack_slots_.erase(slot);
+			changed = true;
+		} else {
+			const Value combined = MergeValue(slot->second, other->second);
+			changed |= !SameValue(slot->second, combined);
+			slot->second = combined;
+			++slot;
+		}
+	}
+	for (const auto &slot : incoming.stack_slots_) {
+		if (!stack_slots_.count(slot.first))
+			local_value_lost_ |= slot.second.local_dependency;
+	}
+	changed |= had_local_value_lost != local_value_lost_;
+	return true;
+}
+
+void FrameState::ApplyCall(uint32_t outgoing_bytes, bool frame_escaped)
+{
+	for (uint8_t reg : volatile_registers) {
+		registers_[reg] = {};
+		registers_[reg].local_dependency = frame_escaped;
+	}
+	if (frame_escaped) {
+		stack_slots_.clear();
+		local_value_lost_ = true;
+		incoming_stack_modified_ = true;
+	} else {
+		ForgetStack(stack_, outgoing_bytes);
+	}
+}
+
+bool FrameState::RestoredNonvolatile() const
+{
+	for (uint8_t reg : { regEBX, regEBP, regESI, regEDI, regR12, regR13, regR14, regR15 }) {
+		const Value &value = registers_[reg];
+		if (value.origin != Win64ValueOrigin::IncomingRegister || value.incoming_register != reg)
+			return false;
+	}
+	return stack_ == 0;
 }
 
 using Predecessors = std::map<uint32_t, std::set<uint32_t>>;
+using EdgeList = std::vector<const RegionControlEdge *>;
 
-bool FindFramePath(const BoundCallSite &site, const SelectionPlan &selection, const SourceAnalysis &source,
-	const std::set<uint32_t> &public_entries, const Predecessors &predecessors, Win64CallFrame &frame)
+struct FrameGraph {
+	FrameGraph(const SourceAnalysis &source, const RegionOwnershipPlan &ownership, const InterfaceBindingPlan &bindings);
+	const EdgeList &Successors(uint32_t pc) const;
+	bool Owns(uint32_t pc, const std::string &region) const;
+	const RegionOwnershipPlan &ownership;
+	std::map<uint32_t, EdgeList> outgoing;
+	Predecessors predecessors;
+	std::map<uint32_t, uint32_t> code_addresses;
+	std::map<uint32_t, const BoundCallSite *> calls;
+	std::map<uint32_t, uint16_t> caller_objects;
+	std::set<uint32_t> function_entries;
+	std::set<uint32_t> public_entries;
+};
+
+FrameGraph::FrameGraph(const SourceAnalysis &source, const RegionOwnershipPlan &ownership, const InterfaceBindingPlan &bindings)
+	: ownership(ownership)
 {
-	std::set<uint32_t> visited;
-	uint32_t pc = site.instruction_rva;
-	while (visited.insert(pc).second) {
-		const auto member = std::find_if(selection.members.begin(), selection.members.end(), [&](const SelectedMember &selected) {
-			return selected.rva == pc && selected.region_id == site.region_id;
-		});
-		if (member != selection.members.end()) {
-			const auto root = std::find_if(source.roots.begin(), source.roots.end(), [&](const SourceRoot &entry) {
-				return entry.rva == pc && entry.is_code && entry.function_entry;
-			});
-			if (root == source.roots.end() || root->kind == SourceRootKind::ExplicitExternalEntry)
-				return false;
-			const auto incoming = predecessors.find(pc);
-			if (incoming != predecessors.end() && !incoming->second.empty())
-				return false;
-			frame.entry_rva = pc;
-			std::reverse(frame.original_path.begin(), frame.original_path.end());
-			return true;
-		}
-		if (public_entries.count(pc))
-			return false;
-		const auto incoming = predecessors.find(pc);
-		if (incoming == predecessors.end() || incoming->second.size() != 1)
-			return false;
-		pc = *incoming->second.begin();
-		frame.original_path.push_back(pc);
+	for (const RegionControlEdge &edge : ownership.edges) {
+		outgoing[edge.source.from_rva].push_back(&edge);
+		if (edge.kind == RegionEdgeKind::PrivateControl && edge.source.has_target)
+			predecessors[edge.source.target_rva].insert(edge.source.from_rva);
 	}
-	return false;
+	for (const SourceRoot &root : source.roots) {
+		if (root.is_code && root.function_entry && root.kind != SourceRootKind::ExplicitExternalEntry)
+			function_entries.insert(root.rva);
+		if (root.kind == SourceRootKind::RipCodeAddress)
+			code_addresses.emplace(root.origin_rva, root.rva);
+	}
+	for (const RegionEntry &entry : ownership.public_entries)
+		public_entries.insert(entry.rva);
+	for (const BoundCallSite &site : bindings.sites)
+		calls.emplace(site.instruction_rva, &site);
+	for (const BoundCallback &callback : bindings.callbacks) {
+		uint16_t objects = 0;
+		for (const Win64Argument &argument : callback.shape.arguments) {
+			if (argument.type == InterfaceType::Pointer && argument.location == Win64ArgumentLocation::IntegerRegister)
+				objects |= uint16_t(1) << argument_registers.at(argument.register_index);
+		}
+		const auto shape = caller_objects.emplace(callback.entry_rva, objects);
+		shape.first->second &= objects;
+	}
+}
+
+const EdgeList &FrameGraph::Successors(uint32_t pc) const
+{
+	static const EdgeList empty;
+	const auto found = outgoing.find(pc);
+	return found == outgoing.end() ? empty : found->second;
+}
+
+bool FrameGraph::Owns(uint32_t pc, const std::string &region) const
+{
+	const auto instruction = ownership.instructions.find(pc);
+	return instruction != ownership.instructions.end() && instruction->second.region_id == region;
+}
+
+bool FindFrameNodes(const BoundCallSite &site, const SelectionPlan &selection, const FrameGraph &graph,
+	std::set<uint32_t> &nodes, Win64CallFrame &frame, uint32_t &failed_pc)
+{
+	std::set<uint32_t> candidates;
+	for (const SelectedMember &member : selection.members) {
+		if (member.region_id == site.region_id)
+			candidates.insert(member.rva);
+	}
+	std::vector<uint32_t> pending{site.instruction_rva};
+	bool found_entry = false;
+	while (!pending.empty()) {
+		const uint32_t pc = pending.back();
+		pending.pop_back();
+		if (!nodes.insert(pc).second)
+			continue;
+		failed_pc = pc;
+		if (!graph.Owns(pc, site.region_id))
+			return false;
+		const auto incoming = graph.predecessors.find(pc);
+		if (candidates.count(pc)) {
+			if (!graph.function_entries.count(pc) || incoming != graph.predecessors.end() || found_entry)
+				return false;
+			found_entry = true;
+			frame.entry_rva = pc;
+			continue;
+		}
+		if (graph.public_entries.count(pc) || graph.function_entries.count(pc) || incoming == graph.predecessors.end())
+			return false;
+		pending.insert(pending.end(), incoming->second.begin(), incoming->second.end());
+		if (incoming->second.size() > 1)
+			frame.merge_rvas.push_back(pc);
+	}
+	frame.original_frame_rvas.assign(nodes.begin(), nodes.end());
+	std::sort(frame.merge_rvas.begin(), frame.merge_rvas.end());
+	return found_entry;
+}
+
+struct FrameFlow {
+	std::map<uint32_t, FrameState> before;
+	std::map<uint32_t, uint32_t> first_predecessor;
+	uint32_t failed_pc = 0;
+	bool inconsistent_stack = false;
+};
+
+// The call continuation can return to the same call. Use the pre-state only
+// after the states from all incoming paths have reached a fixed point.
+template <typename Transfer>
+bool FollowFrames(uint32_t entry, const FrameState &entry_state, FrameFlow &flow, Transfer transfer)
+{
+	std::deque<uint32_t> pending{entry};
+	std::set<uint32_t> queued{entry};
+	flow.before.emplace(entry, entry_state);
+	while (!pending.empty()) {
+		const uint32_t pc = pending.front();
+		pending.pop_front();
+		queued.erase(pc);
+		FrameState after = flow.before.at(pc);
+		std::vector<uint32_t> next;
+		if (!transfer(pc, after, next)) {
+			flow.failed_pc = pc;
+			return false;
+		}
+		for (uint32_t target : next) {
+			const auto state = flow.before.emplace(target, after);
+			bool changed = state.second;
+			if (state.second) {
+				flow.first_predecessor.emplace(target, pc);
+			} else if (!state.first->second.Merge(after, changed)) {
+				flow.failed_pc = target;
+				flow.inconsistent_stack = true;
+				return false;
+			}
+			if (changed && queued.insert(target).second)
+				pending.push_back(target);
+		}
+	}
+	return true;
+}
+
+bool ProveLocalLeaf(uint32_t entry, const std::string &region, const SourceAnalysis &source, const FrameGraph &graph)
+{
+	bool has_return = false;
+	FrameFlow flow;
+	if (!graph.function_entries.count(entry) || graph.predecessors.count(entry))
+		return false;
+	const bool proved = FollowFrames(entry, FrameState(), flow, [&](uint32_t pc, FrameState &state, std::vector<uint32_t> &next) {
+		const auto found = source.instructions.find(pc);
+		if (found == source.instructions.end() || !graph.Owns(pc, region) ||
+			(pc != entry && (graph.public_entries.count(pc) || graph.function_entries.count(pc))))
+			return false;
+		const SourceInstruction &instruction = found->second;
+		const EdgeList &edges = graph.Successors(pc);
+		if (instruction.opcode == cmRet) {
+			has_return = true;
+			return edges.size() == 1 && edges.front()->kind == RegionEdgeKind::Return &&
+				!instruction.operands[0].native_kind && state.RestoredNonvolatile();
+		}
+		if (edges.empty() || !state.Observe(instruction, graph.code_addresses, true))
+			return false;
+		for (const auto *edge : edges) {
+			if (edge->kind != RegionEdgeKind::PrivateControl || !edge->source.has_target)
+				return false;
+			next.push_back(edge->source.target_rva);
+		}
+		return true;
+	});
+	return proved && has_return;
+}
+
+bool ObserveCall(uint32_t pc, uint32_t continuation, const std::string &region, const SourceAnalysis &source,
+	const FrameGraph &graph, std::map<uint32_t, bool> &leaves, FrameState &frame)
+{
+	uint32_t outgoing_bytes = 32;
+	bool frame_escaped = false;
+	const auto existing = graph.calls.find(pc);
+	if (existing != graph.calls.end()) {
+		const BoundCallSite &call = *existing->second;
+		if (!call.has_continuation || call.continuation_rva != continuation || call.targets.empty())
+			return false;
+		for (const BoundCallTarget &target : call.targets) {
+			outgoing_bytes = std::max(outgoing_bytes, target.shape.outgoing_bytes);
+			for (const Win64Argument &argument : target.shape.arguments) {
+				const Value actual = frame.Argument(argument);
+				frame_escaped |= actual.local_dependency || (argument.type == InterfaceType::Pointer &&
+					!IsCallerAddress(actual) && actual.origin != Win64ValueOrigin::NullAddress && actual.origin != Win64ValueOrigin::IncomingStackValue);
+			}
+		}
+	} else {
+		const EdgeList &edges = graph.Successors(pc);
+		const auto target = std::find_if(edges.begin(), edges.end(), [](const RegionControlEdge *edge) {
+			return edge->kind == RegionEdgeKind::PrivateCall && edge->source.has_target && edge->source.kind == SourceEdgeKind::DirectCall;
+		});
+		if (edges.size() != 2 || target == edges.end())
+			return false;
+		const uint32_t entry = (*target)->source.target_rva;
+		const auto proof = leaves.emplace(entry, false);
+		if (proof.second)
+			proof.first->second = ProveLocalLeaf(entry, region, source, graph);
+		if (!proof.first->second)
+			return false;
+	}
+	if ((frame.stack() + 8) % 16 || frame.stack() + outgoing_bytes > 0)
+		return false;
+	frame.ApplyCall(outgoing_bytes, frame_escaped);
+	return true;
+}
+
+bool ProveFrameFlow(const BoundCallSite &site, const SourceAnalysis &source, const FrameGraph &graph,
+	const std::set<uint32_t> &nodes, Win64CallFrame &witness, FrameFlow &flow)
+{
+	std::map<uint32_t, bool> leaves;
+	const auto entry_objects = graph.caller_objects.find(witness.entry_rva);
+	const FrameState entry_state(entry_objects == graph.caller_objects.end() ? 0 : entry_objects->second);
+	const bool proved = FollowFrames(witness.entry_rva, entry_state, flow, [&](uint32_t pc, FrameState &state, std::vector<uint32_t> &next) {
+		const auto instruction = source.instructions.find(pc);
+		if (instruction == source.instructions.end())
+			return false;
+		const RegionControlEdge *continuation = nullptr;
+		for (const auto *edge : graph.Successors(pc)) {
+			if (edge->kind != RegionEdgeKind::PrivateControl || !edge->source.has_target || !nodes.count(edge->source.target_rva))
+				continue;
+			next.push_back(edge->source.target_rva);
+			if (edge->source.kind == SourceEdgeKind::CallContinuation)
+				continuation = edge;
+		}
+		if (instruction->second.opcode == cmCall) {
+			if (pc == site.instruction_rva && next.empty())
+				return true;
+			return continuation && next.size() == 1 && ObserveCall(pc, continuation->source.target_rva, site.region_id, source, graph, leaves, state);
+		}
+		return !continuation && state.Observe(instruction->second, graph.code_addresses);
+	});
+	if (!proved)
+		return false;
+	if (flow.before.size() != nodes.size() || !flow.before.count(site.instruction_rva)) {
+		flow.failed_pc = site.instruction_rva;
+		return false;
+	}
+	for (uint32_t pc = site.instruction_rva; pc != witness.entry_rva;) {
+		pc = flow.first_predecessor.at(pc);
+		witness.original_path.push_back(pc);
+	}
+	std::reverse(witness.original_path.begin(), witness.original_path.end());
+	return true;
 }
 
 bool CheckFrameArgument(const CallDescriptor &call, const BoundCallTarget &target, const InterfaceBindingPlan &bindings,
@@ -300,6 +815,10 @@ bool CheckFrameArgument(const CallDescriptor &call, const BoundCallTarget &targe
 	witness.origin = actual.origin;
 	witness.definition_rva = actual.definition_rva;
 	witness.machine_write_width = actual.width;
+	witness.incoming_register = actual.incoming_register;
+	witness.may_be_null = actual.may_be_null || actual.origin == Win64ValueOrigin::NullAddress;
+	if (actual.origin == Win64ValueOrigin::IncomingStackValue)
+		witness.incoming_stack_offset = actual.stack_offset;
 	const InterfaceArgument *argument = nullptr;
 	if (!slot.hidden_return_buffer) {
 		const size_t position = index - (target.shape.return_buffer_bytes ? 1 : 0);
@@ -317,7 +836,8 @@ bool CheckFrameArgument(const CallDescriptor &call, const BoundCallTarget &targe
 	if (slot.type != InterfaceType::Pointer || actual.origin != Win64ValueOrigin::SourceStackAddress) {
 		if (argument && argument->relocatable_sync_borrow)
 			return Fail(error, argument->location, "unverified-effect-claim", "StackBorrow lacks a proved original local address", selector);
-		if (slot.type == InterfaceType::Pointer && actual.origin != Win64ValueOrigin::IncomingRegister)
+		if (slot.type == InterfaceType::Pointer && (actual.local_dependency ||
+			(!IsCallerAddress(actual) && actual.origin != Win64ValueOrigin::NullAddress && actual.origin != Win64ValueOrigin::IncomingStackValue)))
 			return Fail(error, call.location, "unproved-call-pointer-origin", "Cannot distinguish the argument's original host object from a source-local address", selector);
 		return true;
 	}
@@ -346,31 +866,23 @@ bool ProveWin64CallFrames(const ProjectConfig &project, const SelectionPlan &sel
 	std::map<std::string, const CallDescriptor *> descriptors;
 	for (const CallDescriptor &call : project.interfaces.calls)
 		descriptors.emplace(call.id, &call);
-	Predecessors predecessors;
-	for (const RegionControlEdge &edge : ownership.edges) {
-		if (edge.kind == RegionEdgeKind::PrivateControl)
-			predecessors[edge.source.target_rva].insert(edge.source.from_rva);
-	}
-	std::map<uint32_t, uint32_t> code_addresses;
-	for (const SourceRoot &root : source.roots) {
-		if (root.kind == SourceRootKind::RipCodeAddress)
-			code_addresses.emplace(root.origin_rva, root.rva);
-	}
-	std::set<uint32_t> public_entries;
-	for (const RegionEntry &entry : ownership.public_entries)
-		public_entries.insert(entry.rva);
+	const FrameGraph graph(source, ownership, bindings);
 	for (const BoundCallSite &site : bindings.sites) {
 		const std::string selector = "Region=" + site.region_id + ", RVA=" + project_xml::FormatRva(site.instruction_rva);
 		Win64CallFrame ground;
 		ground.call_rva = site.instruction_rva;
-		if (!site.has_continuation || !FindFramePath(site, selection, source, public_entries, predecessors, ground))
-			return Fail(error, SourceLocation(), "unproved-win64-call-frame", "No unique original call path establishes the entry stack contract", selector);
-		FrameState frame;
-		for (uint32_t pc : ground.original_path) {
-			const auto instruction = source.instructions.find(pc);
-			if (instruction == source.instructions.end() || !frame.Observe(instruction->second, code_addresses))
-				return Fail(error, SourceLocation(), "unproved-win64-call-frame", "Stack and argument definitions cannot be established through RVA=" + project_xml::FormatRva(pc), selector);
+		std::set<uint32_t> nodes;
+		uint32_t failed_pc = site.instruction_rva;
+		if (!site.has_continuation || !FindFrameNodes(site, selection, graph, nodes, ground, failed_pc))
+			return Fail(error, SourceLocation(), "unproved-win64-call-frame",
+				"No single function entry establishes all original call paths through RVA=" + project_xml::FormatRva(failed_pc), selector);
+		FrameFlow flow;
+		if (!ProveFrameFlow(site, source, graph, nodes, ground, flow)) {
+			const std::string detail = flow.inconsistent_stack ? "Paths disagree on the original stack pointer at RVA=" :
+				"Stack and argument definitions cannot be established through RVA=";
+			return Fail(error, SourceLocation(), "unproved-win64-call-frame", detail + project_xml::FormatRva(flow.failed_pc), selector);
 		}
+		const FrameState &frame = flow.before.at(site.instruction_rva);
 		ground.stack_offset = frame.stack();
 		for (const BoundCallTarget &target : site.targets) {
 			const auto descriptor = descriptors.find(target.descriptor_id);

@@ -72,6 +72,9 @@
     <ClCompile Include="..\core\regionvm_reviewed_contracts.cc">
       <Filter>src</Filter>
     </ClCompile>
+    <ClCompile Include="..\core\regionvm_rewrite.cc">
+      <Filter>src</Filter>
+    </ClCompile>
     <ClCompile Include="..\core\regionvm_regions.cc">
       <Filter>src</Filter>
     </ClCompile>
@@ -198,6 +201,9 @@
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="..\core\regionvm_reviewed_contracts.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="..\core\regionvm_rewrite.h">
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="..\core\regionvm_regions.h">

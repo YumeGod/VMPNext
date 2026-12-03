@@ -4,10 +4,10 @@
 
 | 交付 | 状态 | 当前结果 |
 | --- | --- | --- |
-| 1. 做出可运行的新后端 | In Progress | Debug 控制台能读取原始 EXE 和 DLL。新生成的 Win64 机器码已在测试进程中按条件前后跳转，并交接编码状态。公开业务工程目前均在生成成品之前退出。 |
+| 1. 做出可运行的新后端 | In Progress | Debug 控制台能沿原始 EXE 和 DLL 的分支、回调和循环构造区域候选。含 74 个基本块的业务区域已得到四种跨块分区。公开业务工程目前均在生成成品之前退出。 |
 | 2. 验收功能和保护强度 | In Progress | 已有旧产品对照和原生业务测试。四项机制各自的产品证据仍待取得。工程结果和独立保护强度分别记录，独立评估还缺分析者与封存样本。 |
 
-主仓库 Debug 已通过 131 项核心、23 项运行时和 15 项控制台用例。71 个原生输入的 672 项源语义对照一致。34 个业务用例已用原生 EXE 和 DLL 各跑一遍，其中 22 个用例的参考执行在两种格式上都与原生结果一致。四项保护机制的成品验证为 0/4。
+主仓库 Debug 已通过 136 项核心、23 项运行时和 15 项控制台用例。71 个原生输入的 672 项源语义对照一致。34 个业务用例分别用原生 EXE 和 DLL 执行，全部 68 次都与源参考执行一致。四项保护机制的成品验证为 0/4。
 
 <details>
 <summary>展开规格编号、依赖和验收明细</summary>
@@ -44,7 +44,7 @@
 | RVM-04 | In Progress | 已对照源表示的访存顺序、局部别名、原子读写与故障；跨外调、语言处理器和最终产物仍待核验。 |
 | RVM-05 | In Progress | 已检查局部双射、保护字的布局、版本、生命期和两臂选边，并在 Windows 实际执行生成的机器码。完整区域的跨边证明、最终 PE 及有限物理投影待验证。 |
 | RVM-06 | In Progress | M2.1 已核对原程序分支、回边、私有调用及返回续点，生成代码的对应执行路径待验证。 |
-| RVM-07 | Pending | M4/M5/M7/M8，同一区域的两份已验证候选和同一窗口的两种电路族，分别生成实际 PE 并执行。 |
+| RVM-07 | In Progress | 普通控制台已按跨块数据或分支条件构造候选。两份全区域等价证明、两类电路各自的最终 PE 和实际执行仍待取得。 |
 | RVM-08 | Pending | M4/M5/M7/M8，双臂及合流的执行轨迹、单次效果提交，两个索引下含容量尾部的完整物理访问序列与逐字节结果。 |
 | RVM-09 | In Progress | 两个真实跨 DLL 调用的原生结果已和源参考执行对照，包括回调访问共用内存。生成代码的递归、线程、ABI 和展开仍待实测。 |
 | RVM-10 | Pending | M5/M6，许可、SDK、最终 PE 公开入口与策略覆盖。 |
@@ -172,5 +172,19 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 主仓库首次增量链接报 `LNK1235`，已保留失败日志与当时的 Core 和控制台中间文件。移开这些构建缓存后，使用相同源文件复跑正式 Debug Test 和 Console，两次退出码均为 0，分别用时 180.276 秒和 0.873 秒。主仓库控制台大小为 24,602,112 字节，SHA-256 为 `5cf9c6d7f0e114b9f5e73de04f8ec777cb17dbb76b425980e0d3803a639a4eb0`。该文件的 14 次普通请求、当次原生业务、44 项双格式源参考对照、10 项编码与原生机器码测试的 XML 以及三类正式证据在 `tmp/regionvm/native-region-integration-main-clean/`，失败初次构建在 `tmp/regionvm/native-region-integration-main/`。上一阶段 `bc6ead0` 的工程报告另校正了 16 个子命令的实际工作目录，修订前后散列在 `tmp/regionvm/source-reference-integrated-main/command-cwd-correction.json`。
 
 四项机制均缺少生成产品的执行证据，全区域候选证明和独立保护强度实测也仍待取得。当前成熟度为 `Bootstrap`。性能、体积和编译耗时按实测产物登记。
+
+## 同一业务在 EXE 和 DLL 上的候选规划与外调
+
+主仓库的 Debug 控制台使用本地注册配置，经普通工程入口运行 20 次。14 次正向请求完成原程序分析和候选规划，以 `backend-not-ready` 结束。六个阴性工程在 EXE 和 DLL 上分别验证了缺少回调证据、替换调用方 PDB、未知回调生存期的严格拒绝。20 次均保留旧输出。基于原始机器码、入口和 Win64 栈的 108 项核对均通过。旧 ABI 的原文件和带附加数据的副本分别通过 263 和 66 项检查。
+
+在 74 块的 C02 用例上，早期控制台枚举八个候选，但每个都分成相同的 39 个窗口。随后按真实数据依赖及分支条件划分，独立从返回值和效果参数反向核对原程序的值流，并按原边核对每个寄存器合流。两种格式现在都得到 39、43、46、50 个窗口的四种分区。C02 有四处数据依赖到达返回值，158 块的 C07 有三处到达外部可见操作的参数。每个候选均覆盖原区域的块和边。本次报告的所选候选和产品摘要仍为空。全区域等价、最终机器码与保护强度各自保留独立门禁。
+
+正式 Debug Test 和 Console 构建分别用时 173.025 秒与 0.885 秒。控制台大小为 25,730,560 字节，SHA-256 为 `7644e28050aa283bd4ebd44717119ed82074d5af213aaf64a10a97ae3d64f38f`。同次构建取得 68/68 项业务源语义对照和 39/39 项固定求解器结果。故意改错一项业务返回值后，成品比较工具在原生 EXE 和 DLL 对照上均定位到相同的失败用例。工程原始记录位于 `tmp/regionvm/business-observed-main/`，其中普通控制台记录的 SHA-256 为 `c902dd9368ddacfb2a2d059585a1289c87be85168d339bb038cc00d9924e3475`，独立窗口核对记录为 `090d1f419a7ed8c67f8b9155004ef2b52068795ff6464fdee13c2aff7a16cdd1`。比较工具的阴性对照位于 `tmp/regionvm/business-rewrite-abi-main/checker-controls/`。
+
+可在仓库根目录运行 `build.bat -Configuration Debug -Target Test` 与 `build.bat -Configuration Debug -Target Console`。将测试输出中 `RegionVM replay evidence` 给出的目录记为 `$run`，以下命令复跑同批业务工程。运行日志、固定求解器及 libffi 的实际参数保存在上述目录的 `commands.json` 和 `review-commands.json`。
+
+```powershell
+python -B tests/regionvm/fixtures/source-ownership/run_fixture.py --suite business --manifest "$run/business/native-business-manifest.json" --console bin/win-x64-debug/VMProtectCon.exe --output tmp/regionvm/business-local-replay
+```
 
 </details>

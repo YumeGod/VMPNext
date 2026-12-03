@@ -44,15 +44,15 @@ bool EvaluateBinding(const LocalExpression &expression, unsigned inputs, uint8_t
 	return false;
 }
 
-bool BuildTruthTable(const LocalRelation &relation, std::vector<uint8_t> &table)
+bool BuildTruthTable(const LocalRelation &relation, std::vector<uint8_t> &table, bool verify_codes = true)
 {
 	if (relation.before.empty() || relation.before.size() > 2 || relation.after.empty() || relation.after.size() > 2 ||
 		relation.bindings.size() != 4 * relation.after.size() ||
-		!std::all_of(relation.before.begin(), relation.before.end(), VerifyTileCode) ||
-		!std::all_of(relation.after.begin(), relation.after.end(), VerifyTileCode))
+		(verify_codes && (!std::all_of(relation.before.begin(), relation.before.end(), VerifyTileCode) ||
+		!std::all_of(relation.after.begin(), relation.after.end(), VerifyTileCode))))
 		return false;
 	const unsigned inputs = static_cast<unsigned>(4 * relation.before.size());
-	table.resize(1u << inputs);
+	table.resize(size_t(1) << inputs);
 	for (unsigned encoded = 0; encoded < table.size(); ++encoded) {
 		uint8_t plaintext = 0;
 		for (size_t group = 0; group < relation.before.size(); ++group)
@@ -260,7 +260,8 @@ Word ConstantWord(uint8_t bits, const BooleanBuilder &builder)
 }
 
 void WriteLocalBit(Word &destination, const TileCode &destination_code, uint8_t bit, LocalExpressionKind operation, uint8_t constant,
-	const Word *source, const TileCode *source_code, uint8_t source_bit, CircuitFamily family, BooleanBuilder &builder)
+	const Word *source, const TileCode *source_code, uint8_t source_bit, CircuitFamily family, BooleanBuilder &builder,
+	std::map<std::vector<uint8_t>, BooleanNetwork> &local_networks)
 {
 	LocalRelation relation;
 	relation.before.push_back(destination_code);
@@ -280,11 +281,17 @@ void WriteLocalBit(Word &destination, const TileCode &destination_code, uint8_t 
 	case LocalExpressionKind::Xor: relation.bindings[bit] = {operation, bit, imported}; break;
 	case LocalExpressionKind::Constant: relation.bindings[bit] = {operation, constant, 0}; break;
 	}
-	BooleanNetwork block;
 	std::vector<uint8_t> truth;
-	if (!BuildTruthTable(relation, truth) || !SynthesizeTruth(std::move(truth), static_cast<unsigned>(4 * relation.before.size()), 4, family, block))
+	if (!BuildTruthTable(relation, truth, false))
 		throw std::logic_error("Cannot prove the local encoded bit binding");
-	const auto result = builder.Inline(block, physical);
+	auto cached = local_networks.find(truth);
+	if (cached == local_networks.end()) {
+		BooleanNetwork block;
+		if (!SynthesizeTruth(truth, static_cast<unsigned>(4 * relation.before.size()), 4, family, block))
+			throw std::logic_error("Cannot synthesize the local encoded bit binding");
+		cached = local_networks.emplace(std::move(truth), std::move(block)).first;
+	}
+	const auto result = builder.Inline(cached->second, physical);
 	std::copy(result.begin(), result.end(), destination.begin());
 }
 
@@ -369,6 +376,20 @@ const TileCode &ArmTile(const TransitionArmPlan &plan, uint32_t group)
 	return plan.temporary_codes.at(group - plan.exit->tiles.size());
 }
 
+uint8_t InitialLocalValue(const TransitionArmPlan &plan, uint32_t group)
+{
+	const EncodingPlan &exit = *plan.exit;
+	if (group >= exit.tiles.size())
+		return 0;
+	uint8_t value = 0;
+	for (unsigned bit = 0; bit < 4; ++bit) {
+		const LayoutBitBinding &binding = plan.bindings[exit.packing[group * 4 + bit]];
+		if (binding.kind == LocalExpressionKind::Constant && binding.left)
+			value |= static_cast<uint8_t>(1u << bit);
+	}
+	return value;
+}
+
 class TransitionBuilder {
 public:
 	TransitionBuilder(const EncodingPlan &entry, CircuitFamily family);
@@ -389,6 +410,7 @@ private:
 	std::vector<uint32_t> logical_locations_;
 	std::array<std::vector<ProtectedWordId>, 4> source_words_;
 	std::array<std::vector<const CouplingPair *>, 3> source_pairings_;
+	std::map<std::vector<uint8_t>, BooleanNetwork> local_networks_;
 };
 
 TransitionBuilder::TransitionBuilder(const EncodingPlan &entry, CircuitFamily family)
@@ -465,13 +487,13 @@ ProtectedWordId TransitionBuilder::LocalWrite(ProtectedWordId destination, const
 	if (operation == LocalExpressionKind::Constant) {
 		if (input_bit > 1)
 			throw std::logic_error("An encoded constant binding must be one bit");
-		WriteLocalBit(next, code, bit, operation, input_bit, nullptr, nullptr, 0, family_, boolean_);
+		WriteLocalBit(next, code, bit, operation, input_bit, nullptr, nullptr, 0, family_, boolean_, local_networks_);
 	} else {
 		const ProtectedWord &source = result_.words.at(input.index);
 		if (source.domain != ProtectedWordDomain::Local)
 			throw std::logic_error("An encoded relation requires a local source word");
 		const TileCode &input_code = source.arm.valid() ? ArmTile(plan, source.group) : entry_.tiles.at(source.group);
-		WriteLocalBit(next, code, bit, operation, 0, &source.bits, &input_code, input_bit, family_, boolean_);
+		WriteLocalBit(next, code, bit, operation, 0, &source.bits, &input_code, input_bit, family_, boolean_, local_networks_);
 		reads.push_back(input);
 	}
 	const ProtectedWordId written = AddWord(plan.exit->id, 0, previous.group, previous.version + 1, previous.arm, next,
@@ -508,7 +530,7 @@ void TransitionBuilder::BuildArm(const TransitionArmPlan &plan)
 	const uint32_t first_temporary = static_cast<uint32_t>(exit.tiles.size());
 	std::vector<ProtectedWordId> destination(exit.tiles.size() + plan.temporary_codes.size());
 	for (uint32_t group = 0; group < destination.size(); ++group) {
-		const Word initial = ConstantWord(ArmTile(plan, group).forward[0], boolean_);
+		const Word initial = ConstantWord(ArmTile(plan, group).forward[InitialLocalValue(plan, group)], boolean_);
 		destination[group] = AddWord(exit.id, 0, group, 0, arm.id, initial, ProtectedWordOperation::Constant);
 	}
 	const auto get_source = [&](uint32_t logical) -> std::pair<ProtectedWordId, uint8_t> {
@@ -546,7 +568,8 @@ void TransitionBuilder::BuildArm(const TransitionArmPlan &plan)
 	}
 	for (size_t location = 0; location < exit.packing.size(); ++location) {
 		const LayoutBitBinding &binding = plan.bindings[exit.packing[location]];
-		bind(static_cast<uint32_t>(location / 4), static_cast<uint8_t>(location % 4), binding);
+		if (binding.kind != LocalExpressionKind::Constant)
+			bind(static_cast<uint32_t>(location / 4), static_cast<uint8_t>(location % 4), binding);
 	}
 	destination.resize(first_temporary);
 	for (uint8_t index = 0; index < exit.coupling.size(); ++index) {
@@ -616,6 +639,13 @@ bool CheckArmPlans(const EncodingPlan &entry, const std::vector<TransitionArmPla
 		[](const LayoutBitBinding &left, const LayoutBitBinding &right) {
 			return left.kind == right.kind && left.left == right.left && left.right == right.right;
 		});
+}
+
+bool TransitionRejected(TransitionFailure *failure, const char *check, uint32_t index = uint32_t(-1))
+{
+	if (failure)
+		*failure = {check, index};
+	return false;
 }
 
 } // namespace
@@ -728,19 +758,19 @@ bool BuildEncodedTransition(const EncodingPlan &entry, const EncodingPlan &exit,
 }
 
 bool BuildTransitionNetwork(const EncodingPlan &entry, const std::vector<TransitionArmPlan> &arms, CircuitFamily family,
-	TransitionNetwork &network)
+	TransitionNetwork &network, TransitionFailure *failure)
 {
 	if (!CheckArmPlans(entry, arms))
-		return false;
+		return TransitionRejected(failure, "arm-plan");
 	try {
 		TransitionBuilder builder(entry, family);
 		TransitionNetwork candidate = builder.Build(arms);
-		if (!VerifyTransitionNetwork(entry, arms, candidate))
+		if (!VerifyTransitionNetwork(entry, arms, candidate, failure))
 			return false;
 		network = std::move(candidate);
 		return true;
 	} catch (const std::logic_error &) {
-		return false;
+		return TransitionRejected(failure, "network-construction");
 	}
 }
 
@@ -778,7 +808,8 @@ bool VerifyConstantWord(const BooleanNetwork &network, const TransitionArmPlan &
 		return false;
 	for (size_t bit = 0; bit < word.bits.size(); ++bit) {
 		const BooleanNode &node = network.nodes.at(word.bits[bit].index);
-		if (node.operation != BooleanOperation::Constant || node.literal != ((ArmTile(plan, word.group).forward[0] >> bit) & 1u))
+		if (node.operation != BooleanOperation::Constant ||
+			node.literal != ((ArmTile(plan, word.group).forward[InitialLocalValue(plan, word.group)] >> bit) & 1u))
 			return false;
 	}
 	return true;
@@ -954,7 +985,7 @@ bool VerifyWordTruth(const EncodingPlan &entry, const EncodingPlan &layout, cons
 		const Word &bits = network.words[id.index].bits;
 		inputs.insert(inputs.end(), bits.begin(), bits.end());
 	}
-	std::vector<uint8_t> truth(1u << inputs.size());
+	std::vector<uint8_t> truth(size_t(1) << inputs.size());
 	if (step.operation == ProtectedWordOperation::LocalBinding) {
 		if (step.destination_bit >= 4)
 			return false;
@@ -980,7 +1011,7 @@ bool VerifyWordTruth(const EncodingPlan &entry, const EncodingPlan &layout, cons
 			else
 				binding = {step.binding, source_bit, 0};
 		}
-		if (!BuildTruthTable(relation, truth))
+		if (!BuildTruthTable(relation, truth, false))
 			return false;
 	} else {
 		const bool forward = step.operation == ProtectedWordOperation::ApplyCoupling;
@@ -1060,7 +1091,8 @@ bool VerifyArmBindings(const EncodingPlan &entry, const TransitionArmPlan &plan,
 			return false;
 	}
 	for (uint32_t location = 0; location < layout.packing.size(); ++location) {
-		if (!bind(location / 4, static_cast<uint8_t>(location % 4), plan.bindings[layout.packing[location]]))
+		const LayoutBitBinding &binding = plan.bindings[layout.packing[location]];
+		if (binding.kind != LocalExpressionKind::Constant && !bind(location / 4, static_cast<uint8_t>(location % 4), binding))
 			return false;
 	}
 	if (current != bindings.size())
@@ -1090,14 +1122,17 @@ bool VerifyArmBindings(const EncodingPlan &entry, const TransitionArmPlan &plan,
 
 } // namespace
 
-bool VerifyTransitionNetwork(const EncodingPlan &entry, const std::vector<TransitionArmPlan> &arms, const TransitionNetwork &network)
+bool VerifyTransitionNetwork(const EncodingPlan &entry, const std::vector<TransitionArmPlan> &arms, const TransitionNetwork &network,
+	TransitionFailure *failure)
 {
+	if (failure)
+		*failure = TransitionFailure();
 	if (!CheckArmPlans(entry, arms) || !ValidBooleanGraph(network.boolean) || network.entry != entry.id ||
 		network.boolean.input_bits != entry.logical_bits.size() || network.published_bits != network.boolean.outputs ||
 		network.published_arm.index >= network.boolean.nodes.size() || network.words.size() != network.operations.size() ||
 		network.arms.size() != arms.size() || network.published_bits.size() != arms.front().exit->logical_bits.size() ||
 		network.eager_pure_arms != (arms.size() == 2))
-		return false;
+		return TransitionRejected(failure, "network-shape");
 	std::set<std::tuple<TransitionArmId, LayoutId, uint8_t, uint32_t, uint32_t>> versions;
 	size_t entry_words = 0;
 	for (size_t index = 0; index < network.words.size(); ++index) {
@@ -1105,19 +1140,21 @@ bool VerifyTransitionNetwork(const EncodingPlan &entry, const std::vector<Transi
 		const ProtectedWordStep &step = network.operations[index];
 		if (word.id.index != index || step.writes != word.id || (word.arm.valid() && word.arm.index >= arms.size()) ||
 			word.layer > 3 || word.domain != (word.layer ? ProtectedWordDomain::Coupled : ProtectedWordDomain::Local))
-			return false;
+			return TransitionRejected(failure, "word-domain", static_cast<uint32_t>(index));
 		const TransitionArmPlan *plan = word.arm.valid() ? &arms[word.arm.index] : nullptr;
 		const EncodingPlan &layout = plan ? *plan->exit : entry;
 		const size_t group_count = layout.tiles.size() + (plan && !word.layer ? plan->temporary_codes.size() : 0);
 		if (word.layout != layout.id || word.group >= group_count ||
 			!versions.emplace(word.arm, word.layout, word.layer, word.group, word.version).second ||
 			std::any_of(word.bits.begin(), word.bits.end(), [&](BooleanValueId bit) { return bit.index >= network.boolean.nodes.size(); }) ||
-			!VerifyWordOperation(network, layout, plan, step, word) || !VerifyWordTruth(entry, layout, plan, network, step, word))
-			return false;
+			!VerifyWordOperation(network, layout, plan, step, word))
+			return TransitionRejected(failure, "word-definition", static_cast<uint32_t>(index));
+		if (!VerifyWordTruth(entry, layout, plan, network, step, word))
+			return TransitionRejected(failure, "word-truth", static_cast<uint32_t>(index));
 		entry_words += step.operation == ProtectedWordOperation::Input;
 	}
 	if (entry_words != entry.tiles.size())
-		return false;
+		return TransitionRejected(failure, "entry-words");
 	std::vector<std::vector<BooleanValueId>> temporary;
 	for (size_t index = 0; index < arms.size(); ++index) {
 		const TransitionArm &arm = network.arms[index];
@@ -1125,31 +1162,31 @@ bool VerifyTransitionNetwork(const EncodingPlan &entry, const std::vector<Transi
 		if (arm.id.index != index || arm.edge != plan.edge || arm.trigger != plan.trigger || arm.target != plan.exit->id ||
 			arm.source_effect.valid() || arm.effect_outcome != uint32_t(-1) ||
 			arm.temporary_output.size() != plan.exit->tiles.size() || !VerifyArmBindings(entry, plan, arm, network))
-			return false;
+			return TransitionRejected(failure, "arm-binding", static_cast<uint32_t>(index));
 		std::vector<BooleanValueId> bits;
 		for (size_t group = 0; group < arm.temporary_output.size(); ++group) {
 			const ProtectedWordId id = arm.temporary_output[group];
 			if (id.index >= network.words.size())
-				return false;
+				return TransitionRejected(failure, "arm-word", static_cast<uint32_t>(index));
 			const ProtectedWord &word = network.words[id.index];
 			if (word.layer != 3 || word.arm != arm.id || word.group != group)
-				return false;
+				return TransitionRejected(failure, "arm-output-domain", static_cast<uint32_t>(index));
 			bits.insert(bits.end(), word.bits.begin(), word.bits.end());
 		}
 		temporary.push_back(std::move(bits));
 	}
 	if (network.arms.size() == 1) {
 		const BooleanNode &selector = network.boolean.nodes[network.published_arm.index];
-		return selector.operation == BooleanOperation::Constant && !selector.literal &&
-			temporary.front() == network.published_bits;
+		return (selector.operation == BooleanOperation::Constant && !selector.literal && temporary.front() == network.published_bits) ||
+			TransitionRejected(failure, "direct-publication");
 	}
 	if (network.published_arm != network.arms[1].predicate)
-		return false;
+		return TransitionRejected(failure, "publication-selector");
 	for (size_t bit = 0; bit < network.published_bits.size(); ++bit) {
 		const std::vector<BooleanValueId> inputs{temporary[0][bit], temporary[1][bit], network.published_arm};
 		const std::vector<uint8_t> truth{0, 1, 0, 1, 0, 0, 1, 1};
 		if (!LocalCut(network.boolean, inputs).Verify({network.published_bits[bit]}, truth))
-			return false;
+			return TransitionRejected(failure, "selected-publication", static_cast<uint32_t>(bit));
 	}
 	return true;
 }

@@ -9,6 +9,7 @@
 #include "regionvm_interface_evidence.h"
 #include "regionvm_regions.h"
 #include "regionvm_reviewed_contracts.h"
+#include "regionvm_rewrite.h"
 #include "regionvm_source_ir.h"
 #include "regionvm_verify.h"
 
@@ -180,6 +181,7 @@ std::string EvidenceJson(const BuildResult &result, const std::string &id)
 		",\n  \"source_analysis_file\": " + (result.source_analysis ? "\"source-analysis.json\"" : "null") +
 		",\n  \"source_lift_file\": " + (result.source_regions ? "\"source-lift.json\"" : "null") +
 		",\n  \"call_binding_file\": " + (result.interface_bindings ? "\"call-binding.json\"" : "null") +
+		",\n  \"region_rewrite_file\": " + (result.region_rewrites ? "\"region-rewrite.json\"" : "null") +
 		",\n  \"observed_hooks\": [";
 	const char *separator = "";
 	for (const auto &hook : result.observed_hooks) {
@@ -586,6 +588,73 @@ std::string SourceLiftJson(const BuildResult &result, const std::string &id)
 	return json;
 }
 
+std::string RegionRewriteJson(const BuildResult &result, const std::string &id)
+{
+	std::string json = "{\n  \"schema_version\": 1,\n  \"scope\": \"build\",\n  \"schema_kind\": \"regionvm-build-region-rewrite\",\n  \"run_id\": " +
+		JsonString(id) + ",\n  \"input_pe_sha256\": " + StringValue(result.input_sha256) + ",\n  \"regions\": ";
+	AppendArray(json, *result.region_rewrites, [](std::string &text, const RegionRewrite &rewrite) {
+		text += "{\"region_id\":" + JsonString(rewrite.region_id) + ",\"selected_candidate\":null,\"candidates\":";
+		AppendArray(text, rewrite.candidates, [](std::string &out, const RegionCandidate &candidate) {
+			out += "{\"ordinal\":" + std::to_string(candidate.ordinal) +
+				",\"carry_circuit\":" + JsonString(candidate.carry_circuit == CarryCircuit::Ripple ? "ripple" : "grouped") +
+				",\"local_circuit\":" + JsonString(candidate.local_circuit == CircuitFamily::AlgebraicNormalForm ? "anf" : "shannon") +
+				",\"consumer_cuts\":";
+			AppendArray(out, candidate.consumer_cuts, [](std::string &item, const ConsumerCut &cut) {
+				item += "{\"kind\":" + JsonString(cut.kind == CutConsumer::Data ? "data" : "guard") +
+					",\"edge\":" + SourceIdJson(cut.edge) + ",\"producer\":" + SourceIdJson(cut.producer) +
+					",\"incoming\":" + SourceIdJson(cut.incoming) + ",\"consumer\":" + SourceIdJson(cut.consumer) +
+					",\"observation_roots\":[";
+				const std::pair<DataObservation, const char *> kinds[] = {
+					{DataObservation::ReturnRax, "return-rax"}, {DataObservation::EffectAddress, "effect-address"},
+					{DataObservation::EffectArgument, "effect-argument"}
+				};
+				const char *separator = "";
+				for (const auto &kind : kinds) {
+					if (cut.observation_roots & static_cast<uint8_t>(kind.first)) {
+						item += separator + JsonString(kind.second);
+						separator = ",";
+					}
+				}
+				item += "]}";
+			});
+			std::string window_graph;
+			AppendArray(window_graph, candidate.windows, [](std::string &item, const RegionWindow &window) {
+				item += "{\"blocks\":";
+				AppendSourceIds(item, window.blocks);
+				item += ",\"internal_edges\":";
+				AppendSourceIds(item, window.internal_edges);
+				item += ",\"outgoing_edges\":";
+				AppendSourceIds(item, window.outgoing);
+				item += std::string(",\"has_effects\":") + (window.has_effects ? "true" : "false") + "}";
+			});
+			std::string digest;
+			if (!Sha256(window_graph, digest))
+				throw std::runtime_error("Cannot hash the planned source window graph");
+			out += ",\"window_graph_sha256\":" + JsonString(digest) + ",\"windows\":" + window_graph;
+			out += ",\"lowered_transitions\":";
+			AppendArray(out, candidate.transitions, [](std::string &item, const RegionTransition &transition) {
+				item += "{\"cut\":" + SourceIdJson(transition.source) + ",\"entry_layout\":" + SourceIdJson(transition.entry) +
+					",\"boolean_nodes\":" + std::to_string(transition.network.boolean.nodes.size()) + ",\"arms\":";
+				AppendArray(item, transition.arms, [](std::string &row, const OwnedTransitionArm &arm) {
+					row += "{\"source_edge\":" + SourceIdJson(arm.witness.edge) + ",\"guard\":" + SourceIdJson(arm.witness.guard) +
+						",\"target_layout\":" + SourceIdJson(arm.target) + ",\"phase_step\":" + std::to_string(arm.witness.rolling.phase_step) +
+						",\"rolling_input\":" + SourceIdJson(arm.witness.rolling_input) + ",\"preceding_edges\":";
+					AppendSourceIds(row, arm.witness.preceding_edges);
+					row += "}";
+				});
+				item += "}";
+			});
+			out += ",\"pending_windows\":";
+			AppendArray(out, candidate.pending_windows, [](std::string &item, const PendingWindow &window) {
+				item += "{\"cut\":" + SourceIdJson(window.source) + ",\"reason\":" + JsonString(window.reason) + "}";
+			});
+			out += "}";
+		});
+		text += "}";
+	});
+	return json + "\n}\n";
+}
+
 const char *CallTransportName(CallTransport transport)
 {
 	switch (transport) {
@@ -633,6 +702,9 @@ const char *FrameValueOriginName(Win64ValueOrigin origin)
 	case Win64ValueOrigin::IncomingRegister: return "incoming-register";
 	case Win64ValueOrigin::SourceStackAddress: return "source-stack-address";
 	case Win64ValueOrigin::PublicCodeAddress: return "public-code-address";
+	case Win64ValueOrigin::CallerAddress: return "caller-address";
+	case Win64ValueOrigin::NullAddress: return "null-address";
+	case Win64ValueOrigin::IncomingStackValue: return "incoming-stack-value";
 	}
 	return "unknown";
 }
@@ -661,12 +733,19 @@ void AppendCallFrame(std::string &json, const Win64CallFrame &frame)
 		",\"descriptor_id\":" + StringValue(frame.descriptor_id) + ",\"rsp_offset_from_entry\":" + std::to_string(frame.stack_offset) +
 		",\"original_path_rvas\":";
 	AppendRvas(json, frame.original_path);
+	json += ",\"original_frame_rvas\":";
+	AppendRvas(json, frame.original_frame_rvas);
+	json += ",\"merge_rvas\":";
+	AppendRvas(json, frame.merge_rvas);
 	json += ",\"arguments\":";
 	AppendArray(json, frame.arguments, [&frame](std::string &text, const Win64ArgumentWitness &argument) {
 		const bool stack = argument.origin == Win64ValueOrigin::SourceStackAddress;
 		text += "{\"origin\":" + JsonString(FrameValueOriginName(argument.origin)) +
-			",\"definition_rva\":" + (argument.machine_write_width ? std::to_string(argument.definition_rva) : "null") +
+			",\"definition_rva\":" + (argument.definition_rva ? std::to_string(argument.definition_rva) : "null") +
 			",\"machine_write_width\":" + (argument.machine_write_width ? std::to_string(argument.machine_write_width) : "null") +
+			",\"incoming_register\":" + (argument.incoming_register != uint8_t(-1) ? std::to_string(argument.incoming_register) : "null") +
+			",\"incoming_stack_offset_from_entry_rsp\":" + (argument.origin == Win64ValueOrigin::IncomingStackValue ? std::to_string(argument.incoming_stack_offset) : "null") +
+			",\"may_be_null\":" + (argument.may_be_null ? "true" : "false") +
 			",\"object_offset_from_entry_rsp\":" + (stack ? std::to_string(argument.source_stack_offset) : "null") +
 			",\"object_offset_from_call_rsp\":" + (stack ? std::to_string(argument.source_stack_offset - frame.stack_offset) : "null") +
 			",\"object_extent\":" + (stack ? std::to_string(argument.source_stack_extent) : "null") +
@@ -774,6 +853,8 @@ std::string CallBindingJson(const BuildResult &result, const std::string &id)
 				",\"call_rva\":" + std::to_string(contract.call_rva) + ",\"iat_rva\":" + std::to_string(contract.iat_rva) +
 				",\"callee_rva\":" + std::to_string(contract.callee_rva) + ",\"callback_rva\":" + (contract.callback_rva ? std::to_string(contract.callback_rva) : "null") +
 				",\"callee_sha256\":" + StringValue(contract.callee_sha256) + ",\"compiler_pdb_sha256\":" + StringValue(contract.pdb_sha256) +
+				",\"callback_argument\":" + (contract.callback_argument != uint32_t(-1) ? std::to_string(contract.callback_argument) : "null") +
+				",\"callback_pdb_sha256\":" + StringValue(contract.callback_pdb_sha256) +
 				",\"source_region\":" + StringValue(contract.source_region) +
 				",\"source_effect\":" + (contract.source_effect != uint32_t(-1) ? std::to_string(contract.source_effect) : "null") +
 				",\"synchronous_callback\":" + (contract.synchronous_callback ? "true" : "false") +
@@ -1006,6 +1087,8 @@ bool WriteBuildResult(BuildResult &result, const std::string &root, std::string 
 			files.emplace_back(Child(directory, L"source-lift.json"), SourceLiftJson(result, id));
 		if (result.interface_bindings)
 			files.emplace_back(Child(directory, L"call-binding.json"), CallBindingJson(result, id));
+		if (result.region_rewrites)
+			files.emplace_back(Child(directory, L"region-rewrite.json"), RegionRewriteJson(result, id));
 	} catch (const std::exception &) {
 		RemoveDirectoryW(directory.c_str());
 		return Fail(error, "report-json-create");

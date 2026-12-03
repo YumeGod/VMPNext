@@ -263,7 +263,7 @@ TEST(RegionVMNativeTest, LinksBothSourceArmsToVerifiedFragmentEntries)
 	inverse.operands = {SourceValueId(1)};
 	source.values = {value, predicate, inverse};
 	source.exits.emplace_back();
-	for (uint32_t index = 0; index < 3; ++index) {
+	for (uint32_t index = 0; index < 4; ++index) {
 		SourceBlock block;
 		block.id = SourceBlockId(index);
 		block.origin.instruction_rva = 0x1000 + index * 16;
@@ -282,10 +282,11 @@ TEST(RegionVMNativeTest, LinksBothSourceArmsToVerifiedFragmentEntries)
 		source.edges.push_back(next);
 		return next.id;
 	};
-	const auto when_clear = edge(1, SourceBlockId(0), SourceEdgeRole::NotTaken, SourceValueId(2));
-	const auto when_set = edge(1, SourceBlockId(2), SourceEdgeRole::Taken, SourceValueId(1));
+	const auto when_clear = edge(3, SourceBlockId(0), SourceEdgeRole::NotTaken, SourceValueId(2));
+	const auto when_set = edge(3, SourceBlockId(2), SourceEdgeRole::Taken, SourceValueId(1));
 	const auto exit_low = edge(0, {}, SourceEdgeRole::Exit, {});
 	const auto exit_high = edge(2, {}, SourceEdgeRole::Exit, {});
+	const std::vector<SourceEdgeId> prefix{edge(1, SourceBlockId(3), SourceEdgeRole::Direct, {})};
 	std::array<std::array<EncodingPlan, 4>, 3> layouts;
 	ProjectError error;
 	for (size_t index = 0; index < layouts.size(); ++index) {
@@ -317,7 +318,7 @@ TEST(RegionVMNativeTest, LinksBothSourceArmsToVerifiedFragmentEntries)
 	ASSERT_TRUE(BuildTransitionNetwork(layouts[0][0], left, CircuitFamily::AlgebraicNormalForm, low));
 	ASSERT_TRUE(BuildTransitionNetwork(layouts[2][2], right, CircuitFamily::AlgebraicNormalForm, high));
 	const std::vector<NativeRegionTransitionView> views{
-		{&layouts[2][2], &right, &high}, {&layouts[1][1], &start, &choice}, {&layouts[0][0], &left, &low}
+		{&layouts[2][2], &right, &high}, {&layouts[1][1], &start, &choice, &prefix}, {&layouts[0][0], &left, &low}
 	};
 	NativeRegionBundle bundle;
 	ASSERT_TRUE(EmitNativeRegionBundle(source, views, bundle, error)) << error.reason << ' ' << error.detail;
@@ -336,6 +337,14 @@ TEST(RegionVMNativeTest, LinksBothSourceArmsToVerifiedFragmentEntries)
 	wrong_guard.edges[0].guard = SourceValueId(1);
 	EXPECT_FALSE(VerifyNativeRegionBundle(wrong_guard, views, bundle, error));
 	EXPECT_EQ("native-region-trigger", error.reason);
+	auto entered_interior = source;
+	SourceEdge extra_entry;
+	extra_entry.id = SourceEdgeId(static_cast<uint32_t>(entered_interior.edges.size()));
+	extra_entry.to.block = SourceBlockId(3);
+	extra_entry.role = SourceEdgeRole::Entry;
+	entered_interior.edges.push_back(extra_entry);
+	EXPECT_FALSE(VerifyNativeRegionBundle(entered_interior, views, bundle, error));
+	EXPECT_EQ("native-region-window", error.reason);
 	auto missing_target = views;
 	missing_target.pop_back();
 	NativeRegionBundle incomplete;

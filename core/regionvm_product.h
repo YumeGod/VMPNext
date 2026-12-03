@@ -5,6 +5,7 @@
 #include "regionvm_interface_evidence.h"
 #include "regionvm_regions.h"
 #include "regionvm_reviewed_contracts.h"
+#include "regionvm_rewrite.h"
 #include "regionvm_selection.h"
 #include "regionvm_source_ir.h"
 #include "regionvm_transaction.h"
@@ -48,6 +49,7 @@ struct BuildContext {
 	std::shared_ptr<std::vector<InterfaceEvidenceMatch>> interface_evidence;
 	std::shared_ptr<std::vector<VerifiedInterfaceContract>> verified_contracts;
 	std::shared_ptr<std::vector<SourceVerification>> source_verifications;
+	std::shared_ptr<std::vector<RegionRewrite>> region_rewrites;
 	bool source_analysis_complete = false;
 	bool source_lift_complete = false;
 	bool call_frames_complete = false;

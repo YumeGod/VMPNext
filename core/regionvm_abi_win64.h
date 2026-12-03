@@ -5,7 +5,9 @@
 
 namespace regionvm {
 
-enum class Win64ValueOrigin { RegisterValue, IncomingRegister, SourceStackAddress, PublicCodeAddress };
+enum class Win64ValueOrigin {
+	RegisterValue, IncomingRegister, SourceStackAddress, PublicCodeAddress, CallerAddress, NullAddress, IncomingStackValue
+};
 
 struct Win64ArgumentWitness {
 	uint32_t definition_rva = 0;
@@ -14,6 +16,9 @@ struct Win64ArgumentWitness {
 	int64_t source_stack_offset = 0;
 	uint32_t source_stack_extent = 0;
 	uint32_t callback_entry_rva = 0;
+	int64_t incoming_stack_offset = 0;
+	uint8_t incoming_register = uint8_t(-1);
+	bool may_be_null = false;
 };
 
 struct Win64CallFrame {
@@ -22,6 +27,8 @@ struct Win64CallFrame {
 	std::string descriptor_id;
 	int64_t stack_offset = 0;
 	std::vector<uint32_t> original_path;
+	std::vector<uint32_t> original_frame_rvas;
+	std::vector<uint32_t> merge_rvas;
 	std::vector<Win64ArgumentWitness> arguments;
 };
 

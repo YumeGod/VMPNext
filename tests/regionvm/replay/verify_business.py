@@ -1,4 +1,4 @@
-"""Replay the independently observed pure business and control cases from both native PE formats."""
+"""Replay the independently observed business, control and reviewed external calls from both native PE formats."""
 
 import argparse
 import hashlib
@@ -12,6 +12,10 @@ ROUTINES = {"circuit": "FixtureCircuit", "diamond": "FixtureDiamond", "private":
 MEMBERS = ["FixtureControl", "FixtureControlAlternate", "FixtureControlHelper", "FixtureControlRecursive",
            "FixtureMini", "FixtureMiniFold", *ROUTINES.values()]
 MINI_FAULT = "mini-actual-read-fault"
+BOUNDARY = {
+    "mini": ("minimum-loop-and-effects", "FixtureMini", "FixtureMiniFinalize"),
+    "batch": ("c07-record-stream", "FixtureProcessBatch", "FixturePostLedger"),
+}
 
 
 def digest(path):
@@ -118,6 +122,87 @@ def run_format(kind, args, native, build, selected):
     return {"input_sha256": digest(image), "map_sha256": digest(map_file), "cases": rows}
 
 
+def reviewed_project(args, kind, project_id):
+    folder = args.manifest.parent.resolve()
+    native = json.loads(args.manifest.read_bytes())
+    registry = frozen_file(folder / "ordinary", native["ordinary_project_registry"])
+    projects = json.loads(registry.read_bytes())["projects"]
+    row = next(row for row in projects if row["format"] == kind and row["id"] == project_id)
+    path = folder / row["project"]
+    if digest(path) != row["project_sha256"]:
+        raise ValueError(f"The reviewed project differs from its frozen manifest: {project_id}")
+    return path
+
+
+def verify_external_trace(case, actual, observed, source_rva):
+    trace = observed["reference_calls"]
+    mode = case["command"]["argv"][1]
+    expected_calls = actual["calls"] if mode == "mini" else sum(
+        event >> 28 == 1 for event in actual["events"]
+    )
+    arguments_match = all(
+        len(call) == (6 if mode == "mini" else 7) and call[0] == source_rva and call[1] % 16 == 8 for call in trace
+    )
+    if mode == "mini" and trace:
+        packed_returns = [actual["returned"]]
+        if actual["reentries"]:
+            packed_returns.append(actual["nested_result"])
+        expected_arguments = [
+            (((number(packed) >> 32) - 0x23) & 0xFFFFFFFF, (number(packed) & 0xFFFFFFFF) ^ 0xA5)
+            for packed in packed_returns
+        ]
+        arguments_match = arguments_match and [tuple(call[2:4]) for call in trace] == expected_arguments
+        arguments_match = arguments_match and all(call[4:] == trace[0][4:] for call in trace)
+    if mode == "batch":
+        expected_scores = [event & 0xFFFF for event in actual["events"] if event >> 28 == 1]
+        arguments_match = arguments_match and [call[4] & 0xFFFF for call in trace] == expected_scores
+        arguments_match = arguments_match and all(call[6] & 1 for call in trace)
+    return {
+        "calls": trace, "expected_calls": expected_calls,
+        "callback_activations": observed["reference_callback_activations"],
+        "matches": len(trace) == expected_calls and arguments_match and observed["reference_callback_activations"] == actual["reentries"],
+    }
+
+
+def run_reviewed(kind, args, native, selected):
+    oracle = native["oracles"][kind]
+    rows = []
+    for mode, (project_id, symbol, target) in BOUNDARY.items():
+        cases = [case for case in selected if case["command"]["argv"][1] == mode]
+        if not cases:
+            raise ValueError(f"The native business manifest omitted the {mode} cases")
+        location = args.output.resolve() / kind / mode
+        location.mkdir()
+        project = reviewed_project(args, kind, project_id)
+        source_rva = next(row["instruction"]["rva"] for row in oracle["original_ledger_import_calls"]
+                          if row["target"] == target)
+        requests = [f"{case['id']} {oracle['symbols'][symbol]} " + " ".join(str(number(value))
+                    for value in case["command"]["argv"][2:]) for case in cases]
+        completed = subprocess.run([args.replay.resolve(), "--reviewed", project, location / "reports", "business-" + mode],
+                                   input="\n".join(requests) + "\n", capture_output=True, text=True, timeout=120)
+        (location / "reference-trace.log").write_text(completed.stdout + completed.stderr, encoding="utf-8")
+        if completed.returncode:
+            raise RuntimeError(f"The {kind} {mode} reference stopped with code {completed.returncode}: {completed.stderr.strip()}")
+        records = list((location / "reports").glob("*/call-binding.json"))
+        if len(records) != 1:
+            raise ValueError(f"The {kind} {mode} reference did not retain one original binding record")
+        contracts = json.loads(records[0].read_bytes())["verified_contracts"]
+        if len(contracts) != 1 or contracts[0]["id"] != "business-ledger/" + target or contracts[0]["callback_argument"] != 3 or \
+                not contracts[0]["compiler_pdb_sha256"] or not contracts[0]["callback_pdb_sha256"]:
+            raise ValueError(f"The {kind} {mode} reference did not bind the reviewed original fourth argument")
+        observed = dict(line.split(" ", 1) for line in completed.stdout.splitlines())
+        if set(observed) != {case["id"] for case in cases} or len(completed.stdout.splitlines()) != len(cases):
+            raise ValueError(f"The {kind} {mode} reference omitted or repeated a case")
+        for case in cases:
+            actual = {key: value for key, value in case["actual"][kind].items() if key != "thread_id"}
+            replay = json.loads(observed[case["id"]])
+            trace = verify_external_trace(case, actual, replay, source_rva)
+            result = {key: value for key, value in replay.items() if not key.startswith("reference_")}
+            rows.append({"case": case["id"], "native": actual, "source": result, "source_trace": trace,
+                         "contract": contracts[0], "match": result == actual and trace["matches"]})
+    return rows
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--replay", type=Path, required=True)
@@ -129,13 +214,16 @@ def main():
     build = json.loads(build_path.read_bytes())
     allowed = {*ROUTINES, "control"}
     selected = [case for case in native["cases"] if case["command"]["argv"][1] in allowed or case["id"] == MINI_FAULT]
-    pending = [case["id"] for case in native["cases"] if case not in selected]
+    boundaries = [case for case in native["cases"] if case not in selected]
+    if any(case["command"]["argv"][1] not in BOUNDARY for case in boundaries):
+        raise ValueError("The native business manifest has an unrecognized reference case")
     results = {kind: run_format(kind, args, native, build, selected) for kind in ("exe", "dll")}
+    for kind, result in results.items():
+        result["cases"].extend(run_reviewed(kind, args, native, boundaries))
     rows = [row for image in results.values() for row in image["cases"]]
     matches = all(row["match"] for row in rows)
     report = {"profile": "Debug x64", "native_manifest_sha256": digest(args.manifest),
-              "reference_sha256": digest(args.replay), "images": results,
-              "untested_import_and_callback_cases": pending, "matches": matches}
+              "reference_sha256": digest(args.replay), "images": results, "matches": matches}
     (args.output / "business-reference.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"RegionVM dual-format native business observations {sum(row['match'] for row in rows)}/{len(rows)}")
     return int(not matches)

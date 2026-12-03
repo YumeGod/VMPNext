@@ -306,4 +306,73 @@ TEST(RegionVMCallBindingTest, RejectsNarrowingMissingBorrowOutgoingAliasAndUnkno
 	EXPECT_EQ("invalid-win64-outgoing-frame", fixture.error.reason);
 }
 
+struct JoinedFrameFixture : FrameFixture {
+	JoinedFrameFixture()
+	{
+		for (uint32_t rva : {0x1104, 0x1109, 0x110e}) {
+			source.instructions.erase(rva);
+			ownership.instructions.erase(rva);
+		}
+		source.edges.clear();
+		ownership.edges.clear();
+		Original(0x1104, {0x85, 0xc9}, cmTest, Register(regECX, 32), Register(regECX, 32));
+		Original(0x1106, {0x74, 0x07}, cmJmpWithFlag, SourceOperand(), SourceOperand());
+		Original(0x1108, {0x48, 0x89, 0xd1}, cmMov, Register(regECX, 64), Register(regEDX, 64));
+		Original(0x110b, {0xeb, 0x07}, cmJmp, SourceOperand(), SourceOperand());
+		Original(0x110f, {0x48, 0x31, 0xc9}, cmXor, Register(regECX, 64), Register(regECX, 64));
+		Original(0x1112, {0x66, 0x90}, cmNop, SourceOperand(), SourceOperand());
+		Control(0x1100, 0x1104, SourceEdgeKind::Fallthrough, RegionEdgeKind::PrivateControl);
+		Control(0x1104, 0x1106, SourceEdgeKind::Fallthrough, RegionEdgeKind::PrivateControl);
+		Control(0x1106, 0x1108, SourceEdgeKind::BranchNotTaken, RegionEdgeKind::PrivateControl);
+		Control(0x1106, 0x110f, SourceEdgeKind::BranchTaken, RegionEdgeKind::PrivateControl);
+		Control(0x1108, 0x110b, SourceEdgeKind::Fallthrough, RegionEdgeKind::PrivateControl);
+		Control(0x110b, 0x1114, SourceEdgeKind::DirectJump, RegionEdgeKind::PrivateControl);
+		Control(0x110f, 0x1112, SourceEdgeKind::Fallthrough, RegionEdgeKind::PrivateControl);
+		Control(0x1112, 0x1114, SourceEdgeKind::Fallthrough, RegionEdgeKind::PrivateControl);
+		Control(0x1114, 0x3000, SourceEdgeKind::ImportCall, RegionEdgeKind::ExternalCall);
+		Control(0x1114, 0x111a, SourceEdgeKind::CallContinuation, RegionEdgeKind::PrivateControl);
+		project.interfaces.calls.front().signature.arguments = {Argument(InterfaceType::Pointer)};
+	}
+};
+
+TEST(RegionVMCallBindingTest, MergesOriginalBranchesWithNullableCallerAddress)
+{
+	JoinedFrameFixture fixture;
+	ASSERT_TRUE(fixture.Prove()) << fixture.error.reason << ' ' << fixture.error.detail;
+	ASSERT_EQ(1u, fixture.frames.size());
+	const Win64CallFrame &frame = fixture.frames.front();
+	EXPECT_EQ(-72, frame.stack_offset);
+	EXPECT_EQ((std::vector<uint32_t>{0x1114}), frame.merge_rvas);
+	EXPECT_EQ((std::vector<uint32_t>{0x1100, 0x1104, 0x1106, 0x1108, 0x110b, 0x110f, 0x1112, 0x1114}), frame.original_frame_rvas);
+	ASSERT_EQ(1u, frame.arguments.size());
+	const auto &pointer = frame.arguments.front();
+	EXPECT_EQ(Win64ValueOrigin::CallerAddress, pointer.origin);
+	EXPECT_EQ(regEDX, pointer.incoming_register);
+	EXPECT_EQ(64u, pointer.machine_write_width);
+	EXPECT_EQ(0u, pointer.definition_rva);
+	EXPECT_TRUE(pointer.may_be_null);
+}
+
+TEST(RegionVMCallBindingTest, RejectsJoiningDifferentPointerOriginsAndStackHeights)
+{
+	JoinedFrameFixture fixture;
+	fixture.Original(0x110f, {0x4c, 0x89, 0xc1}, cmMov, Register(regECX, 64), Register(regR8, 64));
+	EXPECT_FALSE(fixture.Prove());
+	EXPECT_EQ("unproved-call-pointer-origin", fixture.error.reason);
+
+	fixture.Original(0x110f, {0x48, 0xff, 0xf0}, cmPush, Register(regEAX, 64), SourceOperand());
+	EXPECT_FALSE(fixture.Prove());
+	EXPECT_EQ("unproved-win64-call-frame", fixture.error.reason);
+	EXPECT_EQ("Paths disagree on the original stack pointer at RVA=0x1114", fixture.error.detail);
+}
+
+TEST(RegionVMCallBindingTest, RejectsReusingVolatileArgumentAfterOriginalCallContinuesAroundLoop)
+{
+	JoinedFrameFixture fixture;
+	fixture.Original(0x111a, {0xeb, 0xe8}, cmJmp, SourceOperand(), SourceOperand());
+	fixture.Control(0x111a, 0x1104, SourceEdgeKind::DirectJump, RegionEdgeKind::PrivateControl);
+	EXPECT_FALSE(fixture.Prove());
+	EXPECT_EQ("unproved-call-pointer-origin", fixture.error.reason);
+}
+
 } // namespace
