@@ -190,7 +190,7 @@ struct SourceRegionIR {
 	std::map<SourceEdgeId, SourceCatchTransfer> local_catches;
 };
 
-enum class SourceLiftMode { Integer, ScalarXmm };
+enum class SourceLiftMode { Integer, ScalarXmm, SynchronousCallback };
 
 bool IsLowXmmQwordToGpr(const SourceInstruction &instruction);
 

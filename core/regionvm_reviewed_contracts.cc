@@ -366,6 +366,87 @@ const InterfaceEvidenceMatch *FindCompilerSignature(const std::vector<InterfaceE
 	return evidence == matches.end() ? nullptr : &*evidence;
 }
 
+bool VerifySynchronousCallback(const ProjectConfig &project, IArchitecture &image, const SourceAnalysis &source, const RegionOwnershipPlan &ownership,
+	const BoundCallSite &site, const BoundCallTarget &target, const CallDescriptor &call, const InterfaceBindingPlan &bindings,
+	const std::vector<Win64CallFrame> &frames, const std::vector<InterfaceEvidenceMatch> &matches, VerifiedInterfaceContract &contract)
+{
+	const auto *callee = FindCompilerSignature(matches, call, site);
+	if (!callee || !callee->synchronous.source || callee->compiler_callbacks.size() != 1 || site.targets.size() != 1 ||
+		target.transport != CallTransport::ImportSlot || HasUnprovedNarrowing(call) || !callee->claims.empty() ||
+		!CompilerSignatureMatches(target.shape, callee->compiler_signature) ||
+		std::any_of(call.signature.arguments.begin(), call.signature.arguments.end(), [](const InterfaceArgument &arg) {
+			return arg.bytes || arg.alignment || arg.relocatable_sync_borrow || arg.access != MemoryAccess::Unknown ||
+				arg.escape == EffectPossibility::Never;
+		}))
+		return false;
+	const auto &compiler_callback = callee->compiler_callbacks.front();
+	const uint32_t position = compiler_callback.argument;
+	if (position >= target.shape.arguments.size() || target.shape.arguments[position].type != InterfaceType::FunctionPointer)
+		return false;
+	const std::string &id = target.shape.arguments[position].callback_descriptor_id;
+	const auto callback = std::find_if(bindings.callbacks.begin(), bindings.callbacks.end(), [&](const BoundCallback &candidate) {
+		return candidate.descriptor_id == id && candidate.region_id == site.region_id && candidate.lifetime == CallbackLifetime::Call;
+	});
+	if (callback == bindings.callbacks.end() || !IsReviewedCallback(project, id) ||
+		!CompilerSignatureMatches(callback->shape, compiler_callback.signature))
+		return false;
+	const auto owner = ownership.instructions.find(callback->entry_rva);
+	if (owner == ownership.instructions.end() || owner->second.region_id != callback->region_id)
+		return false;
+	bool observed = false;
+	for (const auto &frame : frames) {
+		if (frame.descriptor_id != call.id || frame.call_rva != site.instruction_rva)
+			continue;
+		if (position >= frame.arguments.size())
+			return false;
+		const auto &actual = frame.arguments[position];
+		if (actual.origin != Win64ValueOrigin::PublicCodeAddress || actual.callback_entry_rva != callback->entry_rva || actual.may_be_null)
+			return false;
+		observed = true;
+	}
+	if (!observed)
+		return false;
+	const auto manifest = std::find_if(matches.begin(), matches.end(), [&](const InterfaceEvidenceMatch &record) {
+		return record.descriptor_id == id && record.callee_sha256 == callee->callee_sha256 && record.callee_rva == callee->callee_rva &&
+			record.claims.size() == 1 && HasClaim(record, "Lifetime", "call") &&
+			std::find(record.source_callsites.begin(), record.source_callsites.end(), site.instruction_rva) != record.source_callsites.end();
+	});
+	if (manifest == matches.end())
+		return false;
+	const InterfaceArtifactDigest *pdb = nullptr;
+	for (const auto &record : manifest->proof_references) {
+		if (record.kind != "caller-pdb-types")
+			continue;
+		if (pdb || record.version != 1)
+			return false;
+		pdb = &record;
+	}
+	auto *caller = dynamic_cast<PEArchitecture *>(&image);
+	InterfaceSignature callback_type;
+	std::string failure;
+	if (!caller || !pdb || !ReadWin64PdbSignature(*caller, pdb->resolved_path, pdb->sha256, callback->entry_rva, callback_type, failure) ||
+		!CompilerSignatureMatches(callback->shape, callback_type) || !ProveScalarCallbackEntry(source, callback->entry_rva))
+		return false;
+	contract.id = "compiler-pdb/win64-synchronous-callback";
+	contract.version = 1;
+	contract.descriptor_id = call.id;
+	contract.call_rva = site.instruction_rva;
+	contract.iat_rva = target.import.iat_rva;
+	contract.source_target_rva = target.edge_target_rva;
+	contract.source_target_is_iat = true;
+	contract.callee_rva = callee->callee_rva;
+	contract.callee_sha256 = callee->callee_sha256;
+	contract.pdb_sha256 = callee->pdb_sha256;
+	contract.callback_rva = callback->entry_rva;
+	contract.callback_argument = position;
+	contract.callback_descriptor_id = id;
+	contract.callback_pdb_sha256 = pdb->sha256;
+	contract.synchronous_callee = callee->synchronous;
+	contract.synchronous_callback = true;
+	contract.reviewed_effects = true;
+	return true;
+}
+
 bool VerifyCompilerSignature(const InterfaceEvidenceMatch &evidence, const BoundCallSite &site, const BoundCallTarget &target,
 	const CallDescriptor &call, const std::vector<Win64CallFrame> &frames, VerifiedInterfaceContract &contract, ProjectError &error)
 {
@@ -447,9 +528,18 @@ bool VerifyReviewedInterfaces(const ProjectConfig &project, IArchitecture &image
 				verified.push_back(std::move(contract));
 				continue;
 			}
+			if (VerifySynchronousCallback(project, image, source, ownership, site, target, *call, bindings, frames, matches, contract)) {
+				verified_callbacks.insert(contract.callback_descriptor_id);
+				verified.push_back(std::move(contract));
+				continue;
+			}
+			const InterfaceEvidenceMatch *compiler = FindCompilerSignature(matches, *call, site);
+			if (compiler && compiler->synchronous.exception_rva)
+				return Fail(error, call->location, "unmodeled-source-exception-transfer",
+					"The original callback wrapper reaches a function with language-handler metadata",
+					call->id + ", callee RVA=" + project_xml::FormatRva(compiler->synchronous.exception_rva));
 			if (DeclaresEffectClaims(*call))
 				return Fail(error, call->location, "unverified-effect-claim", "Original call binding has no applicable reviewed ABI, effect and lifetime proof", call->id);
-			const InterfaceEvidenceMatch *compiler = FindCompilerSignature(matches, *call, site);
 			if (!compiler)
 				return Fail(error, call->location, "unverified-external-signature", "Original call binding and frame do not establish the callee signature and result contract", call->id);
 			if (!VerifyCompilerSignature(*compiler, site, target, *call, frames, contract, error))

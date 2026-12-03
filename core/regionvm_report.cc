@@ -990,7 +990,13 @@ std::string CallBindingJson(const BuildResult &result, const std::string &id)
 				",\"return_buffer_bytes\":" + std::to_string(contract.sret_bytes) +
 				",\"source_effect\":" + (contract.source_effect != uint32_t(-1) ? std::to_string(contract.source_effect) : "null") +
 				",\"synchronous_callback\":" + (contract.synchronous_callback ? "true" : "false") +
-				",\"requires_single_stack_backing\":" + (!contract.borrowed_stack.empty() ? "true" : "false") + ",\"borrowed_stack\":";
+				",\"requires_single_stack_backing\":" + (!contract.borrowed_stack.empty() ? "true" : "false");
+			if (contract.synchronous_callee.source) {
+				text += ",\"synchronous_callee\":{\"call_rva\":" + std::to_string(contract.synchronous_callee.call_rva) +
+					",\"continuation_rva\":" + std::to_string(contract.synchronous_callee.continuation_rva) +
+					",\"rsp_offset_from_entry\":" + std::to_string(contract.synchronous_callee.stack_offset) + "}";
+			}
+			text += ",\"borrowed_stack\":";
 			AppendArray(text, contract.borrowed_stack, [](std::string &entry, const ReviewedBorrowWindow &window) {
 				entry += "{\"argument\":" + std::to_string(window.argument) + ",\"offset_from_entry_rsp\":" + std::to_string(window.original_stack_offset) +
 					",\"bytes\":" + std::to_string(window.bytes) + "}";

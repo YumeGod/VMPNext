@@ -4,6 +4,8 @@
 #include "regionvm_abi_win64.h"
 #include "regionvm_pdb_signature.h"
 
+#include <memory>
+
 namespace regionvm {
 
 struct InterfaceArtifactDigest {
@@ -35,6 +37,15 @@ struct SRetCalleeEvidence {
 	bool confined_buffer_effects = false;
 };
 
+struct SynchronousCalleeEvidence {
+	std::shared_ptr<const SourceRegionIR> source;
+	uint32_t call_rva = 0;
+	uint32_t continuation_rva = 0;
+	uint32_t effect = uint32_t(-1);
+	uint32_t exception_rva = 0;
+	int64_t stack_offset = 0;
+};
+
 struct InterfaceEvidenceMatch {
 	std::string descriptor_id;
 	std::string manifest_sha256;
@@ -43,6 +54,7 @@ struct InterfaceEvidenceMatch {
 	bool has_compiler_signature = false;
 	InterfaceSignature compiler_signature;
 	std::vector<CompilerCallbackSignature> compiler_callbacks;
+	SynchronousCalleeEvidence synchronous;
 	SRetCalleeEvidence sret;
 	std::string pdb_sha256;
 	std::vector<uint32_t> source_callsites;
@@ -50,6 +62,8 @@ struct InterfaceEvidenceMatch {
 	std::vector<InterfaceArtifactDigest> proof_references;
 	std::vector<InterfaceArtifactDigest> fixture_references;
 };
+
+bool ProveScalarCallbackEntry(const SourceAnalysis &source, uint32_t entry_rva);
 
 bool MatchInterfaceEvidence(const ProjectConfig &project, const std::string &project_directory,
 	const SourceAnalysis &source, const InterfaceBindingPlan &bindings, const std::vector<Win64CallFrame> &frames,

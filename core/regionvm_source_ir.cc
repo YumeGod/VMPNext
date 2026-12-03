@@ -1240,12 +1240,15 @@ void LiftBuilder::LiftCall()
 		return edge->kind == RegionEdgeKind::PrivateCall || edge->kind == RegionEdgeKind::ExternalCall ||
 			edge->kind == RegionEdgeKind::InterRegionCall;
 	});
-	RequireLift(target != edges.end() && (*target)->source.has_target && call_continuations_.count(instruction_->rva),
+	const bool callback = mode_ == SourceLiftMode::SynchronousCallback && target != edges.end() &&
+		(*target)->kind == RegionEdgeKind::ExternalCall && (*target)->source.kind == SourceEdgeKind::IndirectCall &&
+		!(*target)->source.has_target && instruction_->operands[0].native_kind == otRegistr && instruction_->operands[0].width == 64;
+	RequireLift(target != edges.end() && ((*target)->source.has_target || callback) && call_continuations_.count(instruction_->rva),
 		"The call has no resolved source target and continuation");
 	const bool local = (*target)->kind == RegionEdgeKind::PrivateCall;
 	const bool iat = (*target)->source.kind == SourceEdgeKind::ImportCall;
 	const uint32_t target_rva = (*target)->source.target_rva;
-	const SourceValueId destination = iat ? ReadOperand(instruction_->operands[0]) : ImageAddress(target_rva);
+	const SourceValueId destination = iat || callback ? ReadOperand(instruction_->operands[0]) : ImageAddress(target_rva);
 	const SourceState call_state = state_;
 	Push(ImageAddress(call_continuations_.at(instruction_->rva)), 64);
 	if (local)

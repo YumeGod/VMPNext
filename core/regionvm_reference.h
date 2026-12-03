@@ -4,6 +4,7 @@
 #include "regionvm_source_ir.h"
 
 #include <functional>
+#include <memory>
 
 namespace regionvm {
 
@@ -86,11 +87,31 @@ struct SourceEffectReply {
 	SourceMemoryFault memory_fault;
 };
 
+struct SourceImportMapping {
+	uint64_t image_base = 0;
+	std::string image_sha256;
+};
+
 class SourceEnvironment {
 public:
 	virtual ~SourceEnvironment() {}
 	virtual SourceEffectReply Perform(const SourceEffectRequest &request) = 0;
 	virtual bool InspectCallStack(uint64_t, uint16_t, SourceRuntimeBits &) const { return false; }
+	// The environment supplies a mapping authenticated independently of the value read from the IAT.
+	virtual bool InspectImportMapping(uint64_t, SourceImportMapping &) const { return false; }
+};
+
+struct SourceExecutionResult;
+
+struct SourceCallbackTrace {
+	uint32_t entry_rva = 0;
+	uint32_t callee_call_rva = 0;
+	uint32_t callee_continuation_rva = 0;
+	uint64_t entry_stack = 0;
+	std::vector<SourceRuntimeBits> arguments;
+	SourceRuntimeBits result;
+	std::shared_ptr<const SourceExecutionResult> body;
+	std::shared_ptr<const SourceExecutionResult> wrapper;
 };
 
 struct SourceTraceEffect {
@@ -108,6 +129,7 @@ struct SourceTraceEffect {
 	std::vector<SourceCallWindow> borrowed_windows;
 	SourceExternalFault external_fault;
 	std::vector<SourceRuntimeBits> arguments;
+	SourceCallbackTrace callback;
 	std::vector<SourceRuntimeBits> results;
 	SourceMemoryFault memory_fault;
 };

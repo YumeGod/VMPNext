@@ -727,6 +727,203 @@ SRetCalleeEvidence InspectSRetCallee(PEArchitecture &image, const std::string &d
 	return SRetCalleeTrace(source, region, bytes).Run(ownership);
 }
 
+bool CallbackInteger(InterfaceType type)
+{
+	return type == InterfaceType::I32 || type == InterfaceType::U32 || type == InterfaceType::I64 || type == InterfaceType::U64;
+}
+
+// The actual target is left unresolved in the source graph until the call operand is proved from the entry ABI.
+bool BuildSynchronousWrapper(const SourceAnalysis &source, uint32_t entry, RegionOwnershipPlan &ownership,
+	SynchronousCalleeEvidence &proof, bool needs_callback)
+{
+	const std::string region = "synchronous-callback-callee";
+	std::map<uint32_t, std::vector<const SourceControlEdge *>> outgoing;
+	for (const auto &edge : source.edges)
+		outgoing[edge.from_rva].push_back(&edge);
+	std::set<uint32_t> entries;
+	for (const auto &root : source.roots) {
+		if (root.is_code && root.function_entry)
+			entries.insert(root.rva);
+	}
+	RegionEntry public_entry;
+	public_entry.rva = entry;
+	public_entry.region_id = region;
+	ownership.public_entries.push_back(std::move(public_entry));
+	for (uint32_t pc = entry;;) {
+		const auto found = source.instructions.find(pc);
+		const auto native_edges = outgoing.find(pc);
+		if (found == source.instructions.end() || native_edges == outgoing.end() || (pc != entry && entries.count(pc)) ||
+			!ownership.instructions.emplace(pc, OwnedSourceInstruction{region, {entry}}).second)
+			return false;
+		const auto &instruction = found->second;
+		const uint64_t end = uint64_t(pc) + instruction.bytes.size();
+		// This wrapper proof has only normal continuations. Language handlers need their own effect proof.
+		for (const auto &handler : source.exception_handlers) {
+			if ((pc < handler.function_end_rva && end > handler.function_begin_rva) ||
+				std::any_of(handler.scopes.begin(), handler.scopes.end(), [&](const SourceExceptionScope &scope) {
+					return pc == scope.filter_rva || pc == scope.handler_rva;
+				})) {
+				proof.exception_rva = pc;
+				return false;
+			}
+		}
+		const auto &edges = native_edges->second;
+		if (instruction.opcode == cmRet) {
+			if ((proof.call_rva != 0) != needs_callback || edges.size() != 1 || edges.front()->kind != SourceEdgeKind::Return ||
+				instruction.operands[0].native_kind)
+				return false;
+			ownership.edges.push_back({*edges.front(), RegionEdgeKind::Return, region, {}, false});
+			ownership.accepted = true;
+			return true;
+		}
+		const auto continuation = std::find_if(edges.begin(), edges.end(), [&](const SourceControlEdge *edge) {
+			return edge->has_target && edge->target_rva == uint64_t(pc) + instruction.bytes.size() &&
+				edge->kind == (instruction.opcode == cmCall ? SourceEdgeKind::CallContinuation : SourceEdgeKind::Fallthrough);
+		});
+		if (continuation == edges.end())
+			return false;
+		if (instruction.opcode == cmCall) {
+			const auto indirect = std::find_if(edges.begin(), edges.end(), [](const SourceControlEdge *edge) {
+				return edge->kind == SourceEdgeKind::IndirectCall && !edge->has_target;
+			});
+			const auto &operand = instruction.operands[0];
+			if (!needs_callback || proof.call_rva || edges.size() != 2 || indirect == edges.end() || operand.native_kind != otRegistr ||
+				operand.width != 64 || instruction.options & roFar)
+				return false;
+			proof.call_rva = pc;
+			proof.continuation_rva = (*continuation)->target_rva;
+			ownership.edges.push_back({**indirect, RegionEdgeKind::ExternalCall, region, {}, false});
+		} else if (edges.size() != 1) {
+			return false;
+		}
+		ownership.edges.push_back({**continuation, RegionEdgeKind::PrivateControl, region, region, false});
+		pc = (*continuation)->target_rva;
+	}
+}
+
+bool ProveSynchronousWrapper(const SourceRegionIR &region, const CompilerCallbackSignature *callback, SynchronousCalleeEvidence &proof)
+{
+	const unsigned argument_registers[] = {regECX, regEDX, regR8, regR9};
+	const uint8_t nonvolatile[] = {regEBX, regEBP, regESI, regEDI, regR12, regR13, regR14, regR15};
+	const auto direction = static_cast<size_t>(SourceFlag::Direction);
+	const SourceState &entry = region.entries.front().state;
+	const SourceValueId stack = entry.registers[regESP];
+	const SourceValueId function = callback ? entry.registers[argument_registers[callback->argument]] : SourceValueId();
+	std::vector<SRetValueOrigin> values(region.values.size());
+	for (SourceValueId reg : entry.registers) {
+		values[reg.index].entry = reg;
+		values[reg.index].depends_on_address = reg == function || reg == stack;
+	}
+	values[entry.flags[direction].index].constant = true;
+	const SourceEffect *push = nullptr;
+	bool normal_return = false;
+	for (const SourceBlock &block : region.blocks) {
+		for (const SourcePhi &phi : block.phis) {
+			if (phi.incoming.size() != 1)
+				return false;
+			values[phi.value.index] = values[phi.incoming.front().value.index];
+		}
+		const auto process_effect = [&](const SourceEffect &effect) {
+			if (!effect.address.valid())
+				return false;
+			const auto &address = values[effect.address.index];
+			if (callback && effect.kind == SourceEffectKind::Store && !push && effect.origin.instruction_rva == proof.call_rva &&
+				effect.contract.width == 64 && effect.arguments.size() == 1 && address.entry == stack) {
+				const auto &destination = region.values[effect.arguments.front().index];
+				if (destination.operation != SourceOp::ImageAddress || destination.immediate != proof.continuation_rva)
+					return false;
+				push = &effect;
+				return true;
+			}
+			if (effect.kind == SourceEffectKind::Load)
+				return effect.contract.width == 64 && address.Is(stack) &&
+					std::any_of(region.exits.begin(), region.exits.end(), [&](const SourceExit &exit) {
+						return exit.kind == SourceExitKind::Return && exit.origin.instruction_rva == effect.origin.instruction_rva;
+					});
+			if (!callback || effect.kind != SourceEffectKind::UnboundCall || effect.origin.instruction_rva != proof.call_rva || !push ||
+				proof.effect != uint32_t(-1) || !address.Is(function))
+				return false;
+			const auto &rsp = values[effect.call_state.registers[regESP].index];
+			const auto &df = values[effect.call_state.flags[direction].index];
+			const auto offset = SignedSRetOffset(rsp.offset);
+			if (rsp.entry != stack || offset > -40 || offset < INT32_MIN || (offset + 8) % 16 || !df.constant || df.number ||
+				!values[push->address.index].Is(stack, rsp.offset - 8))
+				return false;
+			for (size_t index = 0; index < callback->signature.arguments.size(); ++index) {
+				if (values[effect.call_state.registers[argument_registers[index]].index].depends_on_address)
+					return false;
+			}
+			values[block.output.registers[regESP].index] = rsp;
+			values[block.output.flags[direction].index] = df;
+			for (uint8_t reg : nonvolatile)
+				values[block.output.registers[reg].index] = values[effect.call_state.registers[reg].index];
+			proof.stack_offset = offset;
+			proof.effect = effect.id.index;
+			return true;
+		};
+		size_t effect_index = 0;
+		for (const SourceValueId id : block.values) {
+			const auto &node = region.values[id.index];
+			while (effect_index < block.effects.size() && region.effects[block.effects[effect_index].index].point.position <= node.point.position) {
+				if (!process_effect(region.effects[block.effects[effect_index++].index]))
+					return false;
+			}
+			values[id.index] = EvaluateSRetValue(region, node, values);
+		}
+		while (effect_index < block.effects.size()) {
+			if (!process_effect(region.effects[block.effects[effect_index++].index]))
+				return false;
+		}
+	}
+	for (const SourceExit &exit : region.exits) {
+		if (exit.kind == SourceExitKind::Fault)
+			continue;
+		const auto &df = values[exit.state.flags[direction].index];
+		if (exit.kind != SourceExitKind::Return || normal_return || !df.constant || df.number ||
+			!values[exit.state.registers[regESP].index].Is(stack, 8) || values[exit.state.registers[regEAX].index].depends_on_address)
+			return false;
+		for (uint8_t reg : nonvolatile) {
+			if (!values[exit.state.registers[reg].index].Is(entry.registers[reg]))
+				return false;
+		}
+		normal_return = true;
+	}
+	return normal_return && (!callback || proof.effect != uint32_t(-1));
+}
+
+SynchronousCalleeEvidence InspectSynchronousCallee(PEArchitecture &image, const std::string &digest, uint32_t entry,
+	const InterfaceSignature &signature, const CompilerCallbackSignature &callback)
+{
+	if (signature.var_args || signature.sret_bytes || !CallbackInteger(signature.returns) || signature.arguments.size() > 4 ||
+		callback.argument >= signature.arguments.size() || callback.signature.var_args || callback.signature.sret_bytes ||
+		!CallbackInteger(callback.signature.returns) || callback.signature.arguments.size() > 4 ||
+		std::any_of(callback.signature.arguments.begin(), callback.signature.arguments.end(), [](const InterfaceArgument &arg) {
+			return !CallbackInteger(arg.type);
+		}) || std::any_of(signature.arguments.begin(), signature.arguments.end(), [](const InterfaceArgument &arg) {
+			return arg.type != InterfaceType::FunctionPointer && !CallbackInteger(arg.type);
+		}))
+		return {};
+	SourceImageSnapshot snapshot;
+	ProjectError error;
+	if (!CaptureSourceImage(image, snapshot, error) || snapshot.input_sha256 != digest)
+		return {};
+	snapshot.map_bytes.clear();
+	snapshot.map_sha256.clear();
+	SourceAnalysis source;
+	const SelectionPlan selection;
+	RegionOwnershipPlan ownership;
+	SynchronousCalleeEvidence proof;
+	std::vector<SourceRegionIR> regions;
+	if (!AnalyzeSourceImage(image, snapshot, selection, {}, source, error) || !BuildSynchronousWrapper(source, entry, ownership, proof, true))
+		return proof;
+	if (!LiftSourceRegions(source, ownership, regions, error, SourceLiftMode::SynchronousCallback) || regions.size() != 1 ||
+		VerifySourceStructure(regions.front(), ownership).status == SourceVerificationStatus::InvalidStructure ||
+		!ProveSynchronousWrapper(regions.front(), &callback, proof))
+		return {};
+	proof.source = std::make_shared<SourceRegionIR>(std::move(regions.front()));
+	return proof;
+}
+
 uint32_t MatchImportedExport(const Json &callee, const SourceImport &import, const std::string &directory, const std::string &digest,
 	InterfaceEvidenceMatch &match)
 {
@@ -775,6 +972,8 @@ uint32_t MatchImportedExport(const Json &callee, const SourceImport &import, con
 		match.pdb_sha256 = pdb->sha256;
 		if (match.compiler_signature.sret_bytes)
 			match.sret = InspectSRetCallee(*architecture, digest, expected_rva, match.compiler_signature.sret_bytes);
+		if (match.compiler_callbacks.size() == 1)
+			match.synchronous = InspectSynchronousCallee(*architecture, digest, expected_rva, match.compiler_signature, match.compiler_callbacks.front());
 	}
 	return expected_rva;
 }
@@ -897,6 +1096,18 @@ bool MatchDescriptorEvidence(const std::vector<EvidenceReference> &references, c
 }
 
 } // namespace
+
+bool ProveScalarCallbackEntry(const SourceAnalysis &source, uint32_t entry_rva)
+{
+	RegionOwnershipPlan ownership;
+	std::vector<SourceRegionIR> regions;
+	SynchronousCalleeEvidence unused;
+	ProjectError error;
+	return BuildSynchronousWrapper(source, entry_rva, ownership, unused, false) &&
+		LiftSourceRegions(source, ownership, regions, error) && regions.size() == 1 &&
+		VerifySourceStructure(regions.front(), ownership).status == SourceVerificationStatus::VerifiedStructure &&
+		ProveSynchronousWrapper(regions.front(), nullptr, unused);
+}
 
 bool MatchInterfaceEvidence(const ProjectConfig &project, const std::string &project_directory,
 	const SourceAnalysis &source, const InterfaceBindingPlan &bindings, const std::vector<Win64CallFrame> &frames,

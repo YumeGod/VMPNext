@@ -245,6 +245,163 @@ void CheckMemoryFault(const SourceEffectRequest &request, const SourceEffectRepl
 			"The reported fault byte is outside the source memory access", invalid);
 }
 
+SourceExecutionInput SourceCallInput(const SourceExecutionInput &parent, uint64_t image_base, uint32_t entry,
+	uint64_t stack, const std::vector<SourceRuntimeBits> &arguments)
+{
+	const unsigned registers[] = {1, 2, 8, 9};
+	Require(arguments.size() <= sizeof(registers) / sizeof(registers[0]), "Too many scalar arguments for a source callback");
+	SourceExecutionInput input;
+	input.entry_rva = entry;
+	input.image_base = image_base;
+	input.undefined_seed = parent.undefined_seed;
+	input.max_steps = parent.max_steps;
+	input.max_effects = parent.max_effects;
+	for (auto &reg : input.state.registers)
+		reg = {64, 0, 0};
+	for (auto &flag : input.state.flags)
+		flag = {1, 0, 0};
+	input.state.rflags_rest = {64, 0, 0};
+	input.state.flags[static_cast<size_t>(SourceFlag::Direction)] = {1, 0, 1};
+	input.state.registers[4] = {64, stack, UINT64_MAX};
+	for (size_t index = 0; index < arguments.size(); ++index)
+		input.state.registers[registers[index]] = {64, arguments[index].value, arguments[index].defined_mask};
+	return input;
+}
+
+SourceRuntimeBits ScalarCallbackResult(const SourceExecutionInput &entry, const SourceExecutionResult &result,
+	uint16_t width, uint64_t destination)
+{
+	Require(result.status != SourceExecutionStatus::Fault, "A synchronous callback fault needs modeled cross-frame propagation",
+		SourceExecutionStatus::Unmodeled);
+	Require(result.status == SourceExecutionStatus::Returned, "The synchronous callee did not return normally", result.status);
+	Require(result.destination.bits == 64 && result.destination.defined_mask == UINT64_MAX && result.destination.value == destination,
+		"The synchronous callee did not resume its native continuation", SourceExecutionStatus::Unmodeled);
+	const auto &rsp = result.state.registers[4];
+	const auto &df = result.state.flags[static_cast<size_t>(SourceFlag::Direction)];
+	Require(rsp.bits == 64 && rsp.defined_mask == UINT64_MAX &&
+		rsp.value == CheckedAddress(entry.state.registers[4].value, 8, "Callback stack return overflows") && df.defined_mask == 1 && !df.value,
+		"The synchronous callee returned with a different Win64 stack or direction state", SourceExecutionStatus::Unmodeled);
+	for (unsigned reg : {3u, 5u, 6u, 7u, 12u, 13u, 14u, 15u}) {
+		const auto &before = entry.state.registers[reg];
+		const auto &after = result.state.registers[reg];
+		Require(after.defined_mask == before.defined_mask && !((after.value ^ before.value) & before.defined_mask),
+			"The synchronous callee changed its nonvolatile Win64 register state", SourceExecutionStatus::Unmodeled);
+	}
+	const auto &returned = result.state.registers[0];
+	const auto mask = WidthMask(width);
+	Require((returned.defined_mask & mask) == mask, "The synchronous callee returned undefined bits", SourceExecutionStatus::UndefinedObservation);
+	return {width, returned.value & mask, mask};
+}
+
+class SynchronousWrapperEnvironment : public SourceEnvironment {
+public:
+	SynchronousWrapperEnvironment(SourceEnvironment &parent, const SourceRegionIR &region, const SourceExecutionInput &input,
+		const VerifiedInterfaceContract &proof, uint16_t width, uint64_t stack, uint64_t inner_return,
+		SourceCallbackTrace &trace)
+		: parent_(parent), region_(region), input_(input), proof_(proof), width_(width), stack_(stack),
+		inner_return_(inner_return), trace_(trace) {}
+	SourceEffectReply Perform(const SourceEffectRequest &request) override
+	{
+		const auto &known = proof_.synchronous_callee;
+		const uint64_t child_stack = BorrowAddress(stack_, known.stack_offset - 8);
+		if (!request.reviewed_call) {
+			Require(request.has_address && request.effect->contract.width == 64,
+				"The reviewed wrapper has an unexpected memory access", SourceExecutionStatus::Unmodeled);
+			if (request.effect->kind == SourceEffectKind::Load && request.address == stack_)
+				return parent_.Perform(request);
+			Require(request.effect->kind == SourceEffectKind::Store && request.address == child_stack &&
+				request.arguments.size() == 1 && request.arguments.front().bits == 64 &&
+				request.arguments.front().defined_mask == UINT64_MAX && request.arguments.front().value == inner_return_,
+				"The reviewed wrapper did not push the actual callback continuation", SourceExecutionStatus::Unmodeled);
+			return parent_.Perform(request);
+		}
+		Require(!trace_.entry_rva && request.effect->id.index == known.effect && request.callee_stack == child_stack &&
+			request.has_address && request.address == CheckedAddress(input_.image_base, proof_.callback_rva, "Callback address overflows"),
+			"The wrapper call differs from the proved synchronous callback", SourceExecutionStatus::Unmodeled);
+		const auto child = SourceCallInput(input_, input_.image_base, proof_.callback_rva, child_stack, request.arguments);
+		trace_.body = std::make_shared<SourceExecutionResult>(ExecuteSourceRegion(region_, child, parent_));
+		trace_.entry_rva = proof_.callback_rva;
+		trace_.callee_call_rva = known.call_rva;
+		trace_.callee_continuation_rva = known.continuation_rva;
+		trace_.entry_stack = child_stack;
+		trace_.arguments = request.arguments;
+		trace_.result = ScalarCallbackResult(child, *trace_.body, width_, inner_return_);
+		SourceEffectReply reply;
+		reply.outcome = SourceOutcome::Normal;
+		reply.results.push_back(trace_.result);
+		return reply;
+	}
+private:
+	SourceEnvironment &parent_;
+	const SourceRegionIR &region_;
+	const SourceExecutionInput &input_;
+	const VerifiedInterfaceContract &proof_;
+	uint16_t width_;
+	uint64_t stack_;
+	uint64_t inner_return_;
+	SourceCallbackTrace &trace_;
+};
+
+SourceEffectReply ReplaySynchronousWrapper(const SourceEffectRequest &request, const InterfaceBindingPlan &original_bindings,
+	const SourceRegionIR &region, const SourceExecutionInput &input, SourceEnvironment &environment, uint64_t continuation,
+	uint16_t return_width, SourceCallbackTrace &trace)
+{
+	const auto &proof = *request.reviewed_call;
+	const auto &known = proof.synchronous_callee;
+	const auto callback = std::find_if(original_bindings.callbacks.begin(), original_bindings.callbacks.end(), [&](const BoundCallback &bound) {
+		return bound.descriptor_id == proof.callback_descriptor_id && bound.region_id == region.region_id &&
+			bound.entry_rva == proof.callback_rva && bound.lifetime == CallbackLifetime::Call;
+	});
+	Require(callback != original_bindings.callbacks.end() && request.has_address && proof.source_target_is_iat &&
+		proof.synchronous_callback && proof.reviewed_effects && proof.borrowed_stack.empty() && !proof.callee_sha256.empty(),
+		"The source wrapper lacks its reviewed scalar callback binding", SourceExecutionStatus::Unmodeled);
+	const uint64_t slot = CheckedAddress(input.image_base, proof.iat_rva, "Callback wrapper IAT address overflows");
+	SourceImportMapping mapping;
+	Require(environment.InspectImportMapping(slot, mapping) && mapping.image_base && mapping.image_sha256 == proof.callee_sha256 &&
+		request.address == CheckedAddress(mapping.image_base, proof.callee_rva, "Callback wrapper export address overflows"),
+		"The current IAT target lacks the reviewed callback wrapper image mapping", SourceExecutionStatus::Unmodeled);
+	const uint64_t callee_base = mapping.image_base;
+	const uint64_t inner_return = CheckedAddress(callee_base, known.continuation_rva, "Callback continuation overflows");
+	VerifiedInterfaceContract inner;
+	inner.id = proof.id;
+	inner.descriptor_id = proof.callback_descriptor_id;
+	inner.call_rva = known.call_rva;
+	inner.source_region = known.source->region_id;
+	inner.source_effect = known.effect;
+	std::vector<VerifiedInterfaceContract> contracts{inner};
+	InterfaceBindingPlan bindings;
+	bindings.matched = true;
+	BoundCallTarget target;
+	target.descriptor_id = inner.descriptor_id;
+	target.shape = callback->shape;
+	BoundCallSite site;
+	site.region_id = inner.source_region;
+	site.instruction_rva = known.call_rva;
+	site.continuation_rva = known.continuation_rva;
+	site.has_continuation = true;
+	site.targets.push_back(std::move(target));
+	bindings.sites.push_back(std::move(site));
+	Win64CallFrame frame;
+	frame.descriptor_id = inner.descriptor_id;
+	frame.call_rva = known.call_rva;
+	frame.entry_rva = proof.callee_rva;
+	frame.stack_offset = known.stack_offset;
+	std::vector<Win64CallFrame> frames{frame};
+	auto wrapper = SourceCallInput(input, callee_base, proof.callee_rva, request.callee_stack, request.arguments);
+	wrapper.call_bindings = &bindings;
+	wrapper.verified_calls = &contracts;
+	wrapper.call_frames = &frames;
+	SynchronousWrapperEnvironment child_environment(environment, region, input, proof, callback->shape.return_width,
+		request.callee_stack, inner_return, trace);
+	trace.wrapper = std::make_shared<SourceExecutionResult>(ExecuteSourceRegion(*known.source, wrapper, child_environment));
+	SourceEffectReply reply;
+	reply.outcome = SourceOutcome::Normal;
+	reply.results.push_back(ScalarCallbackResult(wrapper, *trace.wrapper, return_width, continuation));
+	Require(trace.entry_rva == proof.callback_rva, "The original wrapper returned without calling the synchronous callback",
+		SourceExecutionStatus::Unmodeled);
+	return reply;
+}
+
 SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 {
 	const auto unmodeled = SourceExecutionStatus::Unmodeled;
@@ -401,7 +558,29 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 	}
 
 	const uint64_t return_buffer = sret_bytes ? request.borrowed_windows.front().address : 0;
-	const auto reply = environment_.Perform(request);
+	SourceCallbackTrace callback_trace;
+	SourceEffectReply reply;
+	try {
+		reply = proof->synchronous_callee.source ? ReplaySynchronousWrapper(request, *input_.call_bindings,
+			region_, input_, environment_, continuation, target->shape.return_width, callback_trace) : environment_.Perform(request);
+	} catch (const ExecutionError &) {
+		if (callback_trace.wrapper || callback_trace.body) {
+			SourceTraceEffect attempted;
+			attempted.origin = effect.origin;
+			attempted.id = effect.id;
+			attempted.kind = effect.kind;
+			attempted.contract = effect.contract;
+			attempted.input_token = attempted.output_token = effect_token_;
+			attempted.has_address = request.has_address;
+			attempted.address = request.address;
+			attempted.reviewed_contract = proof->id;
+			attempted.caller_stack = request.caller_stack;
+			attempted.arguments = std::move(request.arguments);
+			attempted.callback = std::move(callback_trace);
+			result_.effects.push_back(std::move(attempted));
+		}
+		throw;
+	}
 	CheckMemoryFault(request, reply);
 	Require(reply.outcome != SourceOutcome::Unbound, "The environment has no response for the reviewed call", unmodeled);
 	SourceTraceEffect trace;
@@ -420,6 +599,7 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 	trace.borrowed_windows = std::move(request.borrowed_windows);
 	trace.external_fault = reply.fault;
 	trace.arguments = std::move(request.arguments);
+	trace.callback = std::move(callback_trace);
 	trace.results = reply.results;
 	result_.effects.push_back(std::move(trace));
 	if (reply.outcome == SourceOutcome::Fault) {
