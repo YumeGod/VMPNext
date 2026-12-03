@@ -13,6 +13,7 @@
     <RepeatMoveCompare>$(RepositoryRoot)tests\regionvm\replay\verify_repeat_move.py</RepeatMoveCompare>
     <AbiCompare>$(RepositoryRoot)tests\regionvm\replay\verify_reviewed_abi.py</AbiCompare>
     <BusinessCompare>$(RepositoryRoot)tests\regionvm\replay\verify_business.py</BusinessCompare>
+    <PrivateObjectCompare>$(RepositoryRoot)tests\regionvm\replay\verify_private_object.py</PrivateObjectCompare>
     <ReferenceExecutable>$(RepositoryRoot)bin\64\Debug\regionvm-source-replay.exe</ReferenceExecutable>
     <NativeManifest>$(RegionVMFixtureOutput)\native-effects\native-effects-manifest.json</NativeManifest>
     <OwnershipManifest>$(RegionVMFixtureOutput)\source-ownership\source-ownership-manifest.json</OwnershipManifest>
@@ -44,6 +45,8 @@
     <Exec Command="&quot;$(PythonExe)&quot; &quot;$(AbiCompare)&quot; --replay &quot;$(ReferenceExecutable)&quot; --manifest &quot;$(RegionVMFixtureOutput)\stack-borrow\stack-borrow-manifest.json&quot; --projects &quot;$(RegionVMFixtureOutput)\stack-borrow\projects&quot; --output &quot;$(RegionVMFixtureOutput)\abi-reference&quot;"
           WorkingDirectory="$(RepositoryRoot)" />
     <Exec Command="&quot;$(PythonExe)&quot; &quot;$(BusinessCompare)&quot; --replay &quot;$(ReferenceExecutable)&quot; --manifest &quot;$(RegionVMFixtureOutput)\business\native-business-manifest.json&quot; --output &quot;$(RegionVMFixtureOutput)\business-reference&quot;"
+          WorkingDirectory="$(RepositoryRoot)" />
+    <Exec Command="&quot;$(PythonExe)&quot; &quot;$(PrivateObjectCompare)&quot; --replay &quot;$(ReferenceExecutable)&quot; --manifest &quot;$(RegionVMFixtureOutput)\business\native-business-manifest.json&quot; --output &quot;$(RegionVMFixtureOutput)\private-object-reference&quot;"
           WorkingDirectory="$(RepositoryRoot)" />
   </Target>
   <Target Name="ReplayMutations" DependsOnTargets="Replay">

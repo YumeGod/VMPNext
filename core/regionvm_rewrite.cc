@@ -22,6 +22,8 @@ struct BitState {
 	Bits defined;
 };
 
+std::vector<uint8_t> DataObservations(const SourceRegionIR &source);
+
 class BitCircuit {
 public:
 	BitCircuit(size_t input_bits, CarryCircuit family) : input_bits_(static_cast<uint32_t>(input_bits)), family_(family) {}
@@ -200,6 +202,7 @@ private:
 	BitState Lower(const SourceValue &node, const std::vector<BitState> &args);
 	BitState Bitwise(SourceOp operation, const BitState &left, const BitState &right);
 	BitState Arithmetic(SourceOp operation, const std::vector<BitState> &args);
+	BitState MultiplyLow(const BitState &left, const BitState &right);
 	BitState Flag(const SourceValue &node, const std::vector<BitState> &args);
 	BitState Shift(const SourceValue &node, const std::vector<BitState> &args);
 	BitState ShiftFlag(const SourceValue &node, const std::vector<BitState> &args);
@@ -317,6 +320,27 @@ BitState WindowCompiler::Arithmetic(SourceOp operation, const std::vector<BitSta
 		result.defined.push_back(defined);
 	}
 	return result;
+}
+
+BitState WindowCompiler::MultiplyLow(const BitState &left, const BitState &right)
+{
+	if (left.value.empty() || left.value.size() != right.value.size())
+		throw std::logic_error("The original low product has unequal operand widths");
+	const size_t width = left.value.size();
+	const Bit zero = circuit_.Constant(false);
+	Bits result(width, zero);
+	for (size_t shift = 0; shift < width; ++shift) {
+		const auto multiplier = right.value[shift];
+		if (multiplier == zero)
+			continue;
+		Bits row(width, zero);
+		for (size_t bit = shift; bit < width; ++bit)
+			row[bit] = circuit_.And(multiplier, left.value[bit - shift]);
+		Bit discarded = missing_bit;
+		result = circuit_.Add(result, row, zero, discarded);
+	}
+	const auto defined = circuit_.And(circuit_.All(left.defined), circuit_.All(right.defined));
+	return {std::move(result), Bits(width, defined)};
 }
 
 BitState WindowCompiler::ResultFlag(SourceFlag flag, const BitState &result)
@@ -494,6 +518,8 @@ BitState WindowCompiler::Lower(const SourceValue &node, const std::vector<BitSta
 	case SourceOp::Add:
 	case SourceOp::Subtract:
 		return Arithmetic(node.operation, args);
+	case SourceOp::MulLow:
+		return MultiplyLow(args.at(0), args.at(1));
 	case SourceOp::And:
 	case SourceOp::Or:
 	case SourceOp::Xor:
@@ -689,6 +715,12 @@ void WindowCompiler::CompileArm(const SourceEdge &edge, const EncodingPlan &exit
 	}
 	arm.logic.computations = circuit_.computation();
 	RemoveUnusedComputations(static_cast<uint32_t>(entry_.logical_bits.size()), arm.logic);
+	const auto observed = DataObservations(source_);
+	for (const auto &value : values_) {
+		const auto &definition = source_.values[value.first.index];
+		if (observed[value.first.index] && (definition.operation == SourceOp::Add || definition.operation == SourceOp::Subtract))
+			arm.witness.data_arithmetic.push_back(value.first);
+	}
 }
 
 bool Linear(const SourceRegionIR &source, const SourceBlock &block, const SourceEdge &edge)
@@ -903,6 +935,74 @@ RegionWindow FormWindow(const SourceRegionIR &source, SourceBlockId start, size_
 	return window;
 }
 
+std::vector<PredicationPlan> SourcePredications(const SourceRegionIR &source)
+{
+	std::vector<PredicationPlan> plans;
+	for (const auto &block : source.blocks) {
+		if (block.outgoing.size() != 2)
+			continue;
+		PredicationPlan plan;
+		ProjectError unsupported;
+		if (ProvePredication(source, block.id, plan, unsupported) &&
+			!plan.arms[0].blocks.empty() && !plan.arms[1].blocks.empty())
+			plans.push_back(std::move(plan));
+	}
+	return plans;
+}
+
+void MergePredications(const SourceRegionIR &source, const std::vector<PredicationPlan> &plans, RegionCandidate &candidate)
+{
+	constexpr size_t absent = size_t(-1);
+	std::vector<size_t> by_block(source.blocks.size(), absent);
+	std::vector<bool> removed(candidate.windows.size());
+	for (size_t index = 0; index < candidate.windows.size(); ++index) {
+		for (const auto block : candidate.windows[index].blocks)
+			by_block[block.index] = index;
+	}
+	std::set<SourceBlockId> collapsed;
+	for (const auto &plan : plans) {
+		const size_t decision = by_block[plan.decision.index];
+		const size_t join = by_block[plan.join.index];
+		if (decision == absent || join == absent || removed[decision] || removed[join] ||
+			candidate.windows[decision].predication.decision.valid() || candidate.windows[decision].blocks.back() != plan.decision ||
+			candidate.windows[join].blocks.front() != plan.join)
+			continue;
+		std::set<SourceBlockId> arm_blocks;
+		std::set<size_t> remove;
+		for (const auto &arm : plan.arms) {
+			for (const auto member : arm.blocks) {
+				arm_blocks.insert(member);
+				remove.insert(by_block[member.index]);
+			}
+		}
+		const auto whole = [&](size_t index) {
+			if (index == absent || index == decision || index == join || removed[index] ||
+				candidate.windows[index].predication.decision.valid())
+				return false;
+			const auto &window = candidate.windows[index];
+			return std::all_of(window.blocks.begin(), window.blocks.end(), [&](SourceBlockId block) { return arm_blocks.count(block) != 0; });
+		};
+		if (!std::all_of(remove.begin(), remove.end(), whole))
+			continue;
+		auto &origin = candidate.windows[decision];
+		origin.predication = plan;
+		origin.outgoing = {plan.arms[0].edges.back(), plan.arms[1].edges.back()};
+		collapsed.insert(arm_blocks.begin(), arm_blocks.end());
+		for (const auto index : remove)
+			removed[index] = true;
+	}
+	std::vector<RegionWindow> merged;
+	for (size_t index = 0; index < candidate.windows.size(); ++index) {
+		if (!removed[index])
+			merged.push_back(std::move(candidate.windows[index]));
+	}
+	candidate.windows = std::move(merged);
+	auto &cuts = candidate.consumer_cuts;
+	cuts.erase(std::remove_if(cuts.begin(), cuts.end(), [&](const ConsumerCut &cut) {
+		return collapsed.count(source.edges[cut.edge.index].to.block) != 0;
+	}), cuts.end());
+}
+
 bool VerifyWindows(const SourceRegionIR &source, const std::vector<RegionWindow> &windows)
 {
 	std::vector<bool> boundaries;
@@ -927,12 +1027,26 @@ bool VerifyWindows(const SourceRegionIR &source, const std::vector<RegionWindow>
 				if (edge.index >= source.edges.size() || !Linear(source, block, source.edges[edge.index]) ||
 					block.outgoing.front() != edge || source.edges[edge.index].to.block != window.blocks[index + 1])
 					return false;
-			} else if (block.outgoing != window.outgoing) {
+			} else if (!window.predication.decision.valid() && block.outgoing != window.outgoing) {
 				return false;
 			}
 		}
 		if (window.has_effects != effects)
 			return false;
+		if (window.predication.decision.valid()) {
+			const auto &plan = window.predication;
+			ProjectError invalid;
+			if (effects || window.blocks.back() != plan.decision || !VerifyPredication(source, plan, invalid) ||
+				window.outgoing != std::vector<SourceEdgeId>{plan.arms[0].edges.back(), plan.arms[1].edges.back()})
+				return false;
+			for (const auto &arm : plan.arms) {
+				for (const auto id : arm.blocks) {
+					if (covered[id.index])
+						return false;
+					covered[id.index] = true;
+				}
+			}
+		}
 	}
 	for (const RegionWindow &window : windows) {
 		for (SourceEdgeId id : window.outgoing) {
@@ -962,6 +1076,18 @@ bool VerifyCuts(const SourceRegionIR &source, const RegionCandidate &candidate)
 			!FindConsumerCut(source, edge, cut.consumer, cut.kind, expected) ||
 			cut.producer != expected.producer || cut.incoming != expected.incoming)
 			return false;
+		const SourceBlock &block = source.blocks[edge.to.block.index];
+		switch (cut.kind) {
+		case CutConsumer::Data:
+			if (source.values[cut.consumer.index].bits <= 1 || !DataOperation(source.values[cut.consumer.index].operation))
+				return false;
+			break;
+		case CutConsumer::Guard:
+			if (std::none_of(block.outgoing.begin(), block.outgoing.end(), [&](SourceEdgeId id) { return source.edges[id.index].guard == cut.consumer; }))
+				return false;
+			break;
+		default: return false;
+		}
 	}
 	return true;
 }
@@ -993,6 +1119,11 @@ bool ConditionPlan(const SourceRegionIR &source, const RegionWindow &window, Sou
 {
 	if (window.has_effects || window.outgoing.empty() || window.outgoing.size() > 2)
 		return false;
+	if (window.predication.decision.valid()) {
+		predicate = window.predication.predicate;
+		first_when_set = false;
+		return true;
+	}
 	const SourceEdge &first = source.edges[window.outgoing.front().index];
 	if (!IsPureEdge(source, first))
 		return false;
@@ -1021,11 +1152,10 @@ bool DeriveWindowPhase(const SourceRegionIR &source, const RegionWindow &window,
 	RegionTransition result;
 	result.source = window.blocks.front();
 	result.entry = LayoutId(result.source.index * 4 + phase);
+	result.predication = window.predication;
 	const EncodingPlan *entry = FindCandidateLayout(candidate, result.entry);
 	if (!entry)
 		return false;
-	WindowCompiler compiler(source, window, *entry, candidate.carry_circuit);
-	const Bit selection = guard.valid() ? compiler.Guard(guard) : missing_bit;
 	for (size_t index = 0; index < window.outgoing.size(); ++index) {
 		const SourceEdge &edge = source.edges[window.outgoing[index].index];
 		LayoutRoll roll;
@@ -1036,7 +1166,14 @@ bool DeriveWindowPhase(const SourceRegionIR &source, const RegionWindow &window,
 		const EncodingPlan *target = FindCandidateLayout(candidate, LayoutId(target_index * 4 + target_phase));
 		if (!target)
 			return false;
-		WindowCompiler arm_compiler = compiler;
+		RegionWindow path = window;
+		if (window.predication.decision.valid()) {
+			const auto &selected = window.predication.arms.at(index);
+			path.blocks.insert(path.blocks.end(), selected.blocks.begin(), selected.blocks.end());
+			path.internal_edges.insert(path.internal_edges.end(), selected.edges.begin(), selected.edges.end() - 1);
+		}
+		WindowCompiler arm_compiler(source, path, *entry, candidate.carry_circuit);
+		const Bit selection = guard.valid() ? arm_compiler.Guard(guard) : missing_bit;
 		OwnedTransitionArm arm;
 		arm.witness.preceding_edges = window.internal_edges;
 		if (guard.valid()) {
@@ -1045,6 +1182,8 @@ bool DeriveWindowPhase(const SourceRegionIR &source, const RegionWindow &window,
 			arm.logic.predicate_when_set = index == 0 ? first_when_set : !first_when_set;
 		}
 		arm_compiler.CompileArm(edge, *target, roll, target->cut.index, arm);
+		if (window.predication.decision.valid())
+			arm.witness.guard = source.edges[window.predication.arms[index].edges.front().index].guard;
 		size_t scratch = 0;
 		if (!CountTransitionTemporaryCodes(*entry, arm.logic, scratch) ||
 			!BuildTransitionCodes(source, edge.id, phase, candidate.ordinal, seed, digest, scratch, arm.logic.temporary_codes, error))
@@ -1082,7 +1221,7 @@ bool SameArm(const OwnedTransitionArm &first, const OwnedTransitionArm &second)
 	const auto &a = first.witness;
 	const auto &b = second.witness;
 	if (first.target != second.target || a.edge != b.edge || a.guard != b.guard || a.preceding_edges != b.preceding_edges ||
-		a.rolling_input != b.rolling_input || a.rolling.source_edge != b.rolling.source_edge ||
+		a.rolling_input != b.rolling_input || a.data_arithmetic != b.data_arithmetic || a.rolling.source_edge != b.rolling.source_edge ||
 		a.rolling.phase_step != b.rolling.phase_step || a.rolling.addend != b.rolling.addend || a.rolling.xor_mask != b.rolling.xor_mask)
 		return false;
 	const TransitionArmPlan &x = first.logic;
@@ -1098,6 +1237,48 @@ bool SameArm(const OwnedTransitionArm &first, const OwnedTransitionArm &second)
 			[](const TileCode &left, const TileCode &right) { return left.forward == right.forward && left.inverse == right.inverse; });
 }
 
+bool RecordReachablePhases(const SourceRegionIR &source, const RegionCandidate &candidate, const std::array<uint8_t, 32> &seed,
+	const std::string &digest, std::vector<uint8_t> &reachable, ProjectError &error)
+{
+	std::vector<const RegionWindow *> cuts(source.blocks.size());
+	for (const RegionWindow &window : candidate.windows)
+		cuts[window.blocks.front().index] = &window;
+	std::vector<std::pair<SourceBlockId, uint8_t>> pending;
+	for (const SourceEntry &entry : source.entries) {
+		if (entry.edge.index >= source.edges.size())
+			return false;
+		const auto &edge = source.edges[entry.edge.index];
+		if (edge.role != SourceEdgeRole::Entry || edge.to.position != 0)
+			return false;
+		pending.emplace_back(edge.to.block, 0);
+	}
+	if (pending.empty())
+		return false;
+	reachable.assign(source.blocks.size(), 0);
+	while (!pending.empty()) {
+		const auto item = pending.back();
+		pending.pop_back();
+		const SourceBlockId cut = item.first;
+		if (cut.index >= cuts.size() || !cuts[cut.index])
+			return false;
+		const uint8_t bit = static_cast<uint8_t>(1u << item.second);
+		if (reachable[cut.index] & bit)
+			continue;
+		reachable[cut.index] |= bit;
+		const RegionWindow &window = *cuts[cut.index];
+		for (SourceEdgeId id : window.outgoing) {
+			const SourceEdge &edge = source.edges[id.index];
+			if (!edge.to.block.valid() || edge.to.position)
+				continue;
+			LayoutRoll roll;
+			if (!BuildLayoutRoll(source, id, item.second, candidate.ordinal, seed, digest, roll, error))
+				return false;
+			pending.emplace_back(edge.to.block, static_cast<uint8_t>((item.second + roll.phase_step) % 4));
+		}
+	}
+	return true;
+}
+
 } // namespace
 
 bool PlanRegionCandidates(const SourceRegionIR &source, std::vector<RegionCandidate> &candidates, ProjectError &error)
@@ -1106,16 +1287,19 @@ bool PlanRegionCandidates(const SourceRegionIR &source, std::vector<RegionCandid
 	if (source.blocks.empty() || !SourceBoundaries(source, required))
 		return project_xml::Fail(error, SourceLocation(), "invalid-rewrite-source", "The frozen source graph has inconsistent original blocks or edges", source.region_id);
 	const std::vector<ConsumerCut> derived = ConsumerBoundaries(source, required);
+	const auto predications = SourcePredications(source);
 	std::vector<RegionCandidate> planned;
 	for (uint32_t ordinal = 0; ordinal < 8; ++ordinal) {
 		const size_t maximum = 32;
 		RegionCandidate candidate;
 		candidate.ordinal = ordinal;
 		candidate.carry_circuit = (ordinal & 1u) ? CarryCircuit::Grouped : CarryCircuit::Ripple;
-		candidate.local_circuit = (ordinal & 4u) ? CircuitFamily::Shannon : CircuitFamily::AlgebraicNormalForm;
+		const uint32_t guard_family = predications.empty() ? 4u : 2u;
+		candidate.local_circuit = (ordinal & guard_family) ? CircuitFamily::Shannon : CircuitFamily::AlgebraicNormalForm;
+		candidate.predication_enabled = !predications.empty() && (ordinal & 4u);
 		std::vector<bool> boundaries = required;
 		for (const ConsumerCut &cut : derived) {
-			const uint32_t family = cut.kind == CutConsumer::Data ? 2u : 4u;
+			const uint32_t family = cut.kind == CutConsumer::Data ? 2u : guard_family;
 			if (ordinal & family) {
 				boundaries[source.edges[cut.edge.index].to.block.index] = true;
 				candidate.consumer_cuts.push_back(cut);
@@ -1133,12 +1317,71 @@ bool PlanRegionCandidates(const SourceRegionIR &source, std::vector<RegionCandid
 		std::sort(candidate.windows.begin(), candidate.windows.end(), [](const RegionWindow &left, const RegionWindow &right) {
 			return left.blocks.front() < right.blocks.front();
 		});
+		if (candidate.predication_enabled)
+			MergePredications(source, predications, candidate);
 		if (!VerifyWindows(source, candidate.windows) || !VerifyCuts(source, candidate))
 			return project_xml::Fail(error, SourceLocation(), "invalid-rewrite-window", "A candidate does not cover the complete original graph", source.region_id);
 		planned.push_back(std::move(candidate));
 	}
 	candidates = std::move(planned);
 	return true;
+}
+
+bool VerifyCandidatePlan(const SourceRegionIR &source, const RegionCandidate &candidate, ProjectError &error)
+{
+	std::vector<RegionCandidate> expected;
+	if (!PlanRegionCandidates(source, expected, error))
+		return false;
+	const auto invalid = [&]() {
+		return project_xml::Fail(error, SourceLocation(), "invalid-rewrite-candidate", "The candidate differs from the original window and consumer plan", source.region_id);
+	};
+	if (candidate.ordinal >= expected.size())
+		return invalid();
+	const RegionCandidate &plan = expected[candidate.ordinal];
+	if (plan.carry_circuit != candidate.carry_circuit || plan.local_circuit != candidate.local_circuit ||
+		plan.predication_enabled != candidate.predication_enabled ||
+		!std::equal(plan.windows.begin(), plan.windows.end(), candidate.windows.begin(), candidate.windows.end(),
+			[](const RegionWindow &a, const RegionWindow &b) {
+				return a.blocks == b.blocks && a.internal_edges == b.internal_edges && a.outgoing == b.outgoing &&
+					a.has_effects == b.has_effects && SamePredication(a.predication, b.predication);
+			}) ||
+		!std::equal(plan.consumer_cuts.begin(), plan.consumer_cuts.end(), candidate.consumer_cuts.begin(), candidate.consumer_cuts.end(),
+			[](const ConsumerCut &a, const ConsumerCut &b) {
+				return a.kind == b.kind && a.edge == b.edge && a.producer == b.producer && a.incoming == b.incoming &&
+					a.consumer == b.consumer && a.observation_roots == b.observation_roots;
+			}))
+		return invalid();
+	return true;
+}
+
+bool PreferRegionCandidate(const RegionCandidate &candidate, const RegionCandidate &incumbent)
+{
+	const auto evidence = [](const RegionCandidate &value) {
+		bool data = false;
+		bool guard = false;
+		for (const ConsumerCut &cut : value.consumer_cuts) {
+			data = data || cut.kind == CutConsumer::Data;
+			guard = guard || cut.kind == CutConsumer::Guard;
+		}
+		const bool predicated = std::any_of(value.windows.begin(), value.windows.end(),
+			[](const RegionWindow &window) { return window.predication.decision.valid(); });
+		return std::make_tuple(value.result.native_verified, predicated, value.result.source_arithmetic_count, data, guard);
+	};
+	const auto left = evidence(candidate);
+	const auto right = evidence(incumbent);
+	if (left != right)
+		return left > right;
+	const auto shape = [](const RegionCandidate &value) {
+		std::vector<std::tuple<std::vector<SourceBlockId>, std::vector<SourceEdgeId>, std::vector<SourceEdgeId>, bool>> result;
+		for (const RegionWindow &window : value.windows)
+			result.emplace_back(window.blocks, window.internal_edges, window.outgoing, window.has_effects);
+		return result;
+	};
+	const auto candidate_shape = shape(candidate);
+	const auto incumbent_shape = shape(incumbent);
+	if (candidate_shape != incumbent_shape)
+		return candidate_shape < incumbent_shape;
+	return candidate.ordinal < incumbent.ordinal;
 }
 
 const EncodingPlan *FindCandidateLayout(const RegionCandidate &candidate, LayoutId layout)
@@ -1164,18 +1407,27 @@ bool ResolveTransitionArms(const RegionCandidate &candidate, const RegionTransit
 }
 
 bool LowerRegionCandidate(const SourceRegionIR &source, const std::array<uint8_t, 32> &seed,
-	const std::string &input_sha256, RegionCandidate &candidate, ProjectError &error)
+	const std::string &input_sha256, RegionCandidate &candidate, ProjectError &error, PhaseCoverage coverage)
 {
-	if (!VerifyWindows(source, candidate.windows) || !VerifyCuts(source, candidate))
-		return project_xml::Fail(error, SourceLocation(), "invalid-rewrite-window", "A candidate does not cover the complete original graph", source.region_id);
+	if (!VerifyCandidatePlan(source, candidate, error))
+		return false;
 	std::vector<SourceBlockId> cuts;
 	for (const RegionWindow &window : candidate.windows)
 		cuts.push_back(window.blocks.front());
 	if (!BuildRegionLayouts(source, cuts, seed, input_sha256, candidate.ordinal, candidate.layouts, error))
 		return false;
+	std::vector<uint8_t> phases(source.blocks.size(), 0x0f);
+	if (coverage == PhaseCoverage::Reachable && !RecordReachablePhases(source, candidate, seed, input_sha256, phases, error)) {
+		if (error.reason.empty())
+			project_xml::Fail(error, SourceLocation(), "invalid-rewrite-ingress", "Cannot resolve the reachable phase layouts from the original entries", source.region_id);
+		return false;
+	}
 	candidate.transitions.clear();
 	candidate.pending_windows.clear();
 	for (const RegionWindow &window : candidate.windows) {
+		const uint8_t active = phases[window.blocks.front().index];
+		if (!active)
+			continue;
 		SourceValueId guard;
 		bool first_when_set = false;
 		if (!ConditionPlan(source, window, guard, first_when_set)) {
@@ -1185,6 +1437,8 @@ bool LowerRegionCandidate(const SourceRegionIR &source, const std::array<uint8_t
 		std::vector<RegionTransition> lowered;
 		try {
 			for (uint8_t phase = 0; phase < 4; ++phase) {
+				if (!(active & (1u << phase)))
+					continue;
 				RegionTransition result;
 				if (!LowerWindowPhase(source, window, guard, first_when_set, seed, input_sha256, candidate, phase, result, error)) {
 					if (error.reason.empty())
@@ -1202,14 +1456,21 @@ bool LowerRegionCandidate(const SourceRegionIR &source, const std::array<uint8_t
 	return true;
 }
 
-bool VerifyCandidateTransition(const SourceRegionIR &source, const std::array<uint8_t, 32> &seed,
+bool VerifyCandidateSourceBinding(const SourceRegionIR &source, const std::array<uint8_t, 32> &seed,
 	const std::string &input_sha256, const RegionCandidate &candidate, const RegionTransition &transition, ProjectError &error)
 {
 	const auto invalid = [&]() {
 		return project_xml::Fail(error, SourceLocation(), "unproved-source-transition",
 			"The encoded transition differs from the source window, original guard, or edge binding", source.region_id);
 	};
-	if (!VerifyWindows(source, candidate.windows) || !VerifyCuts(source, candidate))
+	if (!VerifyCandidatePlan(source, candidate, error))
+		return false;
+	std::vector<SourceBlockId> cuts;
+	for (const RegionWindow &item : candidate.windows)
+		cuts.push_back(item.blocks.front());
+	std::vector<EncodingPlan> layouts;
+	if (!BuildRegionLayouts(source, cuts, seed, input_sha256, candidate.ordinal, layouts, error) ||
+		!std::equal(layouts.begin(), layouts.end(), candidate.layouts.begin(), candidate.layouts.end(), SameEncodingPlan))
 		return invalid();
 	const auto window = std::find_if(candidate.windows.begin(), candidate.windows.end(), [&](const RegionWindow &item) {
 		return item.blocks.front() == transition.source;
@@ -1224,14 +1485,25 @@ bool VerifyCandidateTransition(const SourceRegionIR &source, const std::array<ui
 		RegionTransition original;
 		if (!DeriveWindowPhase(source, *window, guard, first_when_set, seed, input_sha256, candidate, entry->phase, original, error) ||
 			original.entry != transition.entry ||
+			!SamePredication(original.predication, transition.predication) ||
 			!std::equal(original.arms.begin(), original.arms.end(), transition.arms.begin(), transition.arms.end(), SameArm))
-			return invalid();
-		std::vector<TransitionArmPlan> arms;
-		if (!ResolveTransitionArms(candidate, original, arms) || !VerifyTransitionNetwork(*entry, arms, transition.network))
 			return invalid();
 	} catch (const std::logic_error &) {
 		return invalid();
 	}
+	return true;
+}
+
+bool VerifyCandidateTransition(const SourceRegionIR &source, const std::array<uint8_t, 32> &seed,
+	const std::string &input_sha256, const RegionCandidate &candidate, const RegionTransition &transition, ProjectError &error)
+{
+	if (!VerifyCandidateSourceBinding(source, seed, input_sha256, candidate, transition, error))
+		return false;
+	const EncodingPlan *entry = FindCandidateLayout(candidate, transition.entry);
+	std::vector<TransitionArmPlan> arms;
+	if (!entry || !ResolveTransitionArms(candidate, transition, arms) || !VerifyTransitionNetwork(*entry, arms, transition.network))
+		return project_xml::Fail(error, SourceLocation(), "unproved-source-transition",
+			"The encoded transition differs from the checked original window and transition graph", source.region_id);
 	return true;
 }
 

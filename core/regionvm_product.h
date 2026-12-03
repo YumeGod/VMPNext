@@ -6,6 +6,7 @@
 #include "regionvm_regions.h"
 #include "regionvm_reviewed_contracts.h"
 #include "regionvm_rewrite.h"
+#include "regionvm_report.h"
 #include "regionvm_selection.h"
 #include "regionvm_source_ir.h"
 #include "regionvm_transaction.h"
@@ -16,6 +17,7 @@
 
 class Script;
 class Core;
+struct CompileOptions;
 
 namespace regionvm {
 
@@ -26,6 +28,7 @@ public:
 	StagedOutputView(const StagedOutputView &) = delete;
 	StagedOutputView &operator=(const StagedOutputView &) = delete;
 	void DetachOutput();
+	bool CompilePolicyOutput(IFile &output, CompileOptions &options);
 
 private:
 	Core &core_;
@@ -40,6 +43,7 @@ struct BuildContext {
 	const std::string project_directory;
 	std::vector<EffectiveMemberSelection> frozen_members;
 	IArchitecture *source_architecture = nullptr;
+	StagedOutputView *staged_view = nullptr;
 	SourceImageSnapshot source_image;
 	std::shared_ptr<SourceAnalysis> source_analysis;
 	std::shared_ptr<RegionOwnershipPlan> ownership_plan;
@@ -55,13 +59,20 @@ struct BuildContext {
 	bool call_frames_complete = false;
 	bool interface_evidence_matched = false;
 	bool interface_contracts_verified = false;
+	uint32_t effective_flags = 0;
+	uint32_t effective_vm_flags = 0;
+	uint32_t effective_sdk_flags = 0;
+	std::string effective_section_name;
+	bool effective_policy_captured = false;
+	PackSectionObservations packing;
 	const char *stage = "before-compilation";
 	ProjectError error;
-	std::function<bool(HANDLE, std::string &)> verify_staged_image;
+	std::function<bool(HANDLE, std::vector<VerifiedMemberLocation> &, std::string &)> verify_staged_image;
+	std::function<bool(HANDLE, std::string &)> verify_max_profile;
 };
 
 bool RunProjectScript(IArchitecture &input, Script &script, BuildContext &build);
-bool CompileRegionVMArchitecture(IArchitecture &architecture, Script *script, BuildContext &build);
+bool CompileRegionVMArchitecture(IArchitecture &architecture, CompileOptions &options, BuildContext &build);
 
 #ifdef _WIN32
 bool FinalizeStagedOutput(RegionVMTransaction &transaction, const std::function<void()> &close_writer,

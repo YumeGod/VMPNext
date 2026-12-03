@@ -31,6 +31,7 @@ public:
 		for (const auto &directory : runs_) {
 			DeleteFileW(os::FromUTF8(os::CombinePaths(directory.c_str(), "evidence.json")).c_str());
 			DeleteFileW(os::FromUTF8(os::CombinePaths(directory.c_str(), "coverage.json")).c_str());
+			DeleteFileW(os::FromUTF8(os::CombinePaths(directory.c_str(), "publication.json")).c_str());
 			RemoveDirectoryW(os::FromUTF8(directory).c_str());
 		}
 		for (const auto &file : files_)
@@ -206,7 +207,7 @@ TEST(RegionVMReportTest, RecordsSeparatePrivateRunsAndEscapesUtf8Json)
 	EXPECT_NE(std::string::npos, evidence.find("quote \\\" and slash \\\\ and line\\u000a\xe9\x9b\xaa"));
 	EXPECT_NE(std::string::npos, evidence.find("[\"project\", \"OnBeforeCompilation\"]"));
 	EXPECT_NE(std::string::npos, coverage.find("\"source_rva\": 4096"));
-	EXPECT_NE(std::string::npos, coverage.find("\"frozen\": 1, \"linked\": null, \"verified\": null"));
+	EXPECT_NE(std::string::npos, coverage.find("\"frozen\": 1, \"materialized\": null, \"linked\": null, \"verified\": null"));
 	EXPECT_NE(std::string::npos, other.find("region-selection-conflict"));
 	EXPECT_EQ(std::string::npos, evidence.find(second.run_id));
 }
@@ -271,6 +272,40 @@ TEST(RegionVMReportTest, UsesLocalAppDataForTheDefaultRoot)
 	EXPECT_NE(std::string::npos, coverage.find("\"requested_profile\": \"max\""));
 	EXPECT_NE(std::string::npos, coverage.find("\"requested_regions\": 0"));
 	EXPECT_NE(std::string::npos, coverage.find("\"requested\": 0, \"parsed\": 0, \"resolved\": 0, \"frozen\": 0"));
+}
+
+TEST(RegionVMReportTest, PublicationReceiptRequiresTheObservedCommit)
+{
+	ScratchDirectory scratch;
+	ASSERT_FALSE(scratch.root().empty());
+	BuildResult result;
+	result.requested = true;
+	result.declarations_captured = true;
+	result.staged_image_verified = true;
+	result.max_profile_verified = true;
+	result.status = "verified";
+	result.stage = "verification";
+	result.output_sha256 = abc_digest;
+	std::string error;
+	ASSERT_TRUE(WriteBuildResult(result, scratch.root(), error)) << error;
+	scratch.AddRun(result);
+	std::string evidence;
+	ASSERT_TRUE(ReadText(result.directory, "evidence.json", evidence));
+	EXPECT_NE(std::string::npos, evidence.find("\"product_pe_sha256\": null"));
+	EXPECT_NE(std::string::npos, evidence.find(std::string("\"verified_staged_pe_sha256\": \"") + abc_digest + "\""));
+	EXPECT_FALSE(WritePublicationReceipt(result, error));
+	std::string receipt;
+	EXPECT_FALSE(ReadText(result.directory, "publication.json", receipt));
+
+	result.stage = "publication";
+	result.status = "published";
+	ASSERT_TRUE(WritePublicationReceipt(result, error)) << error;
+	ASSERT_TRUE(ReadText(result.directory, "publication.json", receipt));
+	EXPECT_NE(std::string::npos, receipt.find(result.run_id));
+	EXPECT_NE(std::string::npos, receipt.find(abc_digest));
+	EXPECT_NE(std::string::npos, receipt.find("\"status\": \"published\""));
+	std::string temp;
+	EXPECT_FALSE(ReadText(result.directory, "publication.tmp", temp));
 }
 
 } // namespace

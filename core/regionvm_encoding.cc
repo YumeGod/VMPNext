@@ -525,6 +525,27 @@ bool VerifyTileCode(const TileCode &code)
 	return CheckCode(code);
 }
 
+bool SameEncodingPlan(const EncodingPlan &left, const EncodingPlan &right)
+{
+	if (left.id != right.id || left.cut != right.cut || left.phase != right.phase || left.packing != right.packing)
+		return false;
+	const auto same_tile = [](const TileCode &a, const TileCode &b) { return a.forward == b.forward && a.inverse == b.inverse; };
+	if (!std::equal(left.logical_bits.begin(), left.logical_bits.end(), right.logical_bits.begin(), right.logical_bits.end(),
+		[](const StateBit &a, const StateBit &b) { return a.kind == b.kind && a.source == b.source && a.bit == b.bit; }) ||
+		!std::equal(left.tiles.begin(), left.tiles.end(), right.tiles.begin(), right.tiles.end(), same_tile))
+		return false;
+	for (size_t layer = 0; layer < left.coupling.size(); ++layer) {
+		const auto &a = left.coupling[layer];
+		const auto &b = right.coupling[layer];
+		if (!std::equal(a.begin(), a.end(), b.begin(), b.end(), [&](const CouplingPair &first, const CouplingPair &second) {
+			return first.first == second.first && first.second == second.second && first.input_xor == second.input_xor &&
+				first.output_xor == second.output_xor && same_tile(first.code, second.code);
+		}))
+			return false;
+	}
+	return true;
+}
+
 bool EncodeLayout(const EncodingPlan &layout, const std::vector<uint8_t> &logical_bits, std::vector<uint8_t> &encoded)
 {
 	if (!VerifyEncodingPlan(layout) || logical_bits.size() != layout.logical_bits.size() ||

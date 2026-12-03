@@ -492,6 +492,17 @@ SourceEdgeId Execution::Step(const SourceBlock &block, SourceEdgeId incoming)
 	InstallPhi(block, incoming);
 	Require(Read(block.input.token).token == effect_token_, "Block input did not preserve the preceding effect token");
 
+	uint32_t last_observed = uint32_t(-1);
+	const auto inspect = [&](uint32_t position) {
+		if (!input_.observe_stage || position == last_observed)
+			return;
+		last_observed = position;
+		const SourceStageQuery query = [&](SourceValueId id) -> SourceRuntimeBits {
+			return id.index < values_.size() ? values_[id.index].bits : SourceRuntimeBits();
+		};
+		input_.observe_stage({block.id, position}, incoming, query);
+	};
+	inspect(0);
 	size_t value_index = 0, effect_index = 0;
 	while (value_index < block.values.size() || effect_index < block.effects.size()) {
 		const auto *value = value_index < block.values.size() ?
@@ -499,8 +510,10 @@ SourceEdgeId Execution::Step(const SourceBlock &block, SourceEdgeId incoming)
 		const auto *effect = effect_index < block.effects.size() ?
 			&region_.effects.at(block.effects[effect_index].index) : nullptr;
 		if (value && (!effect || value->point.position < effect->point.position)) {
+			inspect(value->point.position);
 			Compute(block.values[value_index++], block);
 		} else {
+			inspect(effect->point.position);
 			const auto selected = Perform(*effect, block);
 			++effect_index;
 			if (external_fault_)
@@ -530,6 +543,7 @@ SourceEdgeId Execution::Step(const SourceBlock &block, SourceEdgeId incoming)
 		selected = id;
 	}
 	Require(selected.valid(), "Source control alternatives omit a reachable execution");
+	inspect(region_.edges[selected.index].from.position);
 	return selected;
 }
 

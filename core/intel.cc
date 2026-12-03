@@ -15,6 +15,7 @@
 #include "packer.h"
 #include "intel.h"
 #include "objc.h"
+#include "regionvm_report.h"
 #ifdef _MSC_VER
 #include <intrin.h>
 #endif
@@ -22923,11 +22924,19 @@ bool PEIntelLoader::Prepare(const CompileContext &ctx)
 	bool pack_resources = false;
 	IntelCommand *packer_props = NULL;
 	if (ctx.options.flags & cpPack) {
+		const auto observe_packing = [&](const PESegment &segment, regionvm::PackSectionMode mode, size_t stored_bytes) {
+			if (auto *observations = ctx.options.regionvm_pack_observations) {
+				observations->sections.push_back({segment.name(), static_cast<uint32_t>(segment.address() - file->image_base()),
+					segment.physical_size(), stored_bytes, mode});
+			}
+		};
 		PackerInfo packer_info;
 		for (i = 0; i < file->segment_list()->count(); i++) {
 			section = file->segment_list()->item(i);
-			if (section->excluded_from_packing())
+			if (section->excluded_from_packing()) {
+				observe_packing(*section, regionvm::PackSectionMode::Excluded, section->physical_size());
 				continue;
+			}
 
 			bool can_be_packed = true;
 			if ((section->memory_type() & (mtWritable | mtShared)) == (mtWritable | mtShared)) {
@@ -22936,6 +22945,7 @@ bool PEIntelLoader::Prepare(const CompileContext &ctx)
 
 			if (!can_be_packed) {
 				//file->Notify(mtWarning, NULL, string_format(language[lsSegmentCanNotBePacked].c_str(), section->name().c_str()));
+				observe_packing(*section, regionvm::PackSectionMode::SharedWritable, section->physical_size());
 				continue;
 			}
 
@@ -22949,6 +22959,8 @@ bool PEIntelLoader::Prepare(const CompileContext &ctx)
 				// need add packed section into WRITABLE section list
 				if (std::find(writable_section_list.begin(), writable_section_list.end(), section) == writable_section_list.end())
 					writable_section_list.push_back(section);
+			} else {
+				observe_packing(*section, regionvm::PackSectionMode::NoFileData, 0);
 			}
 		}
 
@@ -22996,6 +23008,7 @@ bool PEIntelLoader::Prepare(const CompileContext &ctx)
 			if (!packer.Code(file, packer_info.size, &data))
 				throw std::runtime_error("Packer error");
 
+			observe_packing(*packer_info.section, regionvm::PackSectionMode::Packed, data.size());
 			command = AddCommand(data);
 			command->include_option(roCreateNewBlock);
 			packer_info_list[i].data = command;
@@ -23315,7 +23328,10 @@ bool PEIntelLoader::Prepare(const CompileContext &ctx)
 	command = (count() == index) ? NULL : item(index);
 	if (command)
 		command->include_option(roCreateNewBlock);
-	loader_info_list.push_back(LoaderInfo(command, (count() - index) * OperandSizeToValue(osDWord)));
+	protected_import_info_ = command;
+	protected_import_info_size_ = (count() - index) * OperandSizeToValue(osDWord);
+	protected_import_string_key_ = string_key;
+	loader_info_list.push_back(LoaderInfo(command, protected_import_info_size_));
 
 	// create internal import info for loader
 	index = count();

@@ -287,7 +287,7 @@ class ConsoleTests(unittest.TestCase):
         entry_rva = 0x4C80
         seed = "0123456789abcdef" * 4
         project.write_text(
-            '<Document Version="2"><Protection InputFileName="app.exe" VMCodeSectionName=".rvm" '
+            '<Document Version="2"><Protection InputFileName="app.exe" VMCodeSectionName=".text" '
             'VMBackend="regionvm" RegionVMSeed="' + seed + '">'
             f'<Regions><Region Id="order"><Member RVA="{entry_rva:#x}"/></Region></Regions>'
             '</Protection><Script><![CDATA[error("embedded source ran")]]></Script></Document>',
@@ -303,7 +303,7 @@ class ConsoleTests(unittest.TestCase):
         invocations = ((project.name, "out.exe"), (input_path.name, "out.exe", "-pf", project.name))
         for args in invocations:
             output = self.run_regionvm_console(*args, "-sf", script.name, "-we", expected=1, report_root=report_root)
-            self.assertIn(b"[backend-not-ready]", output)
+            self.assertIn(b"[unsupported-regionvm-code-section]", output)
             self.assertLess(output.index(b"external-top"), output.index(b"external-before"))
             self.assertNotIn(b"embedded source ran", output)
             self.assertFalse((self.cwd / "out.exe").exists())
@@ -320,7 +320,12 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(evidence["scope"], "build")
             self.assertNotEqual(evidence["schema_kind"], coverage["schema_kind"])
             self.assertEqual(evidence["status"], "unsupported")
-            self.assertEqual(evidence["reason"], "backend-not-ready")
+            self.assertEqual(evidence["reason"], "unsupported-regionvm-code-section")
+            self.assertEqual(evidence["stage"], "policy")
+            self.assertTrue(evidence["effective_policy"]["flags"] & 0x100)
+            self.assertEqual(evidence["effective_policy"]["code_section_name"], ".text")
+            self.assertIsNone(evidence["publication_file"])
+            self.assertFalse((run / "publication.json").exists())
             self.assertEqual(evidence["input_sha256"], hashlib.sha256(input_path.read_bytes()).hexdigest())
             self.assertEqual(evidence["project_sha256"], hashlib.sha256(project.read_bytes()).hexdigest())
             self.assertEqual(evidence["script_sha256"], hashlib.sha256(script.read_bytes()).hexdigest())

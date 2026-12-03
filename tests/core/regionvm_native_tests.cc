@@ -1,14 +1,21 @@
 #include "../../core/regionvm_native.h"
 #include "../../core/regionvm_encoding.h"
+#include "../../core/regionvm_private_object.h"
+#include "../../core/regionvm_predication.h"
 #include "../../core/regionvm_project_xml.h"
 #include "../../core/regionvm_transition.h"
 
 #include <algorithm>
 #include <cstring>
+#include <stdexcept>
 #include <gtest/gtest.h>
 
 #ifdef _WIN32
 #include <windows.h>
+#endif
+
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+#include "../regionvm/replay/private_machine_trace.h"
 #endif
 
 namespace {
@@ -75,6 +82,106 @@ TEST(RegionVMNativeTest, RejectsTruncatedNativeCodeAndInvalidSsa)
 	invalid.nodes[2].left = BooleanValueId(3);
 	EXPECT_FALSE(EmitNativeBooleanFragment(invalid, fragment, error));
 	EXPECT_EQ("native-boolean-dependency", error.reason);
+}
+
+SourceRegionIR PureDiamond()
+{
+	SourceRegionIR source;
+	source.region_id = "pure-diamond-proof";
+	for (uint32_t index = 0; index < 4; ++index) {
+		SourceBlock block;
+		block.id = SourceBlockId(index);
+		block.origin.instruction_rva = 0x1000 + index * 16;
+		source.blocks.push_back(block);
+	}
+	SourceValue condition;
+	condition.bits = 1;
+	condition.operation = SourceOp::EntryValue;
+	SourceValue inverse = condition;
+	inverse.operation = SourceOp::Not;
+	inverse.operands = {SourceValueId(0)};
+	SourceValue a;
+	a.bits = 32;
+	a.immediate = 0x11111111;
+	SourceValue b = a;
+	b.immediate = 0x22222222;
+	SourceValue phi = a;
+	phi.operation = SourceOp::Phi;
+	source.values = {condition, inverse, a, b, phi};
+	source.blocks[1].values = {SourceValueId(2)};
+	source.blocks[2].values = {SourceValueId(3)};
+	const auto edge = [&](uint32_t from, uint32_t to, SourceEdgeRole role, SourceValueId guard = {}) {
+		SourceEdge item;
+		item.id = SourceEdgeId(static_cast<uint32_t>(source.edges.size()));
+		item.from.block = SourceBlockId(from);
+		item.to.block = SourceBlockId(to);
+		item.role = role;
+		item.guard = guard;
+		source.blocks[from].outgoing.push_back(item.id);
+		source.edges.push_back(item);
+		return item.id;
+	};
+	edge(0, 1, SourceEdgeRole::NotTaken, SourceValueId(1));
+	edge(0, 2, SourceEdgeRole::Taken, SourceValueId(0));
+	const auto left = edge(1, 3, SourceEdgeRole::Direct);
+	const auto right = edge(2, 3, SourceEdgeRole::Direct);
+	source.blocks[3].phis = {{SourceValueId(4), {{left, SourceValueId(2)}, {right, SourceValueId(3)}}}};
+	return source;
+}
+
+TEST(RegionVMPredicationProofTest, RequiresTheOriginalJoinAndPhi)
+{
+	const auto source = PureDiamond();
+	ProjectError error;
+	PredicationPlan plan;
+	ASSERT_TRUE(ProvePredication(source, SourceBlockId(0), plan, error)) << error.reason;
+	EXPECT_EQ(SourceBlockId(3), plan.join);
+	ASSERT_EQ(1u, plan.phis.size());
+	EXPECT_EQ(SourceValueId(2), plan.phis.front().incoming[0]);
+	EXPECT_EQ(SourceValueId(3), plan.phis.front().incoming[1]);
+	ASSERT_TRUE(VerifyPredication(source, plan, error));
+	plan.phis.front().incoming[0] = SourceValueId(3);
+	EXPECT_FALSE(VerifyPredication(source, plan, error));
+	EXPECT_EQ("predication-witness-changed", error.reason);
+}
+
+TEST(RegionVMPredicationProofTest, RejectsEffectsAdditionalIngressAndNonterminatingArms)
+{
+	ProjectError error;
+	PredicationPlan plan;
+	for (const auto kind : {SourceEffectKind::Load, SourceEffectKind::Store, SourceEffectKind::UnboundCall,
+		SourceEffectKind::AtomicAdd, SourceEffectKind::IntegerDivide}) {
+		auto source = PureDiamond();
+		SourceEffect effect;
+		effect.id = SourceEffectId(0);
+		effect.kind = kind;
+		effect.point.block = SourceBlockId(1);
+		source.effects.push_back(effect);
+		source.blocks[1].effects = {effect.id};
+		EXPECT_FALSE(ProvePredication(source, SourceBlockId(0), plan, error));
+		EXPECT_EQ("predication-effect-arm", error.reason);
+	}
+	auto cycle = PureDiamond();
+	cycle.edges[2].to.block = SourceBlockId(1);
+	EXPECT_FALSE(ProvePredication(cycle, SourceBlockId(0), plan, error));
+	EXPECT_EQ("predication-nonterminating-arm", error.reason);
+	auto entered = PureDiamond();
+	SourceEdge other;
+	other.id = SourceEdgeId(4);
+	other.role = SourceEdgeRole::Entry;
+	other.to.block = SourceBlockId(1);
+	entered.edges.push_back(other);
+	EXPECT_FALSE(ProvePredication(entered, SourceBlockId(0), plan, error));
+	EXPECT_EQ("predication-arm-entry", error.reason);
+	auto undefined = PureDiamond();
+	SourceValue ghost;
+	ghost.bits = 1;
+	ghost.operation = SourceOp::Undefined;
+	undefined.values.push_back(ghost);
+	undefined.values[0].operation = SourceOp::Not;
+	undefined.values[0].operands = {SourceValueId(5)};
+	EXPECT_FALSE(ProvePredication(undefined, SourceBlockId(0), plan, error));
+	EXPECT_EQ("predication-guard-definedness", error.reason);
 }
 
 #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
@@ -365,6 +472,107 @@ TEST(RegionVMNativeTest, LinksBothSourceArmsToVerifiedFragmentEntries)
 		std::vector<uint8_t> output(bundle.state_bytes, 0x7f), scratch(bundle.scratch_bytes, 0x7e);
 		EXPECT_EQ(terminal.id.index, machine.RunAt(entry.offset, input, output, scratch)) << sample;
 		EXPECT_EQ(UnpackTiles(packed), output) << sample;
+	}
+}
+
+std::vector<uint8_t> EncodedStorage(const PrivateObjectByteCode &code, const std::vector<uint16_t> &bytes)
+{
+	std::vector<uint8_t> storage;
+	for (const uint16_t value : bytes) {
+		const std::array<uint8_t, 4> words{code.low.forward[value & 15], code.high.forward[(value >> 4) & 15],
+			code.low.forward[(value >> 8) & 15], code.high.forward[(value >> 12) & 15]};
+		const auto bits = UnpackTiles(std::vector<uint8_t>(words.begin(), words.end()));
+		storage.insert(storage.end(), bits.begin(), bits.end());
+	}
+	return storage;
+}
+
+void ExpectPrivateEvents(const private_machine::PrivateTrace &trace, size_t machine_bytes,
+	const std::vector<uint32_t> &reads, const std::vector<uint32_t> &writes)
+{
+	ASSERT_TRUE(trace.entered && trace.complete && !trace.unexpected);
+	EXPECT_EQ(machine_bytes - 1, trace.return_offset);
+	ASSERT_EQ(reads.size() + writes.size(), trace.events.size());
+	for (size_t index = 0; index < trace.events.size(); ++index) {
+		const auto &event = trace.events[index];
+		const bool write = index >= reads.size();
+		EXPECT_EQ(write, event.write);
+		EXPECT_EQ(write ? writes[index - reads.size()] : reads[index], event.backing_offset);
+		EXPECT_LT(event.instruction_offset, trace.return_offset);
+		if (index)
+			EXPECT_LT(trace.events[index - 1].instruction_offset, event.instruction_offset);
+	}
+}
+
+TEST(RegionVMUnitPrivateMemory, NativeDirectAndScanMatchBytesAndUseTheProvedPhysicalRange)
+{
+	SourceRegionIR source;
+	source.region_id = "private-storage-test";
+	SourceBlock block;
+	block.id = SourceBlockId(0);
+	block.origin.instruction_rva = 0x1000;
+	source.blocks.push_back(block);
+	SourceValue original;
+	original.bits = 8;
+	source.values.push_back(original);
+	std::array<EncodingPlan, 4> layouts;
+	ProjectError error;
+	ASSERT_TRUE(BuildEncodingPlans(source, block.id, {{SourceValueId(0), false}}, {}, std::string(64, 'e'), 0, layouts, error));
+	ASSERT_GE(layouts[0].tiles.size(), 2u);
+	const PrivateObjectByteCode code{layouts[0].tiles[0], layouts[0].tiles[1]};
+	PrivateObjectPlan plan;
+	plan.capacity_bytes = 12;
+	plan.accesses = {{SourceEffectId(0), 0x1000, 0, 4, true, true},
+		{SourceEffectId(1), 0x1004, 0, 4, true, false}};
+	std::vector<uint16_t> initial;
+	for (uint16_t byte = 0; byte < plan.capacity_bytes; ++byte)
+		initial.push_back(static_cast<uint16_t>((byte * 71) | ((byte % 2 ? 0 : 0xff) << 8)));
+	const std::vector<uint16_t> replacement{0x00f1, 0xff72, 0x3f18, 0xc021};
+	const auto replacement_bits = EncodedStorage(code, replacement);
+	private_machine::TraceHandler handler;
+	ASSERT_NE(nullptr, handler.handle);
+	std::vector<uint32_t> expected_scan(16 * plan.capacity_bytes);
+	for (uint32_t bit = 0; bit < expected_scan.size(); ++bit)
+		expected_scan[bit] = bit;
+	for (const auto mode : {PrivateObjectAccessMode::Direct, PrivateObjectAccessMode::Scan}) {
+		PrivateObjectFragment writer, reader;
+		ASSERT_TRUE(EmitPrivateObjectAccess(plan, SourceEffectId(0), mode, code, writer, error)) << error.reason << ' ' << error.detail;
+		ASSERT_TRUE(EmitPrivateObjectAccess(plan, SourceEffectId(1), mode, code, reader, error)) << error.reason << ' ' << error.detail;
+		std::vector<NativeBooleanInstruction> writes, reads;
+		ASSERT_TRUE(VerifyPrivateObjectAccess(plan, SourceEffectId(0), mode, writer, writes, error)) << error.reason << ' ' << error.detail;
+		ASSERT_TRUE(VerifyPrivateObjectAccess(plan, SourceEffectId(1), mode, reader, reads, error)) << error.reason << ' ' << error.detail;
+		const auto first_read = std::find_if(reads.begin(), reads.end(), [](const NativeBooleanInstruction &instruction) {
+			return instruction.operation == NativeBooleanOperation::LoadInput;
+		});
+		ASSERT_NE(reads.end(), first_read);
+		ASSERT_EQ(3u, first_read->size);
+		auto wrong_base = reader;
+		ASSERT_EQ(0x01, wrong_base.code.bytes.at(first_read->offset + 2));
+		wrong_base.code.bytes.at(first_read->offset + 2) = 0x02;
+		std::vector<NativeBooleanInstruction> rejected;
+		EXPECT_FALSE(VerifyPrivateObjectAccess(plan, SourceEffectId(1), mode, wrong_base, rejected, error));
+		EXPECT_EQ("native-boolean-address", error.reason);
+		for (uint32_t index : {1u, 5u}) {
+			auto storage = EncodedStorage(code, initial);
+			auto expected = initial;
+			std::copy(replacement.begin(), replacement.end(), expected.begin() + index);
+			std::vector<uint8_t> arguments(writer.offset_bits), discarded;
+			for (size_t bit = 0; bit < arguments.size(); ++bit)
+				arguments[bit] = (index >> bit) & 1;
+			arguments.insert(arguments.end(), replacement_bits.begin(), replacement_bits.end());
+			const bool scan = mode == PrivateObjectAccessMode::Scan;
+			const auto wrote = private_machine::RunPrivateAccess(writer, writes, storage, scan ? 0 : index * 16, discarded, arguments);
+			EXPECT_EQ(EncodedStorage(code, expected), storage);
+			const auto direct_begin = expected_scan.begin() + index * 16;
+			const std::vector<uint32_t> expected_direct(direct_begin, direct_begin + writer.value_bits);
+			ExpectPrivateEvents(wrote, writer.code.bytes.size(), scan ? expected_scan : std::vector<uint32_t>(),
+				scan ? expected_scan : expected_direct);
+			arguments.resize(reader.offset_bits);
+			std::vector<uint8_t> output(reader.value_bits);
+			const auto read = private_machine::RunPrivateAccess(reader, reads, storage, scan ? 0 : index * 16, output, arguments);
+			EXPECT_EQ(replacement_bits, output);
+			ExpectPrivateEvents(read, reader.code.bytes.size(), scan ? expected_scan : expected_direct, {});
+		}
 	}
 }
 #endif

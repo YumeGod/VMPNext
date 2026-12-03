@@ -25,6 +25,32 @@ struct VerifiedInterfaceContract;
 struct SourceVerification;
 struct RegionRewrite;
 
+struct VerifiedCodeRange {
+	uint32_t rva = 0;
+	uint32_t size = 0;
+};
+
+struct VerifiedMemberLocation {
+	std::string region_id;
+	uint32_t source_rva = 0;
+	uint32_t entry_rva = 0;
+	std::vector<VerifiedCodeRange> code;
+};
+
+enum class PackSectionMode : uint8_t { Packed, Excluded, SharedWritable, NoFileData };
+
+struct PackSectionRecord {
+	std::string name;
+	uint32_t rva = 0;
+	size_t original_bytes = 0;
+	size_t stored_bytes = 0;
+	PackSectionMode mode = PackSectionMode::NoFileData;
+};
+
+struct PackSectionObservations {
+	std::vector<PackSectionRecord> sections;
+};
+
 struct ReportMember {
 	std::string region_id;
 	std::string input_selector;
@@ -32,6 +58,7 @@ struct ReportMember {
 	bool resolved = false;
 	bool frozen = false;
 	uint32_t source_rva = 0;
+	VerifiedMemberLocation native;
 };
 
 struct BuildResult {
@@ -66,6 +93,15 @@ struct BuildResult {
 	bool call_frames_complete = false;
 	bool interface_evidence_matched = false;
 	bool interface_contracts_verified = false;
+	uint32_t effective_flags = 0;
+	uint32_t effective_vm_flags = 0;
+	uint32_t effective_sdk_flags = 0;
+	std::string effective_section_name;
+	bool effective_policy_captured = false;
+	bool effective_registered = false;
+	PackSectionObservations packing;
+	bool staged_image_verified = false;
+	bool max_profile_verified = false;
 };
 
 bool WriteBuildResult(BuildResult &result, const std::string &root, std::string &error);
@@ -73,6 +109,7 @@ bool Sha256(const std::string &data, std::string &hex);
 bool Sha256(AbstractStream &stream, std::string &hex);
 #ifdef _WIN32
 bool Sha256(HANDLE file, std::string &hex);
+bool WritePublicationReceipt(const BuildResult &result, std::string &error);
 #endif
 
 } // namespace regionvm

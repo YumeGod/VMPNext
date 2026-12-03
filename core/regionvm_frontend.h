@@ -78,6 +78,7 @@ struct SourceFunctionRange {
 	uint32_t end_rva = 0;
 	uint32_t unwind_rva = 0;
 	uint32_t record_rva = 0;
+	uint8_t unwind_flags = 0xff;
 };
 
 struct SourceTargetSet {

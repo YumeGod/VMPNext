@@ -302,11 +302,44 @@ TEST(RegionVMEncodingTest, CutsAtDifferentOriginalDataAndControlConsumers)
 	EXPECT_EQ(e12, candidates[4].consumer_cuts[0].edge);
 	EXPECT_EQ(zero, candidates[4].consumer_cuts[0].producer);
 	EXPECT_EQ(at_guard, candidates[4].consumer_cuts[0].consumer);
+	EXPECT_TRUE(VerifyCandidatePlan(source, candidates[6], error));
+	auto missing = candidates[6];
+	missing.consumer_cuts.pop_back();
+	EXPECT_FALSE(VerifyCandidatePlan(source, missing, error));
+	auto forged = candidates[2];
+	forged.consumer_cuts.front().kind = CutConsumer::Guard;
+	forged.consumer_cuts.front().observation_roots = 0;
+	EXPECT_FALSE(VerifyCandidatePlan(source, forged, error));
 	source.exits.front().state.registers[0] = left;
 	ASSERT_TRUE(PlanRegionCandidates(source, candidates, error)) << error.reason;
 	EXPECT_TRUE(candidates[2].consumer_cuts.empty());
 	EXPECT_EQ(3u, candidates[2].windows.size());
 	EXPECT_EQ(4u, candidates[4].windows.size());
+}
+
+TEST(RegionVMEncodingTest, SelectsByVerifiedSourceStructureRegardlessOfMeasuredCost)
+{
+	RegionCandidate first, second;
+	first.ordinal = 0;
+	second.ordinal = 3;
+	first.result.native_verified = true;
+	second.result.native_verified = true;
+	first.result.source_arithmetic_count = 1;
+	second.result.source_arithmetic_count = 2;
+	EXPECT_TRUE(PreferRegionCandidate(second, first));
+	first.result.native_bytes = 1;
+	first.result.scratch_bytes = 1;
+	first.result.native_sha256 = std::string(64, '0');
+	second.result.native_bytes = 1000000000;
+	second.result.scratch_bytes = 1000000;
+	second.result.native_sha256 = std::string(64, 'f');
+	EXPECT_TRUE(PreferRegionCandidate(second, first));
+	std::swap(first.result.native_bytes, second.result.native_bytes);
+	std::swap(first.result.scratch_bytes, second.result.scratch_bytes);
+	std::swap(first.result.native_sha256, second.result.native_sha256);
+	EXPECT_TRUE(PreferRegionCandidate(second, first));
+	first.result.source_arithmetic_count = second.result.source_arithmetic_count;
+	EXPECT_TRUE(PreferRegionCandidate(first, second));
 }
 
 } // namespace

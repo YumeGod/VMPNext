@@ -15,6 +15,8 @@
 #include <stdexcept>
 
 int RunAbiReplay(int argc, char **argv);
+int RunPrivateReplay(const regionvm::SourceAnalysis &image, const regionvm::RegionOwnershipPlan &owner,
+	const regionvm::SourceRegionIR &source, bool fixed_backing);
 
 namespace {
 
@@ -298,7 +300,9 @@ int main(int argc, char **argv)
 	if (argc > 1 && std::string(argv[1]) == "--reviewed")
 		return RunAbiReplay(argc, argv);
 	const bool describe_returns = argc > 1 && std::string(argv[1]) == "--describe-returns";
-	const int input_index = describe_returns ? 2 : 1;
+	const bool private_replay_fixed = argc > 1 && std::string(argv[1]) == "--private-object";
+	const bool private_replay = private_replay_fixed || (argc > 1 && std::string(argv[1]) == "--private-object-fresh");
+	const int input_index = describe_returns || private_replay ? 2 : 1;
 	PEFile image;
 	if (argc < input_index + 2 || image.Open(argv[input_index], foRead) != osSuccess || !image.arch_pe())
 		return 2;
@@ -337,6 +341,8 @@ int main(int argc, char **argv)
 		PrintLeafFrames(regions.front());
 		return 0;
 	}
+	if (private_replay)
+		return RunPrivateReplay(source, ownership, regions.front(), private_replay_fixed);
 	std::string case_id, symbol, mode, bytes, initial_output;
 	std::array<uint64_t, 4> arguments;
 	uint64_t flags = 0;

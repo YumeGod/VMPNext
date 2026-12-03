@@ -161,8 +161,35 @@ std::string StringValue(const std::string &value)
 	return value.empty() ? "null" : JsonString(value);
 }
 
+const char *PackSectionModeName(PackSectionMode mode)
+{
+	switch (mode) {
+	case PackSectionMode::Packed: return "packed";
+	case PackSectionMode::Excluded: return "excluded";
+	case PackSectionMode::SharedWritable: return "shared-writable";
+	case PackSectionMode::NoFileData: return "no-file-data";
+	}
+	return "unknown";
+}
+
 std::string EvidenceJson(const BuildResult &result, const std::string &id)
 {
+	std::string policy = "null";
+	if (result.effective_policy_captured) {
+		policy = "{\"flags\":" + std::to_string(result.effective_flags) + ",\"vm_flags\":" + std::to_string(result.effective_vm_flags) +
+			",\"sdk_flags\":" + std::to_string(result.effective_sdk_flags) + ",\"code_section_name\":" + StringValue(result.effective_section_name) +
+			",\"registration\":" + JsonString(result.effective_registered ? "registered" : "unregistered") + ",\"pack_sections\":[";
+		const char *separator = "";
+		for (const PackSectionRecord &section : result.packing.sections) {
+			const std::string name = ValidUtf8(section.name) ? JsonString(section.name) : "null";
+			policy += separator + std::string("{\"name\":") + name + ",\"name_hex\":" +
+				JsonString(Hex(reinterpret_cast<const uint8_t *>(section.name.data()), section.name.size())) +
+				",\"rva\":" + std::to_string(section.rva) + ",\"mode\":" + JsonString(PackSectionModeName(section.mode)) +
+				",\"original_bytes\":" + std::to_string(section.original_bytes) + ",\"stored_bytes\":" + std::to_string(section.stored_bytes) + "}";
+			separator = ",";
+		}
+		policy += "]}";
+	}
 	std::string json = "{\n  \"schema_version\": 1,\n  \"scope\": \"build\",\n  \"schema_kind\": \"regionvm-build-result\",\n  \"run_id\": " + JsonString(id) +
 		",\n  \"backend\": \"regionvm\",\n  \"requested\": " + (result.requested ? "true" : "false") +
 		",\n  \"declarations_captured\": " + (result.declarations_captured ? "true" : "false") +
@@ -175,9 +202,12 @@ std::string EvidenceJson(const BuildResult &result, const std::string &id)
 		",\n  \"input_sha256\": " + StringValue(result.input_sha256) +
 		",\n  \"input_pe_sha256\": " + StringValue(result.input_sha256) +
 		",\n  \"configuration_sha256\": " + StringValue(result.configuration_sha256) +
+		",\n  \"effective_policy\": " + policy +
 		",\n  \"script_sha256\": " + StringValue(result.script_sha256) +
-		",\n  \"output_sha256\": " + StringValue(result.output_sha256) +
-		",\n  \"product_pe_sha256\": " + StringValue(result.output_sha256) +
+		",\n  \"output_sha256\": " + StringValue(result.status == "published" ? result.output_sha256 : std::string()) +
+		",\n  \"product_pe_sha256\": " + StringValue(result.status == "published" ? result.output_sha256 : std::string()) +
+		",\n  \"verified_staged_pe_sha256\": " + StringValue(result.staged_image_verified ? result.output_sha256 : std::string()) +
+		",\n  \"publication_file\": " + (result.max_profile_verified ? "\"publication.json\"" : "null") +
 		",\n  \"source_analysis_file\": " + (result.source_analysis ? "\"source-analysis.json\"" : "null") +
 		",\n  \"source_lift_file\": " + (result.source_regions ? "\"source-lift.json\"" : "null") +
 		",\n  \"call_binding_file\": " + (result.interface_bindings ? "\"call-binding.json\"" : "null") +
@@ -197,24 +227,35 @@ std::string CoverageJson(const BuildResult &result, const std::string &id)
 	const size_t resolved = std::count_if(result.members.begin(), result.members.end(), [](const ReportMember &member) { return member.resolved; });
 	const size_t frozen = std::count_if(result.members.begin(), result.members.end(), [](const ReportMember &member) { return member.frozen; });
 	const auto quantity = [&result](size_t count) { return result.declarations_captured ? std::to_string(count) : "null"; };
+	const std::string verified = result.staged_image_verified ? quantity(result.members.size()) : "null";
 	std::string json = "{\n  \"schema_version\": 1,\n  \"scope\": \"build\",\n  \"schema_kind\": \"regionvm-build-request-coverage\",\n  \"run_id\": " + JsonString(id) +
 		",\n  \"requested_profile\": " + (result.requested && result.declarations_captured ? "\"max\"" : "null") +
-		",\n  \"actual_profile\": null,\n  \"build_seed\": null,\n  \"product_pe_sha256\": " + StringValue(result.output_sha256) +
+		",\n  \"actual_profile\": " + (result.max_profile_verified ? "\"max\"" : "null") +
+		",\n  \"build_seed\": null,\n  \"product_pe_sha256\": " + StringValue(result.status == "published" ? result.output_sha256 : std::string()) +
+		",\n  \"verified_staged_pe_sha256\": " + StringValue(result.staged_image_verified ? result.output_sha256 : std::string()) +
 		",\n  \"requested_regions\": " + quantity(result.requested_regions) +
 		",\n  \"denominator\": {\"requested\": " + quantity(result.members.size()) +
 		", \"parsed\": " + quantity(result.members.size()) +
 		", \"resolved\": " + quantity(resolved) +
 		", \"frozen\": " + quantity(frozen) +
-		", \"linked\": null, \"verified\": null},\n  \"records\": [";
+		", \"materialized\": " + verified + ", \"linked\": " + verified + ", \"verified\": " + verified + "},\n  \"records\": [";
 	const char *separator = "";
 	for (const auto &member : result.members) {
 		json += std::string(separator) + "\n    {\"region_id\": " + StringValue(member.region_id) +
 			", \"input_selector\": " + StringValue(member.input_selector) +
 			", \"member\": " + StringValue(member.member) +
 			", \"source_rva\": " + (member.resolved ? std::to_string(member.source_rva) : "null") +
-			", \"stage\": " + (member.frozen ? "\"freeze\"" : (member.resolved ? "\"resolve\"" : "\"request\"")) +
-			", \"status\": " + (member.frozen ? "\"frozen\"" : (member.resolved ? "\"resolved\"" : "\"requested\"")) +
-			", \"reason\": null, \"detail\": null}";
+			", \"stage\": " + (member.native.entry_rva ? "\"verification\"" : (member.frozen ? "\"freeze\"" : (member.resolved ? "\"resolve\"" : "\"request\""))) +
+			", \"status\": " + (member.native.entry_rva ? "\"verified\"" : (member.frozen ? "\"frozen\"" : (member.resolved ? "\"resolved\"" : "\"requested\""))) +
+			", \"selected_backend\": " + (member.native.entry_rva ? "\"regionvm\"" : "null") +
+			", \"installed_entry_rva\": " + (member.native.entry_rva ? std::to_string(member.native.entry_rva) : "null") +
+			", \"native_code\": [";
+		const char *range_separator = "";
+		for (const VerifiedCodeRange &range : member.native.code) {
+			json += std::string(range_separator) + "{\"rva\":" + std::to_string(range.rva) + ",\"size\":" + std::to_string(range.size) + "}";
+			range_separator = ",";
+		}
+		json += "], \"reason\": null, \"detail\": null}";
 		separator = ",";
 	}
 	if (!result.reason.empty()) {
@@ -378,7 +419,8 @@ std::string SourceOwnershipJson(const BuildResult &result, const std::string &id
 	json += ",\n  \"function_ranges\":";
 	AppendArray(json, source.function_ranges, [](std::string &text, const SourceFunctionRange &range) {
 		text += "{\"begin_rva\":" + std::to_string(range.begin_rva) + ",\"end_rva\":" + std::to_string(range.end_rva) +
-			",\"unwind_rva\":" + std::to_string(range.unwind_rva) + ",\"record_rva\":" + std::to_string(range.record_rva) + "}";
+			",\"unwind_rva\":" + std::to_string(range.unwind_rva) + ",\"record_rva\":" + std::to_string(range.record_rva) +
+			",\"unwind_flags\":" + (range.unwind_flags != 0xff ? std::to_string(range.unwind_flags) : "null") + "}";
 	});
 	json += ",\n  \"imports\":";
 	AppendArray(json, source.imports_by_slot, [](std::string &text, const std::pair<const uint32_t, SourceImport> &item) {
@@ -590,14 +632,23 @@ std::string SourceLiftJson(const BuildResult &result, const std::string &id)
 
 std::string RegionRewriteJson(const BuildResult &result, const std::string &id)
 {
-	std::string json = "{\n  \"schema_version\": 1,\n  \"scope\": \"build\",\n  \"schema_kind\": \"regionvm-build-region-rewrite\",\n  \"run_id\": " +
+	std::string json = "{\n  \"schema_version\": 1,\n  \"scope\": \"build\",\n  \"schema_kind\": \"regionvm-build-region-rewrite\",\n"
+		"  \"candidate_selection_policy\": \"source-structure-v1\",\n  \"run_id\": " +
 		JsonString(id) + ",\n  \"input_pe_sha256\": " + StringValue(result.input_sha256) + ",\n  \"regions\": ";
 	AppendArray(json, *result.region_rewrites, [](std::string &text, const RegionRewrite &rewrite) {
-		text += "{\"region_id\":" + JsonString(rewrite.region_id) + ",\"selected_candidate\":null,\"candidates\":";
+		text += "{\"region_id\":" + JsonString(rewrite.region_id) + ",\"selected_candidate\":" +
+			(rewrite.selected_candidate == uint32_t(-1) ? "null" : std::to_string(rewrite.selected_candidate)) + ",\"candidates\":";
 		AppendArray(text, rewrite.candidates, [](std::string &out, const RegionCandidate &candidate) {
 			out += "{\"ordinal\":" + std::to_string(candidate.ordinal) +
 				",\"carry_circuit\":" + JsonString(candidate.carry_circuit == CarryCircuit::Ripple ? "ripple" : "grouped") +
 				",\"local_circuit\":" + JsonString(candidate.local_circuit == CircuitFamily::AlgebraicNormalForm ? "anf" : "shannon") +
+				",\"native_result\":" + JsonString(!candidate.result.attempted ? "not-run" : candidate.result.native_verified ? "verified" : "rejected") +
+				",\"native_sha256\":" + StringValue(candidate.result.native_sha256) +
+				",\"native_bytes\":" + (candidate.result.native_verified ? std::to_string(candidate.result.native_bytes) : "null") +
+				",\"native_scratch_bytes\":" + (candidate.result.native_verified ? std::to_string(candidate.result.scratch_bytes) : "null") +
+				",\"lowered_transition_count\":" + (candidate.result.attempted ? std::to_string(candidate.result.transition_count) : "null") +
+				",\"source_arithmetic_count\":" + (candidate.result.native_verified ? std::to_string(candidate.result.source_arithmetic_count) : "null") +
+				",\"rejection\":" + StringValue(candidate.result.rejection) +
 				",\"consumer_cuts\":";
 			AppendArray(out, candidate.consumer_cuts, [](std::string &item, const ConsumerCut &cut) {
 				item += "{\"kind\":" + JsonString(cut.kind == CutConsumer::Data ? "data" : "guard") +
@@ -1104,6 +1155,34 @@ bool WriteBuildResult(BuildResult &result, const std::string &root, std::string 
 	result.run_id = std::move(id);
 	result.directory = std::move(directory_utf8);
 	return true;
+}
+
+bool WritePublicationReceipt(const BuildResult &result, std::string &error)
+{
+	if (result.status != "published" || !result.staged_image_verified || !result.max_profile_verified ||
+		result.directory.empty() || result.run_id.empty() ||
+		result.output_sha256.empty())
+		return Fail(error, "report-publication-state");
+	try {
+		const std::wstring directory = os::FromUTF8(result.directory);
+		if (directory.empty())
+			return Fail(error, "report-publication-directory");
+		const std::wstring staged = Child(directory, L"publication.tmp");
+		const std::wstring target = Child(directory, L"publication.json");
+		const std::string json = "{\n  \"schema_version\": 1,\n  \"scope\": \"build\",\n  \"schema_kind\": \"regionvm-build-publication\",\n"
+			"  \"run_id\": " + JsonString(result.run_id) + ",\n  \"stage\": \"publication\",\n  \"status\": \"published\",\n"
+			"  \"product_pe_sha256\": " + JsonString(result.output_sha256) + "\n}\n";
+		if (!WriteJson(staged, json, error))
+			return false;
+		if (!MoveFileExW(staged.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) {
+			const DWORD status = GetLastError();
+			DeleteFileW(staged.c_str());
+			return Fail(error, "report-publication-rename", status);
+		}
+		return true;
+	} catch (const std::exception &) {
+		return Fail(error, "report-publication-json");
+	}
 }
 
 } // namespace regionvm

@@ -9,6 +9,7 @@
 #include "streams.h"
 #include "files.h"
 #include "pefile.h"
+#include "regionvm_pe_artifact.h"
 #include "dotnetfile.h"
 #include "processors.h"
 #include "intel.h"
@@ -5071,6 +5072,16 @@ void PEArchitecture::Save(CompileContext &ctx)
 										IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE, 
 										string_format("%s%d", ctx.options.section_name.c_str(), vmp_index++));
 		c = loader->WriteToFile(*this);
+		if (auto *imports = ctx.options.regionvm_protected_imports) {
+			const IntelCommand *table = loader->protected_import_info();
+			const size_t length = loader->protected_import_info_size();
+			if (imports->required && table && table->address() >= image_base_ && table->address() - image_base_ <= UINT32_MAX &&
+				length && length <= UINT32_MAX) {
+				imports->table_rva = static_cast<uint32_t>(table->address() - image_base_);
+				imports->table_size = static_cast<uint32_t>(length);
+				imports->string_key = loader->protected_import_string_key();
+			}
+		}
 		section->update_type(section->write_type() | ((ctx.options.sdk_flags & cpMemoryProtection) ? mtNotPaged : mtNone));
 		for (i = 0; i < processor_list.size(); i++) {
 			processor_list[i]->WriteToFile(*this);

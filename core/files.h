@@ -59,6 +59,8 @@ class LicensingManager;
 class FileManager;
 class Script;
 namespace regionvm {
+struct PackSectionObservations;
+struct RegionPeProtectedImports;
 struct BuildContext;
 struct SelectionCheckpoint;
 }
@@ -1183,6 +1185,9 @@ struct CompileOptions {
 	LicensingManager *licensing_manager;
 	FileManager *file_manager;
 	regionvm::BuildContext *regionvm_build;
+	bool regionvm_policy_save = false;
+	regionvm::PackSectionObservations *regionvm_pack_observations = nullptr;
+	regionvm::RegionPeProtectedImports *regionvm_protected_imports = nullptr;
 	CompileOptions() : flags(0), vm_flags(0), sdk_flags(0), vm_count(1), watermark(NULL), script(NULL), architecture(NULL),
 		licensing_manager(NULL), file_manager(NULL), regionvm_build(NULL) {}
 };

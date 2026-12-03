@@ -18,6 +18,8 @@
 #include "regionvm_report.h"
 #include "regionvm_transaction.h"
 
+#include <limits>
+
 #ifdef __APPLE__
 #include <Security/SecKey.h>
 #include <Security/SecItem.h>
@@ -1918,8 +1920,14 @@ bool Core::Compile()
 	report.call_frames_complete = false;
 	report.interface_evidence_matched = false;
 	report.interface_contracts_verified = false;
-	for (regionvm::ReportMember &member : report.members)
+	report.effective_policy_captured = false;
+	report.packing.sections.clear();
+	report.staged_image_verified = false;
+	report.max_profile_verified = false;
+	for (regionvm::ReportMember &member : report.members) {
 		member.frozen = false;
+		member.native = regionvm::VerifiedMemberLocation();
+	}
 	regionvm_report_attempted_ = false;
 	regionvm_collecting_hooks_ = true;
 	std::unique_ptr<Core, void (*)(Core *)> stop_tracking(this, [](Core *core) {
@@ -2168,6 +2176,36 @@ public:
 	}
 };
 
+bool RecordVerifiedMemberLocations(regionvm::BuildResult &result, const std::vector<regionvm::VerifiedMemberLocation> &locations)
+{
+	using Key = std::pair<std::string, uint32_t>;
+	std::map<Key, const regionvm::VerifiedMemberLocation *> placed;
+	for (const auto &location : locations) {
+		if (!location.entry_rva || location.code.empty() ||
+			!placed.emplace(Key(location.region_id, location.source_rva), &location).second)
+			return false;
+		bool entry_covered = false;
+		for (const auto &range : location.code) {
+			const uint64_t end = uint64_t(range.rva) + range.size;
+			if (!range.rva || !range.size || end > std::numeric_limits<uint32_t>::max())
+				return false;
+			entry_covered = entry_covered || (range.rva <= location.entry_rva && location.entry_rva < end);
+		}
+		if (!entry_covered)
+			return false;
+	}
+	if (placed.size() != result.members.size())
+		return false;
+	for (const auto &member : result.members) {
+		if (!member.frozen || !placed.count(Key(member.region_id, member.source_rva)))
+			return false;
+	}
+	for (auto &member : result.members)
+		member.native = *placed.at(Key(member.region_id, member.source_rva));
+	result.staged_image_verified = true;
+	return true;
+}
+
 } // namespace
 #endif
 
@@ -2199,6 +2237,7 @@ bool Core::CompileRegionVM(CompileOptions &options)
 		log_->StartProgress(string_format("%s...", language[lsCompiling].c_str()), 1);
 
 	regionvm::BuildContext &build = *options.regionvm_build;
+	build.staged_view = &view;
 	report.stage = "before-compilation";
 	const bool compiled = stage->Compile(options);
 	report.source_analysis = build.source_analysis;
@@ -2215,6 +2254,13 @@ bool Core::CompileRegionVM(CompileOptions &options)
 	report.call_frames_complete = build.call_frames_complete;
 	report.interface_evidence_matched = build.interface_evidence_matched;
 	report.interface_contracts_verified = build.interface_contracts_verified;
+	report.effective_flags = build.effective_flags;
+	report.effective_vm_flags = build.effective_vm_flags;
+	report.effective_sdk_flags = build.effective_sdk_flags;
+	report.effective_section_name = build.effective_section_name;
+	report.effective_policy_captured = build.effective_policy_captured;
+	report.effective_registered = (build.effective_flags & cpUnregisteredVersion) == 0;
+	report.packing = build.packing;
 	if (report.reason == "frozen-regionvm-config") {
 		Notify(mtError, NULL, "[frozen-regionvm-config] " + report.detail);
 		return false;
@@ -2259,12 +2305,28 @@ bool Core::CompileRegionVM(CompileOptions &options)
 		report.stage = "verification";
 	};
 	const auto verify_and_report = [&](HANDLE file, std::string &verification_error) {
-		if (!build.verify_staged_image(file, verification_error))
+		std::vector<regionvm::VerifiedMemberLocation> locations;
+		if (!build.verify_staged_image(file, locations, verification_error))
 			return false;
 		if (!regionvm::Sha256(file, report.output_sha256)) {
 			verification_error = "regionvm-output-digest-failed";
 			return false;
 		}
+		if (!RecordVerifiedMemberLocations(report, locations)) {
+			report.output_sha256.clear();
+			verification_error = "regionvm-output-member-coverage";
+			return false;
+		}
+		report.stage = "structure-verification";
+		if (!build.verify_max_profile) {
+			verification_error = "unsupported-regionvm-structure-proof";
+			SetRegionVMFailure(verification_error, "The final native image has no complete finite projection proof for the requested max profile");
+			return false;
+		}
+		if (!build.verify_max_profile(file, verification_error))
+			return false;
+		report.max_profile_verified = true;
+		report.stage = "verification";
 		report.status = "verified";
 		return WriteRegionVMReport();
 	};
@@ -2274,6 +2336,8 @@ bool Core::CompileRegionVM(CompileOptions &options)
 	}
 	report.stage = "publication";
 	report.status = "published";
+	if (!report.directory.empty() && !regionvm::WritePublicationReceipt(report, error))
+		Notify(mtWarning, NULL, "[regionvm-publication-evidence-failed] " + error);
 	if (options.watermark)
 		options.watermark->inc_use_count();
 	return true;

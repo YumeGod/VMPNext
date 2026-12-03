@@ -48,10 +48,22 @@
     <ClCompile Include="..\core\regionvm_native.cc">
       <Filter>src</Filter>
     </ClCompile>
+    <ClCompile Include="..\core\regionvm_pe_artifact.cc">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\core\regionvm_predication.cc">
+      <Filter>src</Filter>
+    </ClCompile>
     <ClCompile Include="..\core\regionvm_pdb_signature.cc">
       <Filter>src</Filter>
     </ClCompile>
     <ClCompile Include="..\core\regionvm_frontend.cc">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\core\regionvm_host_win64.cc">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\core\regionvm_private_object.cc">
       <Filter>src</Filter>
     </ClCompile>
     <ClCompile Include="..\core\regionvm_interface_evidence.cc">
@@ -176,10 +188,22 @@
     <ClInclude Include="..\core\regionvm_native.h">
       <Filter>src</Filter>
     </ClInclude>
+    <ClInclude Include="..\core\regionvm_pe_artifact.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="..\core\regionvm_predication.h">
+      <Filter>src</Filter>
+    </ClInclude>
     <ClInclude Include="..\core\regionvm_pdb_signature.h">
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="..\core\regionvm_frontend.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="..\core\regionvm_host_win64.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="..\core\regionvm_private_object.h">
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="..\core\regionvm_interface_evidence.h">

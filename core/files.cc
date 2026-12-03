@@ -3230,9 +3230,9 @@ bool BaseArchitecture::Compile(CompileOptions &options, IArchitecture *runtime)
 #endif
 
 	if (options.regionvm_build)
-		return regionvm::CompileRegionVMArchitecture(*this, options.script, *options.regionvm_build);
+		return regionvm::CompileRegionVMArchitecture(*this, options, *options.regionvm_build);
 
-	if (options.script)
+	if (options.script && !options.regionvm_policy_save)
 		options.script->DoBeforeCompilation();
 
 	CompileContext ctx;

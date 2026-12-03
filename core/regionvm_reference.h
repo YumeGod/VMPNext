@@ -3,6 +3,8 @@
 
 #include "regionvm_source_ir.h"
 
+#include <functional>
+
 namespace regionvm {
 
 struct InterfaceBindingPlan;
@@ -19,6 +21,9 @@ enum class SourceExecutionStatus {
 	Returned, Fault, Unmodeled, UndefinedObservation, InvalidIR, InvalidEnvironment, StepLimit
 };
 
+using SourceStageQuery = std::function<SourceRuntimeBits(SourceValueId)>;
+using SourceStageObserver = std::function<void(SourcePoint, SourceEdgeId, const SourceStageQuery &)>;
+
 struct SourceExecutionInput {
 	uint32_t entry_rva = 0;
 	uint64_t image_base = 0;
@@ -29,6 +34,8 @@ struct SourceExecutionInput {
 	const std::vector<VerifiedInterfaceContract> *verified_calls = nullptr;
 	const std::vector<Win64CallFrame> *call_frames = nullptr;
 	SourceMachineState state;
+	// A source-stage query is valid only for the duration of the observer call.
+	SourceStageObserver observe_stage;
 };
 
 struct SourceCallWindow {

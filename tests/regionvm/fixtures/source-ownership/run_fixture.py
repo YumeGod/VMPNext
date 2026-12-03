@@ -448,7 +448,7 @@ def stack_borrow_suite(output, tool, toolchain):
     return manifest
 
 
-def console_suite(name, manifest, console, output):
+def console_suite(name, manifest, console, output, require_products=False, product_observation_seconds=3600):
     if name == "source-ownership":
         from check_frontend import check_console
 
@@ -456,7 +456,7 @@ def console_suite(name, manifest, console, output):
     if name == "business":
         from run_business_console import observe
 
-        return observe(console, manifest, output)
+        return observe(console, manifest, output, require_products=require_products, product_observation_seconds=product_observation_seconds)
     from replay_product import replay
 
     if name == "native-effects":
@@ -502,12 +502,20 @@ def main():
     parser.add_argument("--suite", choices=(*suites, "all"), default="source-ownership")
     parser.add_argument("--console", type=Path, help="Verify the selected fixtures against the ordinary Debug x64 console")
     parser.add_argument("--manifest", type=Path, help="Reuse the native manifest for one suite with --console")
+    parser.add_argument("--require-products", action="store_true", help="Require every positive business project to publish and pass native replay")
+    parser.add_argument("--product-observation-seconds", type=int, default=3600,
+                        help="Observation time limit per positive business build")
     args = parser.parse_args()
     if args.manifest and (not args.console or args.suite == "all"):
         parser.error("--manifest requires --console and one fixture suite")
+    if args.require_products and (not args.console or args.suite not in ("business", "all")):
+        parser.error("--require-products needs --console with the business or all suite")
+    if args.product_observation_seconds <= 0:
+        parser.error("--product-observation-seconds must be positive")
     output = args.output.resolve()
     if args.manifest:
-        return console_suite(args.suite, args.manifest.resolve(), args.console.resolve(), output / "console")
+        return console_suite(args.suite, args.manifest.resolve(), args.console.resolve(), output / "console",
+                             args.require_products, args.product_observation_seconds)
     output.mkdir(parents=True)
     tool = {name: shutil.which(name + ".exe") for name in ("ml64", "cl", "link", "dumpbin")}
     require(os.name == "nt" and all(tool.values()), "use a Visual Studio x64 developer prompt")
@@ -519,7 +527,8 @@ def main():
         directory.mkdir(exist_ok=True)
         manifest = suites[name](directory, tool, toolchain)
         if args.console:
-            status |= console_suite(name, manifest, args.console.resolve(), directory / "console")
+            status |= console_suite(name, manifest, args.console.resolve(), directory / "console",
+                                    args.require_products, args.product_observation_seconds)
     return status
 
 

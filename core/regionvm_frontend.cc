@@ -321,12 +321,15 @@ void ReadUnwind(const ImageView &image, SourceAnalysis &analysis)
 			continue;
 		Require(range.begin_rva < range.end_rva && image.IsCode(range.begin_rva) && image.IsCode(range.end_rva - 1) &&
 			image.SectionAt(range.begin_rva) == image.SectionAt(range.end_rva - 1), "Invalid x64 runtime-function extent");
-		analysis.function_ranges.push_back(range);
-		AddRvaRoot(image, analysis, range.begin_rva, SourceRootKind::UnwindFunction, false, range.record_rva, {}, true);
 		const uint64_t info = image.Offset(range.unwind_rva, 4);
 		const uint8_t version = image.Byte(info) & 7;
 		const uint8_t flags = image.Byte(info) >> 3;
-		if ((version != 1 && version != 2) || (flags & ~7) || ((flags & 4) && (flags & 3))) {
+		const bool supported = (version == 1 || version == 2) && !(flags & ~7) && !((flags & 4) && (flags & 3));
+		if (supported)
+			range.unwind_flags = flags;
+		analysis.function_ranges.push_back(range);
+		AddRvaRoot(image, analysis, range.begin_rva, SourceRootKind::UnwindFunction, false, range.record_rva, {}, true);
+		if (!supported) {
 			RecordDiagnostic(analysis, range.begin_rva, "unsupported-unwind-metadata", "Unknown x64 unwind version or flag combination");
 			continue;
 		}

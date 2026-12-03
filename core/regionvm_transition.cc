@@ -72,24 +72,7 @@ bool BuildTruthTable(const LocalRelation &relation, std::vector<uint8_t> &table,
 	return true;
 }
 
-class BooleanBuilder {
-public:
-	explicit BooleanBuilder(unsigned input_bits);
-	BooleanValueId Input(unsigned bit) const { return BooleanValueId(bit); }
-	BooleanValueId One() const { return one_; }
-	BooleanValueId Zero() const { return zero_; }
-	BooleanValueId And(BooleanValueId left, BooleanValueId right);
-	BooleanValueId Xor(BooleanValueId left, BooleanValueId right);
-	std::vector<BooleanValueId> Inline(const BooleanNetwork &network, const std::vector<BooleanValueId> &inputs);
-	BooleanNetwork Finish(std::vector<BooleanValueId> outputs);
-private:
-	BooleanValueId Append(const BooleanNode &node);
-	BooleanValueId Binary(BooleanOperation operation, BooleanValueId left, BooleanValueId right);
-	BooleanValueId one_;
-	BooleanValueId zero_;
-	BooleanNetwork network_;
-	std::map<std::tuple<BooleanOperation, uint32_t, uint32_t>, BooleanValueId> shared_;
-};
+} // namespace
 
 BooleanBuilder::BooleanBuilder(unsigned input_bits)
 {
@@ -168,6 +151,8 @@ std::vector<BooleanValueId> BooleanBuilder::Inline(const BooleanNetwork &network
 		outputs.push_back(values.at(value.index));
 	return outputs;
 }
+
+namespace {
 
 BooleanValueId GetMonomial(unsigned mask, std::vector<BooleanValueId> &monomials, BooleanBuilder &builder)
 {
@@ -394,6 +379,7 @@ class TransitionBuilder {
 public:
 	TransitionBuilder(const EncodingPlan &entry, CircuitFamily family);
 	TransitionNetwork Build(const std::vector<TransitionArmPlan> &plans);
+	BooleanNetwork ProjectBoundary(const std::vector<uint32_t> &logical_bits);
 private:
 	ProtectedWordId AddWord(LayoutId layout, uint8_t layer, uint32_t group, uint32_t version, TransitionArmId arm,
 		const Word &bits, ProtectedWordOperation operation, std::vector<ProtectedWordId> reads = {});
@@ -514,6 +500,19 @@ BooleanValueId TransitionBuilder::ProjectPredicate(const Word &word, const TileC
 	if (!SynthesizeTruth(std::move(truth), 4, 1, family_, projection))
 		throw std::logic_error("Cannot form the original control predicate projection");
 	return boolean_.Inline(projection, std::vector<BooleanValueId>(word.begin(), word.end())).front();
+}
+
+BooleanNetwork TransitionBuilder::ProjectBoundary(const std::vector<uint32_t> &logical_bits)
+{
+	std::vector<BooleanValueId> outputs;
+	outputs.reserve(logical_bits.size());
+	for (uint32_t logical : logical_bits) {
+		const uint32_t location = logical_locations_.at(logical);
+		const uint32_t group = location / 4;
+		const auto local = NeedLevel(0, group);
+		outputs.push_back(ProjectPredicate(Bits(local), entry_.tiles[group], static_cast<uint8_t>(location % 4)));
+	}
+	return boolean_.Finish(std::move(outputs));
 }
 
 void TransitionBuilder::BuildArm(const TransitionArmPlan &plan)
@@ -742,6 +741,63 @@ bool SynthesizeLocalRelation(const LocalRelation &relation, CircuitFamily family
 		return false;
 	network = std::move(proposal);
 	return true;
+}
+
+bool BuildBoundaryProjection(const EncodingPlan &entry, const std::vector<uint32_t> &logical_bits,
+	CircuitFamily family, BooleanNetwork &network)
+{
+	if (logical_bits.empty() || !VerifyEncodingPlan(entry) ||
+		std::any_of(logical_bits.begin(), logical_bits.end(), [&](uint32_t bit) { return bit >= entry.logical_bits.size(); }))
+		return false;
+	try {
+		network = TransitionBuilder(entry, family).ProjectBoundary(logical_bits);
+		return true;
+	} catch (const std::logic_error &) {
+		return false;
+	}
+}
+
+bool BuildTileEncoding(const TileCode &code, CircuitFamily family, BooleanNetwork &network)
+{
+	BooleanNetwork proposal;
+	if (!VerifyTileCode(code) ||
+		!SynthesizeTruth(std::vector<uint8_t>(code.forward.begin(), code.forward.end()), 4, 4, family, proposal))
+		return false;
+	for (uint8_t input = 0; input < 16; ++input) {
+		uint8_t output = 0;
+		if (!EvaluateBooleanNetwork(proposal, input, output) || output != code.forward[input])
+			return false;
+	}
+	network = std::move(proposal);
+	return true;
+}
+
+bool BuildBoundaryCoupling(const EncodingPlan &layout, CircuitFamily family, BooleanNetwork &network)
+{
+	if (!VerifyEncodingPlan(layout))
+		return false;
+	try {
+		BooleanBuilder builder(static_cast<unsigned>(layout.logical_bits.size()));
+		std::vector<Word> words(layout.tiles.size());
+		for (uint32_t group = 0; group < words.size(); ++group) {
+			for (unsigned bit = 0; bit < 4; ++bit)
+				words[group][bit] = builder.Input(group * 4 + bit);
+		}
+		for (const auto &layer : layout.coupling) {
+			for (const auto &pair : layer) {
+				const Word right = words[pair.second];
+				words[pair.second] = XorWord(words[pair.first], GroupMix(right, pair, family, builder), builder);
+				words[pair.first] = right;
+			}
+		}
+		std::vector<BooleanValueId> output;
+		for (const auto &word : words)
+			output.insert(output.end(), word.begin(), word.end());
+		network = builder.Finish(std::move(output));
+		return true;
+	} catch (const std::logic_error &) {
+		return false;
+	}
 }
 
 bool BuildEncodedTransition(const EncodingPlan &entry, const EncodingPlan &exit, const std::vector<LayoutBitBinding> &bindings,

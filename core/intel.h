@@ -1139,6 +1139,9 @@ public:
 	IntelCommand *loader_crc_size_entry() const { return loader_crc_size_entry_; }
 	IntelCommand *loader_crc_hash_entry() const { return loader_crc_hash_entry_; }
 	IntelCommand *cfg_check_function_entry() const { return cfg_check_function_entry_; }
+	IntelCommand *protected_import_info() const { return protected_import_info_; }
+	size_t protected_import_info_size() const { return protected_import_info_size_; }
+	uint32_t protected_import_string_key() const { return protected_import_string_key_; }
 	void set_security_cookie(uint64_t value) { security_cookie_ = value; }
 	void set_iat_address(uint64_t value) { iat_address_ = value; }
 	std::vector<uint64_t> cfg_address_list() const;
@@ -1167,6 +1170,9 @@ private:
 	uint64_t security_cookie_;
 	uint64_t iat_address_;
 	IntelCommand *cfg_check_function_entry_;
+	IntelCommand *protected_import_info_ = nullptr;
+	size_t protected_import_info_size_ = 0;
+	uint32_t protected_import_string_key_ = 0;
 
 	struct ImportInfo {
 		IntelCommand *original_first_thunk;

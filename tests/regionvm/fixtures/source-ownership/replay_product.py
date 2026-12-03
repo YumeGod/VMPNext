@@ -15,7 +15,7 @@ def identity(path):
     return {"file": path.name, "bytes": path.stat().st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
 
 
-def run_case(output, console, image, projects, row, project_entry=False):
+def run_case(output, console, image, projects, row, project_entry=False, timeout=90):
     folder = output / row["name"]
     folder.mkdir()
     project = projects / row["project"]
@@ -30,7 +30,7 @@ def run_case(output, console, image, projects, row, project_entry=False):
     tags = []
     registered = "unknown"
     try:
-        child = subprocess.run(argv, capture_output=True, cwd=folder, timeout=90)
+        child = subprocess.run(argv, capture_output=True, cwd=folder, timeout=timeout)
         actual_exit = child.returncode
         tags = [tag.decode("ascii") for tag in re.findall(rb"\[([a-z0-9]+(?:-[a-z0-9]+)+)\]", child.stdout + child.stderr)]
         registered = registration_status(child.stdout)
@@ -39,6 +39,7 @@ def run_case(output, console, image, projects, row, project_entry=False):
     wall_ms = (perf_counter_ns() - start) / 1e6
     after = {"artifact": identity(existing), "mtime_ns": existing.stat().st_mtime_ns} if existing.is_file() else None
     result = {**row, "inputs": inputs, "argv": argv, "wall_ms": wall_ms, "exit_code": actual_exit, "registration": registered,
+              "observation_timeout_seconds": timeout, "observation_timed_out": actual_exit is None,
               "diagnostic_tags": tags, "old_output_unchanged": before == after, "output_before": before, "output_after": after}
     evidence = list((folder / "reports").glob("*/evidence.json"))
     result["report_count"] = len(evidence)
@@ -50,7 +51,11 @@ def run_case(output, console, image, projects, row, project_entry=False):
         result["report_files"] = [identity(path) for path in sorted(evidence[0].parent.glob("*.json"))]
         outcome = json.loads(evidence[0].read_text(encoding="utf-8"))
         result["build"] = {key: outcome.get(key) for key in ("run_id", "reason", "stage", "status", "diagnostic_selector",
-                           "input_sha256", "project_sha256", "product_pe_sha256")}
+                           "input_sha256", "project_sha256", "product_pe_sha256", "verified_staged_pe_sha256")}
+        if outcome.get("publication_file") == "publication.json":
+            receipt = evidence[0].with_name("publication.json")
+            if receipt.is_file():
+                result["publication"] = json.loads(receipt.read_text(encoding="utf-8"))
     return result
 
 

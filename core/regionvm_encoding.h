@@ -19,6 +19,7 @@ bool BuildTransitionCodes(const SourceRegionIR &source, SourceEdgeId edge, uint8
 	const std::array<uint8_t, 32> &seed, const std::string &input_sha256, size_t count, std::vector<TileCode> &codes, ProjectError &error);
 
 bool VerifyEncodingPlan(const EncodingPlan &layout);
+bool SameEncodingPlan(const EncodingPlan &left, const EncodingPlan &right);
 bool VerifyTileCode(const TileCode &code);
 bool EncodeLayout(const EncodingPlan &layout, const std::vector<uint8_t> &logical_bits, std::vector<uint8_t> &encoded);
 bool DecodeLayoutForVerification(const EncodingPlan &layout, const std::vector<uint8_t> &encoded, std::vector<uint8_t> &logical_bits);

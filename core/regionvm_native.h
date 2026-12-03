@@ -6,9 +6,11 @@
 namespace regionvm {
 
 struct TransitionArmPlan;
+struct RegionCandidate;
+struct RegionTransition;
 
 enum class NativeBooleanOperation {
-	LoadInput, LoadFrame, SaveFrame, Constant, AndFrame, XorFrame, Publish, Return
+	LoadInput, LoadAuxiliary, LoadFrame, SaveFrame, Constant, AndFrame, XorFrame, Publish, Return
 };
 
 struct NativeBooleanInstruction {
@@ -21,6 +23,7 @@ struct NativeBooleanInstruction {
 struct NativeBooleanFragment {
 	std::vector<uint8_t> bytes;
 	uint32_t input_bits = 0;
+	uint32_t auxiliary_bits = 0;
 	uint32_t output_bits = 0;
 	uint32_t frame_bytes = 0;
 };
@@ -30,6 +33,10 @@ struct NativeBooleanFragment {
 // disjoint from input and output. No nonvolatile register is modified.
 bool EmitNativeBooleanFragment(const BooleanNetwork &network, NativeBooleanFragment &fragment, ProjectError &error);
 bool VerifyNativeBooleanFragment(const BooleanNetwork &network, const NativeBooleanFragment &fragment,
+	std::vector<NativeBooleanInstruction> &instructions, ProjectError &error);
+bool EmitNativeBooleanFragment(const BooleanNetwork &network, uint32_t auxiliary_bits,
+	NativeBooleanFragment &fragment, ProjectError &error);
+bool VerifyNativeBooleanFragment(const BooleanNetwork &network, uint32_t auxiliary_bits, const NativeBooleanFragment &fragment,
 	std::vector<NativeBooleanInstruction> &instructions, ProjectError &error);
 
 // The typed entry uses the same three buffers and returns the selected arm
@@ -45,6 +52,20 @@ struct NativeRegionTransitionView {
 	const std::vector<TransitionArmPlan> *arms = nullptr;
 	const TransitionNetwork *network = nullptr;
 	const std::vector<SourceEdgeId> *preceding_edges = nullptr;
+	const RegionTransition *source_transition = nullptr;
+};
+
+struct NativeRegionHandoff {
+	LayoutId layout;
+	SourceBlockId cut;
+	SourceEffectId effect;
+};
+
+struct NativeRegionBindings {
+	const RegionCandidate *candidate = nullptr;
+	std::array<uint8_t, 32> seed{};
+	std::string input_sha256;
+	std::vector<NativeRegionHandoff> return_handoffs;
 };
 
 struct NativeRegionSpan {
@@ -64,12 +85,16 @@ struct NativeRegionBundle {
 	uint32_t scratch_bytes = 0;
 };
 
-// Win64 trial layout. Entry uses an initial RCX bit buffer, a private RDX
+// Win64 internal ABI. Entry uses an initial RCX bit buffer, a private RDX
 // state buffer and R8 scratch. Internal jumps feed staged state into RCX.
 // A return leaves the encoded exit state in RDX and returns its layout ID.
 bool EmitNativeRegionBundle(const SourceRegionIR &source, const std::vector<NativeRegionTransitionView> &transitions,
-	NativeRegionBundle &bundle, ProjectError &error);
+	NativeRegionBundle &bundle, ProjectError &error, const NativeRegionBindings *bindings = nullptr);
 bool VerifyNativeRegionBundle(const SourceRegionIR &source, const std::vector<NativeRegionTransitionView> &transitions,
+	const NativeRegionBundle &bundle, ProjectError &error, const NativeRegionBindings *bindings = nullptr);
+bool EmitCandidateNativeRegion(const SourceRegionIR &source, const NativeRegionBindings &bindings,
+	NativeRegionBundle &bundle, ProjectError &error);
+bool VerifyCandidateNativeRegion(const SourceRegionIR &source, const NativeRegionBindings &bindings,
 	const NativeRegionBundle &bundle, ProjectError &error);
 
 } // namespace regionvm

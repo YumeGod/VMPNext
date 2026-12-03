@@ -12,6 +12,7 @@
     <ClCompile Include="..\tests\core\regionvm_config_tests.cc" />
     <ClCompile Include="..\tests\core\regionvm_encoding_tests.cc" />
     <ClCompile Include="..\tests\core\regionvm_frontend_tests.cc" />
+    <ClCompile Include="..\tests\core\regionvm_host_win64_tests.cc" />
     <ClCompile Include="..\tests\core\regionvm_interfaces_tests.cc" />
     <ClCompile Include="..\tests\core\regionvm_lua_tests.cc" />
     <ClCompile Include="..\tests\core\regionvm_native_tests.cc" />

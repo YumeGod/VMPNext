@@ -27,7 +27,7 @@
       "implementation": ["core/regionvm_source_ir.cc", "core/regionvm_reference.cc"],
       "positive_tests": ["tests/regionvm/replay/verify_native.py"],
       "negative_tests": ["tests/core/regionvm_source_ir_tests.cc", "tests/regionvm/replay/verify_native.py"],
-      "source_analysis_evidence": ["tmp/regionvm/source-reference-integrated-main/evidence.json"],
+      "source_analysis_evidence": ["tmp/regionvm/source-reference-integrated-main/evidence.json", "tmp/regionvm/c01-source-evidence-01/evidence.json", "tmp/regionvm/c01-source-evidence-01/coverage.json"],
       "product_evidence": []
     },
     {
@@ -192,7 +192,7 @@
     {
       "capability_id": "pe-and-product-policy",
       "stage": "M5–M6",
-      "state": "Pending",
+      "state": "In Progress",
       "required_forms": [
         "Native user-mode AMD64 PE32+ EXE/DLL",
         "Relocation, ASLR, unwind tables, public entries, effective SDK/loader/registration policy and packing"
@@ -209,9 +209,10 @@
       "required_negative_cases": [
         "C06-R"
       ],
-      "implementation": [],
-      "positive_tests": [],
-      "negative_tests": [],
+      "implementation": ["core/regionvm_product.cc", "core/regionvm_host_win64.cc", "core/regionvm_pe_artifact.cc", "core/core.cc", "core/pefile.cc"],
+      "positive_tests": ["tests/core/regionvm_host_win64_tests.cc", "tests/regionvm/fixtures/source-ownership/run_business_console.py"],
+      "negative_tests": ["tests/core/regionvm_host_win64_tests.cc", "tests/console/test_console.py"],
+      "engineering_evidence": ["tmp/regionvm/host-circuit-engineering-clean/evidence.json", "tmp/regionvm/business-default-pack-control/registered-exe/narrow-pages-trial-05.json", "tmp/regionvm/business-default-pack-control/registered-dll/narrow-pages-trial-05.json", "tmp/regionvm/business-default-pack-control/trial-05-exe/public-business.json", "tmp/regionvm/business-default-pack-control/trial-05-dll/public-business.json"],
       "product_evidence": []
     },
     {
@@ -255,14 +256,15 @@
       ],
       "required_negative_cases": [],
       "implementation": ["core/regionvm_rewrite.cc", "core/regionvm_transition.cc", "core/regionvm_native.cc"],
-      "positive_tests": [],
-      "negative_tests": [],
+      "positive_tests": ["tests/core/regionvm_encoding_tests.cc", "tests/core/regionvm_native_tests.cc"],
+      "negative_tests": ["tests/core/regionvm_native_tests.cc"],
+      "engineering_evidence": ["tmp/regionvm/host-circuit-engineering-clean/evidence.json"],
       "product_evidence": []
     },
     {
       "capability_id": "pure-dual-arm-evaluation",
       "stage": "M4–M8",
-      "state": "Pending",
+      "state": "In Progress",
       "required_forms": [
         "Both pure arms and merge executed in one window on both conditions, with a disabled equivalent variant"
       ],
@@ -277,15 +279,15 @@
       "required_negative_cases": [
         "Potential divide-by-zero, faulting load, store, external call, atomic or unbounded path"
       ],
-      "implementation": [],
-      "positive_tests": [],
-      "negative_tests": [],
+      "implementation": ["core/regionvm_predication.cc", "core/regionvm_rewrite.cc", "core/regionvm_transition.cc"],
+      "positive_tests": ["tests/core/regionvm_native_tests.cc"],
+      "negative_tests": ["tests/core/regionvm_native_tests.cc"],
       "product_evidence": []
     },
     {
       "capability_id": "private-object-access",
       "stage": "M4–M8",
-      "state": "Pending",
+      "state": "In Progress",
       "required_forms": [
         "encoded-direct and encoded-scan on the same qualified private object",
         "Read/write full capacity including tail when logical length is smaller; 1/2/4/8-byte little-endian and overlapping accesses"
@@ -301,9 +303,10 @@
       "required_negative_cases": [
         "Out-of-domain index, escaping pointer and callback-retained pointer"
       ],
-      "implementation": [],
-      "positive_tests": [],
-      "negative_tests": [],
+      "implementation": ["core/regionvm_private_object.cc", "core/regionvm_native.cc"],
+      "positive_tests": ["tests/core/regionvm_native_tests.cc", "tests/regionvm/replay/verify_private_object.py"],
+      "negative_tests": ["tests/regionvm/replay/source_private_replay.cc", "tests/regionvm/replay/verify_private_object.py"],
+      "engineering_evidence": ["tmp/regionvm/private-access-review/native-continuation-replay/private-object-reference.json"],
       "product_evidence": []
     }
   ]

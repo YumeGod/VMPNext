@@ -21,10 +21,14 @@ SOURCES := \
 	regionvm_config.cc \
 	regionvm_encoding.cc \
 	regionvm_frontend.cc \
+	regionvm_host_win64.cc \
 	regionvm_interface_evidence.cc \
 	regionvm_interfaces.cc \
 	regionvm_native.cc \
+	regionvm_pe_artifact.cc \
+	regionvm_predication.cc \
 	regionvm_pdb_signature.cc \
+	regionvm_private_object.cc \
 	regionvm_product.cc \
 	regionvm_project_xml.cc \
 	regionvm_reference.cc \

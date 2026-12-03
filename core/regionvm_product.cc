@@ -1,9 +1,23 @@
 #include "objects.h"
 #include "files.h"
 #include "core.h"
+#include "osutils.h"
+#include "streams.h"
+#include "pefile.h"
+#include "processors.h"
 #include "lang.h"
 #include "script.h"
+#include "regionvm_native.h"
+#include "regionvm_pe_artifact.h"
 #include "regionvm_product.h"
+
+#include <algorithm>
+#include <set>
+
+#ifdef _WIN32
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
+#endif
 
 namespace regionvm {
 namespace {
@@ -40,6 +54,412 @@ bool LinkReviewedCallEffects(BuildContext &build)
 	return true;
 }
 
+#ifdef _WIN32
+bool CheckNativePolicy(const IArchitecture &architecture, const CompileOptions &options, BuildContext &build)
+{
+	build.stage = "policy";
+	if (options.section_name.empty() || options.section_name.size() > 8 || options.section_name.find('\0') != std::string::npos ||
+		architecture.segment_list()->GetSectionByName(options.section_name))
+		return project_xml::Fail(build.error, SourceLocation(), "unsupported-regionvm-code-section",
+			"The configured RegionVM code section needs a distinct PE section name of up to eight bytes");
+	if (std::any_of(build.selection.members.begin(), build.selection.members.end(), [](const SelectedMember &member) { return member.sdk_lock_to_key; }))
+		return project_xml::Fail(build.error, SourceLocation(), "unsupported-regionvm-licensing",
+			"A selected SDK entry requires its own verified RegionVM lock-to-key gate");
+	return true;
+}
+
+class BorrowedStageStream final : public AbstractStream {
+public:
+	explicit BorrowedStageStream(AbstractStream &stream) : stream_(stream) {}
+	size_t Read(void *data, size_t size) override { return stream_.Read(data, size); }
+	size_t Write(const void *data, size_t size) override { return stream_.Write(data, size); }
+	uint64_t Seek(int64_t offset, SeekOrigin origin) override { return stream_.Seek(offset, origin); }
+	uint64_t Resize(uint64_t size) override { return stream_.Resize(size); }
+	void Flush() override { stream_.Flush(); }
+private:
+	AbstractStream &stream_;
+};
+
+bool PreserveOutsideProcedures(IArchitecture &original, IArchitecture &prepared, const RegionOwnershipPlan &ownership,
+	ProjectError &error)
+{
+	for (size_t index = 0; index < original.function_list()->count(); ++index) {
+		const IFunction &function = *original.function_list()->item(index);
+		if (!function.need_compile())
+			continue;
+		const uint64_t address = function.address();
+		const uint64_t base = original.image_base();
+		if (address >= base && address - base <= UINT32_MAX && ownership.instructions.count(static_cast<uint32_t>(address - base)))
+			continue;
+		IFunction *copy = prepared.function_list()->AddByAddress(address, function.compilation_type(), function.compilation_options(), true, nullptr);
+		if (!copy)
+			return project_xml::Fail(error, SourceLocation(), "unsupported-regionvm-outside-procedure",
+				"Cannot preserve a configured procedure outside the source region during the normal PE save");
+		copy->set_break_address(function.break_address());
+		const ExtCommandList &entries = *function.ext_command_list();
+		for (size_t offset = 0; offset < entries.count(); ++offset) {
+			const ExtCommand &entry = *entries.item(offset);
+			copy->ext_command_list()->Add(entry.address(), nullptr, entry.use_call());
+		}
+	}
+	return true;
+}
+
+bool PreservePolicyExclusions(IArchitecture &original, PEArchitecture &prepared, RegionPeArtifact &artifact)
+{
+	const uint64_t base = original.image_base();
+	std::set<uint64_t> split_origins;
+	for (auto &split : artifact.source_splits) {
+		const uint64_t original_address = base + split.original_rva;
+		const uint64_t output_address = prepared.image_base() + split.emitted_rva;
+		const ISection *source = original.segment_list()->GetSectionByAddress(original_address);
+		ISection *copy = prepared.segment_list()->GetSectionByAddress(output_address);
+		if (!source || source->address() != original_address || source->name() != split.original_section_name ||
+			!copy || copy->address() != output_address)
+			return false;
+		split_origins.insert(original_address);
+		split.excluded_by_project = source->excluded_from_packing();
+		copy->set_excluded_from_packing(split.excluded_by_project);
+		copy->set_excluded_from_memory_protection(source->excluded_from_memory_protection());
+	}
+	for (size_t index = 0; index < original.segment_list()->count(); ++index) {
+		const ISection &section = *original.segment_list()->item(index);
+		if (split_origins.count(section.address()) || (!section.excluded_from_packing() && !section.excluded_from_memory_protection()))
+			continue;
+		ISection *copy = prepared.segment_list()->GetSectionByAddress(section.address());
+		if (!copy || copy->address() != section.address() || copy->name() != section.name())
+			return false;
+		copy->set_excluded_from_packing(section.excluded_from_packing());
+		copy->set_excluded_from_memory_protection(section.excluded_from_memory_protection());
+	}
+	for (size_t index = 0; index < original.import_list()->count(); ++index) {
+		const IImport &module = *original.import_list()->item(index);
+		if (!module.excluded_from_import_protection())
+			continue;
+		IImport *copy = prepared.import_list()->GetImportByName(module.name());
+		if (!copy)
+			return false;
+		copy->set_excluded_from_import_protection(true);
+	}
+	if (original.resource_list()) {
+		for (const IResource *resource : original.resource_list()->GetResourceList()) {
+			if (!resource->excluded_from_packing())
+				continue;
+			IResource *copy = prepared.resource_list()->GetResourceById(resource->id());
+			if (!copy)
+				return false;
+			copy->set_excluded_from_packing(true);
+		}
+	}
+	return true;
+}
+
+bool BindInstalledRegionPolicy(PEArchitecture &prepared, const RegionPeArtifact &artifact, bool pack, ProjectError &error)
+{
+	const auto invalid = [&]() {
+		return project_xml::Fail(error, SourceLocation(), "unsupported-regionvm-policy-placement",
+			"The normal PE policy could not preserve a required RegionVM section or original import slot");
+	};
+	const uint64_t base = prepared.image_base();
+	if (pack) {
+		if (prepared.segment_alignment() < 0x1000)
+			return project_xml::Fail(error, SourceLocation(), "unsupported-regionvm-pack-alignment",
+				"The requested section packing requires native page alignment for the installed RegionVM image");
+		std::set<uint32_t> required{artifact.code_rva, artifact.metadata_rva};
+		for (const auto &piece : artifact.source_splits) {
+			if (piece.required_on_disk)
+				required.insert(piece.emitted_rva);
+		}
+		for (const auto &entry : artifact.locations) {
+			const ISection *gate = prepared.segment_list()->GetSectionByAddress(base + entry.source_rva);
+			if (!gate || !required.count(static_cast<uint32_t>(gate->address() - base)))
+				return invalid();
+		}
+		for (uint32_t rva : required) {
+			ISection *section = prepared.segment_list()->GetSectionByAddress(base + rva);
+			if (!section)
+				return invalid();
+			section->set_excluded_from_packing(true);
+		}
+	}
+	for (const auto &expected : artifact.native_imports) {
+		IImportFunction *actual = prepared.import_list()->GetFunctionByAddress(base + expected.iat_rva);
+		if (!actual || actual->name() != expected.name || actual->owner()->name() != expected.library)
+			return invalid();
+		actual->include_option(ioHasDataReference);
+	}
+	return true;
+}
+
+bool VerifyPackSelection(const RegionPeArtifact &artifact, const PackSectionObservations &observations)
+{
+	const auto record = [&](uint32_t rva) -> const PackSectionRecord * {
+		const auto found = std::find_if(observations.sections.begin(), observations.sections.end(),
+			[rva](const PackSectionRecord &item) { return item.rva == rva; });
+		return found == observations.sections.end() ? nullptr : &*found;
+	};
+	for (uint32_t rva : {artifact.code_rva, artifact.metadata_rva}) {
+		const PackSectionRecord *item = record(rva);
+		if (!item || item->mode != PackSectionMode::Excluded)
+			return false;
+	}
+	for (const auto &split : artifact.source_splits) {
+		const PackSectionRecord *item = record(split.emitted_rva);
+		if (!item)
+			return false;
+		if (split.required_on_disk || split.excluded_by_project) {
+			if (item->mode != PackSectionMode::Excluded)
+				return false;
+		} else if (item->mode != PackSectionMode::Packed && (item->original_bytes || item->mode != PackSectionMode::NoFileData)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool SaveWithOriginalPePolicy(IArchitecture &original, const CompileOptions &options, BuildContext &build,
+	RegionPeArtifact &artifact)
+{
+	build.stage = "policy-prepare";
+	PEFile prepared;
+	if (!prepared.OpenResource(artifact.bytes.data(), artifact.bytes.size(), false) || !prepared.arch_pe())
+		return project_xml::Fail(build.error, SourceLocation(), "regionvm-policy-input",
+			"Cannot open the installed RegionVM image for the original PE protection policy");
+	PEArchitecture &source = *prepared.arch_pe();
+	if (!PreservePolicyExclusions(original, source, artifact))
+		return project_xml::Fail(build.error, SourceLocation(), "regionvm-policy-exclusions",
+			"Cannot carry the original user section, resource or import exclusions into the PE save");
+	if (!PreserveOutsideProcedures(original, source, *build.ownership_plan, build.error) ||
+		!BindInstalledRegionPolicy(source, artifact, (options.flags & cpPack) != 0, build.error))
+		return false;
+	IFile &staged = *original.owner();
+	if (!build.staged_view || !staged.stream() || staged.Resize(0) != 0)
+		return project_xml::Fail(build.error, SourceLocation(), "regionvm-policy-stage", "Cannot bind the original PE save to the private staged output");
+	std::unique_ptr<PEFile> output(prepared.Clone(staged.file_name().c_str(),
+		std::unique_ptr<AbstractStream>(new BorrowedStageStream(*staged.stream()))));
+	CompileOptions applied = options;
+	applied.regionvm_build = nullptr;
+	applied.regionvm_policy_save = true;
+	applied.regionvm_pack_observations = &build.packing;
+	artifact.protected_imports.required = (options.flags & cpImportProtection) != 0;
+	applied.regionvm_protected_imports = &artifact.protected_imports;
+	build.stage = "policy-save";
+	if (!build.staged_view->CompilePolicyOutput(*output, applied))
+		return project_xml::Fail(build.error, SourceLocation(), "regionvm-policy-save", "The original PE protection policy did not save the staged image");
+	output->Flush();
+	if ((options.flags & cpPack) && !VerifyPackSelection(artifact, build.packing))
+		return project_xml::Fail(build.error, SourceLocation(), "regionvm-pack-exclusions",
+			"The actual packer did not preserve the required pages and pack their remaining eligible source sections");
+	return true;
+}
+bool IsLeafWithNativeReturn(const SourceAnalysis &image, const SourceRegionIR &source)
+{
+	if (source.entries.size() != 1 || source.effects.empty())
+		return false;
+	for (const SourceEffect &effect : source.effects) {
+		if (effect.kind != SourceEffectKind::Load || effect.contract.width != 64)
+			return false;
+		const auto instruction = image.instructions.find(effect.origin.instruction_rva);
+		if (instruction == image.instructions.end() || instruction->second.bytes != std::vector<uint8_t>{0xc3})
+			return false;
+	}
+	return true;
+}
+
+struct FrozenNativeRegion {
+	NativeRegionBindings bindings;
+	NativeRegionBundle bundle;
+};
+
+bool BuildWin64LeafRoutine(const SourceAnalysis &image, const SourceRegionIR &source, RegionCandidate &candidate,
+	const std::array<uint8_t, 32> &seed, FrozenNativeRegion &frozen, Win64HostRoutine &routine, ProjectError &error)
+{
+	std::vector<SourceBlockId> cuts;
+	for (const RegionWindow &window : candidate.windows)
+		cuts.push_back(window.blocks.front());
+	if (!BuildRegionLayouts(source, cuts, seed, image.input_sha256, candidate.ordinal, candidate.layouts, error))
+		return false;
+	std::vector<Win64ReturnBoundary> returns;
+	if (!ProveWin64ReturnBoundaries(image, source, candidate, returns, error) ||
+		!LowerRegionCandidate(source, seed, image.input_sha256, candidate, error, PhaseCoverage::Reachable))
+		return false;
+	frozen.bindings.candidate = &candidate;
+	frozen.bindings.seed = seed;
+	frozen.bindings.input_sha256 = image.input_sha256;
+	for (const Win64ReturnBoundary &boundary : returns) {
+		for (LayoutId id : boundary.layouts)
+			frozen.bindings.return_handoffs.push_back({id, boundary.cut, boundary.effect});
+	}
+	if (!EmitCandidateNativeRegion(source, frozen.bindings, frozen.bundle, error) ||
+		!EmitWin64HostRoutine(image, source, candidate, frozen.bundle, returns, routine, error))
+		return false;
+	return true;
+}
+
+void ReleaseCandidateNetworks(RegionCandidate &candidate)
+{
+	std::vector<EncodingPlan>().swap(candidate.layouts);
+	std::vector<RegionTransition>().swap(candidate.transitions);
+}
+
+bool SelectWin64LeafRoutine(const SourceAnalysis &image, const SourceRegionIR &source, RegionRewrite &rewrite,
+	const std::array<uint8_t, 32> &seed, FrozenNativeRegion &selected, Win64HostRoutine &routine, ProjectError &error)
+{
+	std::set<std::vector<std::vector<SourceBlockId>>> verified_shapes;
+	std::set<CarryCircuit> verified_carries;
+	const bool has_distinct_plans = std::any_of(rewrite.candidates.begin(), rewrite.candidates.end(), [](const RegionCandidate &candidate) {
+		return !candidate.consumer_cuts.empty();
+	});
+	RegionCandidate *best = nullptr;
+	for (RegionCandidate &candidate : rewrite.candidates) {
+		ProjectError attempt_error;
+		FrozenNativeRegion frozen;
+		Win64HostRoutine host;
+		CandidateResult &record = candidate.result;
+		record.attempted = true;
+		if (!BuildWin64LeafRoutine(image, source, candidate, seed, frozen, host, attempt_error)) {
+			record.rejection = attempt_error.reason.empty() ? "unproved-native-candidate" : attempt_error.reason;
+			record.transition_count = candidate.transitions.size();
+			ReleaseCandidateNetworks(candidate);
+			continue;
+		}
+		const std::string machine_code(reinterpret_cast<const char *>(host.code.data()), host.code.size());
+		if (!Sha256(machine_code, record.native_sha256))
+			return project_xml::Fail(error, SourceLocation(), "regionvm-native-digest", "Cannot hash a verified native candidate", source.region_id);
+		record.native_verified = true;
+		record.transition_count = candidate.transitions.size();
+		record.native_bytes = host.code.size();
+		record.scratch_bytes = frozen.bundle.scratch_bytes;
+		std::set<SourceValueId> arithmetic;
+		for (const RegionTransition &transition : candidate.transitions) {
+			for (const OwnedTransitionArm &arm : transition.arms)
+				arithmetic.insert(arm.witness.data_arithmetic.begin(), arm.witness.data_arithmetic.end());
+		}
+		record.source_arithmetic_count = arithmetic.size();
+		std::vector<std::vector<SourceBlockId>> shape;
+		for (const RegionWindow &window : candidate.windows)
+			shape.push_back(window.blocks);
+		verified_shapes.insert(std::move(shape));
+		if (!arithmetic.empty())
+			verified_carries.insert(candidate.carry_circuit);
+		if (!best || PreferRegionCandidate(candidate, *best)) {
+			if (best)
+				ReleaseCandidateNetworks(*best);
+			best = &candidate;
+			routine = std::move(host);
+			selected = std::move(frozen);
+		} else {
+			ReleaseCandidateNetworks(candidate);
+		}
+	}
+	if (!best || (has_distinct_plans && verified_shapes.size() < 2) || verified_carries.size() == 1)
+		return project_xml::Fail(error, SourceLocation(), "unproved-region-candidate-set",
+			"The native candidate set does not verify both arithmetic circuits and distinct original window structures", source.region_id);
+	rewrite.selected_candidate = best->ordinal;
+	return true;
+}
+
+bool ReadFinalBundle(HANDLE file, const RegionPeBundleLocation &range, std::vector<uint8_t> &bytes)
+{
+	LARGE_INTEGER position{};
+	position.QuadPart = static_cast<LONGLONG>(range.file_offset);
+	if (!range.size || position.QuadPart < 0 || !SetFilePointerEx(file, position, nullptr, FILE_BEGIN))
+		return false;
+	bytes.resize(range.size);
+	size_t read = 0;
+	while (read < bytes.size()) {
+		const DWORD chunk = static_cast<DWORD>(std::min<size_t>(1024 * 1024, bytes.size() - read));
+		DWORD count = 0;
+		if (!ReadFile(file, bytes.data() + read, chunk, &count, nullptr) || !count)
+			return false;
+		read += count;
+	}
+	return true;
+}
+
+bool VerifyFinalRegionImage(HANDLE file, const RegionPeArtifact &artifact, const std::vector<SourceRegionIR> &regions,
+	const std::vector<FrozenNativeRegion> &frozen, bool packed, std::vector<VerifiedMemberLocation> &locations, std::string &error)
+{
+	std::vector<RegionPeBundleLocation> actual_bundles;
+	if (!ObservePackedRegionPeArtifact(file, artifact, locations, actual_bundles, error, packed))
+		return false;
+	if (actual_bundles.size() != regions.size()) {
+		error = "regionvm-final-bundle-count";
+		return false;
+	}
+	for (size_t index = 0; index < regions.size(); ++index) {
+		const SourceRegionIR &source = regions[index];
+		const NativeRegionBundle &expected = frozen[index].bundle;
+		const auto range = std::find_if(actual_bundles.begin(), actual_bundles.end(), [&](const RegionPeBundleLocation &piece) {
+			return piece.region_id == source.region_id;
+		});
+		NativeRegionBundle reread;
+		reread.spans = expected.spans;
+		reread.state_bytes = expected.state_bytes;
+		reread.scratch_bytes = expected.scratch_bytes;
+		if (range == actual_bundles.end() || range->size != expected.bytes.size() || !ReadFinalBundle(file, *range, reread.bytes)) {
+			error = "regionvm-final-bundle-read";
+			return false;
+		}
+		ProjectError proof;
+		if (!VerifyCandidateNativeRegion(source, frozen[index].bindings, reread, proof)) {
+			error = proof.reason.empty() ? "regionvm-final-bundle-verification" : proof.reason;
+			return false;
+		}
+	}
+	return true;
+}
+
+bool WriteRegionImage(IArchitecture &architecture, const CompileOptions &options, BuildContext &build)
+{
+	const SourceAnalysis &image = *build.source_analysis;
+	const auto &regions = *build.source_regions;
+	if (regions.empty() || !std::all_of(regions.begin(), regions.end(), [&](const SourceRegionIR &source) {
+		return IsLeafWithNativeReturn(image, source);
+	})) {
+		build.stage = "backend";
+		return project_xml::Fail(build.error, SourceLocation(), "backend-not-ready", language[lsRegionVMBackendNotReady]);
+	}
+	if (!CheckNativePolicy(architecture, options, build))
+		return false;
+	if (!HasWin64HostImports(image))
+		return project_xml::Fail(build.error, SourceLocation(), "unsupported-regionvm-host-imports",
+			"The original image lacks the verified Win64 allocation and release import slots required by the native entry");
+	std::array<uint8_t, 32> seed = build.project.seed;
+	if (build.project.random_seed && BCryptGenRandom(nullptr, seed.data(), static_cast<ULONG>(seed.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+		return project_xml::Fail(build.error, SourceLocation(), "regionvm-seed-generation", "Cannot generate the protected layout seed");
+	build.stage = "native-region";
+	auto frozen = std::make_shared<std::vector<FrozenNativeRegion>>(regions.size());
+	auto artifact = std::make_shared<RegionPeArtifact>();
+	{
+		std::vector<Win64HostRoutine> routines(regions.size());
+		for (size_t index = 0; index < regions.size(); ++index) {
+			if (!SelectWin64LeafRoutine(image, regions[index], build.region_rewrites->at(index), seed,
+				frozen->at(index), routines[index], build.error))
+				return false;
+		}
+		build.stage = "pe-assembly";
+		if (!AssembleRegionPeArtifact(build.source_image, image, *build.ownership_plan, routines, *artifact, build.error, options.section_name))
+			return false;
+	}
+	if (!SaveWithOriginalPePolicy(architecture, options, build, *artifact))
+		return false;
+	const auto source_regions = build.source_regions;
+	const auto rewrites = build.region_rewrites;
+	const bool packed = (options.flags & cpPack) != 0;
+	build.verify_staged_image = [artifact, frozen, source_regions, rewrites, packed](HANDLE file, std::vector<VerifiedMemberLocation> &locations,
+		std::string &error) {
+		if (rewrites->size() != source_regions->size()) {
+			error = "regionvm-final-candidate-count";
+			return false;
+		}
+		return VerifyFinalRegionImage(file, *artifact, *source_regions, *frozen, packed, locations, error);
+	};
+	return true;
+}
+
+#endif
+
 } // namespace
 
 StagedOutputView::StagedOutputView(Core &core, IFile &image, const std::string &path) : core_(core)
@@ -59,6 +479,20 @@ void StagedOutputView::DetachOutput()
 {
 	core_.output_file_ = nullptr;
 	core_.output_architecture_ = nullptr;
+}
+
+bool StagedOutputView::CompilePolicyOutput(IFile &output, CompileOptions &options)
+{
+	IFile *previous = core_.output_file_;
+	IArchitecture *previous_architecture = core_.output_architecture_;
+	const auto restore = [&](IFile *) {
+		core_.output_file_ = previous;
+		core_.output_architecture_ = previous_architecture;
+	};
+	std::unique_ptr<IFile, decltype(restore)> reset(&output, restore);
+	core_.output_file_ = &output;
+	core_.output_architecture_ = nullptr;
+	return output.Compile(options);
 }
 
 #ifdef _WIN32
@@ -87,8 +521,18 @@ bool RunProjectScript(IArchitecture &input, Script &script, BuildContext &build)
 	return ReconcileSelections(input, build.selection, before, effective, build.error);
 }
 
-bool CompileRegionVMArchitecture(IArchitecture &architecture, Script *script, BuildContext &build)
+bool CompileRegionVMArchitecture(IArchitecture &architecture, CompileOptions &options, BuildContext &build)
 {
+	Script *script = options.script;
+	build.effective_flags = options.flags;
+	build.effective_vm_flags = options.vm_flags;
+	build.effective_sdk_flags = options.sdk_flags;
+	if (architecture.import_list())
+		build.effective_sdk_flags |= architecture.import_list()->GetSDKOptions();
+	if (architecture.compiler_function_list())
+		build.effective_sdk_flags |= architecture.compiler_function_list()->GetSDKOptions();
+	build.effective_section_name = options.section_name;
+	build.effective_policy_captured = true;
 	SelectionCheckpoint before;
 	if (!CaptureSelectionCheckpoint(architecture, build.selection, before, build.error))
 		return false;
@@ -153,8 +597,12 @@ bool CompileRegionVMArchitecture(IArchitecture &architecture, Script *script, Bu
 			return false;
 		build.region_rewrites->push_back(std::move(rewrite));
 	}
+#ifdef _WIN32
+	return WriteRegionImage(architecture, options, build);
+#else
 	build.stage = "backend";
 	return project_xml::Fail(build.error, SourceLocation(), "backend-not-ready", language[lsRegionVMBackendNotReady]);
+#endif
 }
 
 } // namespace regionvm

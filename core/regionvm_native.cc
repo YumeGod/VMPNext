@@ -1,6 +1,8 @@
 #include "precompiled.h"
 #include "regionvm_native.h"
+#include "regionvm_encoding.h"
 #include "regionvm_project_xml.h"
+#include "regionvm_rewrite.h"
 #include "regionvm_transition.h"
 #include "../runtime/common.h"
 #include "../runtime/crypto.h"
@@ -104,7 +106,11 @@ void EmitValue(NativeBooleanFragment &fragment, const BooleanNode &node, const s
 	const IntelOperand accumulator(otRegistr, osDWord, regEAX);
 	const IntelOperand low(otRegistr, osByte, regEAX);
 	if (node.operation == BooleanOperation::Input) {
-		Instruction(fragment, cmMovzx, accumulator, Memory(regECX, node.literal));
+		const uint32_t primary = fragment.input_bits - fragment.auxiliary_bits;
+		if (node.literal < primary)
+			Instruction(fragment, cmMovzx, accumulator, Memory(regECX, node.literal));
+		else
+			Instruction(fragment, cmMovzx, accumulator, Memory(regR9, node.literal - primary));
 	} else if (node.operation == BooleanOperation::Constant) {
 		Instruction(fragment, cmMov, accumulator, IntelOperand(otValue, osDWord, 0, node.literal));
 	} else {
@@ -192,7 +198,7 @@ uint32_t DecodeBytes::MemoryOperand(bool extended, uint8_t &base)
 	const uint8_t mode = byte >> 6;
 	const uint8_t rm = byte & 7;
 	base = rm + (extended ? 8 : 0);
-	Require(mode < 3 && (byte & 0x38) == 0 && (base == 1 || base == 2 || base == 8),
+	Require(mode < 3 && (byte & 0x38) == 0 && (base == 1 || base == 2 || base == 8 || base == 9),
 		"native-boolean-address", "Machine bytes use a different register or memory addressing form");
 	uint32_t displacement = 0;
 	if (mode == 1) {
@@ -218,8 +224,9 @@ NativeBooleanInstruction DecodeBytes::Next()
 	case 0x0f:
 		Require(Byte() == 0xb6, "native-boolean-decode", "Only MOVZX may read a native Boolean byte");
 		result.operand = MemoryOperand(extended, base);
-		Require(base == 1 || base == 8, "native-boolean-address", "A Boolean load did not use input or scratch");
-		result.operation = base == 1 ? NativeBooleanOperation::LoadInput : NativeBooleanOperation::LoadFrame;
+		Require(base != 2, "native-boolean-address", "A Boolean load did not use input or scratch");
+		result.operation = base == 8 ? NativeBooleanOperation::LoadFrame :
+			(base == 9 ? NativeBooleanOperation::LoadAuxiliary : NativeBooleanOperation::LoadInput);
 		break;
 	case 0x22: case 0x32:
 		result.operand = MemoryOperand(extended, base);
@@ -283,13 +290,15 @@ std::vector<size_t> BooleanExpressions::Values(const BooleanNetwork &network)
 }
 
 void VerifyBytes(const BooleanNetwork &network, const NativeBooleanFragment &fragment,
-	std::vector<NativeBooleanInstruction> &instructions, uint32_t selector = no_slot)
+	std::vector<NativeBooleanInstruction> &instructions, uint32_t selector = no_slot, uint32_t auxiliary_bits = 0)
 {
-	Require(fragment.input_bits == network.input_bits && fragment.output_bits == network.outputs.size() &&
+	Require(fragment.input_bits == network.input_bits && fragment.auxiliary_bits == auxiliary_bits &&
+		auxiliary_bits <= fragment.input_bits && fragment.output_bits == network.outputs.size() &&
 		fragment.bytes.size() <= uint32_t(-1) && fragment.frame_bytes <= largest_displacement,
 		"native-boolean-size", "The machine fragment dimensions differ from the Boolean network");
 	BooleanExpressions expressions;
 	const auto values = expressions.Values(network);
+	const uint32_t primary_bits = fragment.input_bits - auxiliary_bits;
 	std::map<uint32_t, size_t> frame;
 	uint32_t high_water_mark = 0;
 	const auto frame_value = [&](uint32_t slot) {
@@ -306,9 +315,13 @@ void VerifyBytes(const BooleanNetwork &network, const NativeBooleanFragment &fra
 		const bool publish_phase = published != 0;
 		switch (now.operation) {
 		case NativeBooleanOperation::LoadInput:
-			Require(!publish_phase && operand < fragment.input_bits,
+			Require(!publish_phase && operand < primary_bits,
 				"native-boolean-input", "A published machine result is followed by a fresh input read");
 			accumulator = expressions.Literal(BooleanOperation::Input, operand);
+			break;
+		case NativeBooleanOperation::LoadAuxiliary:
+			Require(!publish_phase && operand < auxiliary_bits, "native-boolean-input", "A machine instruction reads an unproved auxiliary input");
+			accumulator = expressions.Literal(BooleanOperation::Input, primary_bits + operand);
 			break;
 		case NativeBooleanOperation::Constant:
 			Require(!publish_phase, "native-boolean-publication", "The fragment computes a constant after publishing its outputs");
@@ -458,34 +471,6 @@ RegionViews IndexRegionViews(const std::vector<NativeRegionTransitionView> &tran
 	return indexed;
 }
 
-bool SameTile(const TileCode &left, const TileCode &right)
-{
-	return left.forward == right.forward && left.inverse == right.inverse;
-}
-
-bool SameLayout(const EncodingPlan &left, const EncodingPlan &right)
-{
-	if (left.id != right.id || left.cut != right.cut || left.phase != right.phase || left.packing != right.packing)
-		return false;
-	if (!std::equal(left.logical_bits.begin(), left.logical_bits.end(), right.logical_bits.begin(), right.logical_bits.end(),
-		[](const StateBit &first, const StateBit &second) {
-			return first.kind == second.kind && first.source == second.source && first.bit == second.bit;
-		}))
-		return false;
-	if (!std::equal(left.tiles.begin(), left.tiles.end(), right.tiles.begin(), right.tiles.end(), SameTile))
-		return false;
-	for (size_t layer = 0; layer < left.coupling.size(); ++layer) {
-		const auto &first = left.coupling[layer];
-		const auto &second = right.coupling[layer];
-		if (!std::equal(first.begin(), first.end(), second.begin(), second.end(), [](const CouplingPair &a, const CouplingPair &b) {
-			return a.first == b.first && a.second == b.second && a.input_xor == b.input_xor &&
-				a.output_xor == b.output_xor && SameTile(a.code, b.code);
-		}))
-			return false;
-	}
-	return true;
-}
-
 bool SourcePredicateMatches(const SourceRegionIR &source, const SourceEdge &edge,
 	const TransitionArmPlan &arm, const EncodingPlan &entry)
 {
@@ -538,21 +523,93 @@ const SourceBlock &FindWindowExit(const SourceRegionIR &source, const RegionView
 	return *cut;
 }
 
-std::vector<RegionRoute> RegionRoutes(const SourceRegionIR &source, const RegionViews &indexed, const NativeRegionTransitionView &view)
+bool CheckSourceAttachment(const SourceRegionIR &source, const NativeRegionTransitionView &view, const NativeRegionBindings *bindings)
+{
+	if (!bindings)
+		return false;
+	const RegionCandidate *candidate = bindings->candidate;
+	const RegionTransition *transition = view.source_transition;
+	Require(candidate && transition && &transition->network == view.network && transition->entry == view.entry->id &&
+		view.preceding_edges && !transition->arms.empty() && transition->arms.front().witness.preceding_edges == *view.preceding_edges &&
+		std::any_of(candidate->transitions.begin(), candidate->transitions.end(), [&](const RegionTransition &member) { return &member == transition; }),
+		"native-region-source", "The native fragment is missing its original source transition and edge witness");
+	const EncodingPlan *expected_entry = FindCandidateLayout(*candidate, transition->entry);
+	Require(expected_entry && SameEncodingPlan(*view.entry, *expected_entry) && transition->arms.size() == view.arms->size(),
+		"native-region-source", "The native fragment's entry or edge count differs from the recovered transition");
+	for (size_t index = 0; index < view.arms->size(); ++index) {
+		const TransitionArmPlan &arm = view.arms->at(index);
+		const OwnedTransitionArm &original = transition->arms[index];
+		const EncodingPlan *expected = FindCandidateLayout(*candidate, original.target);
+		Require(expected && arm.exit && SameEncodingPlan(*arm.exit, *expected) && arm.edge == original.logic.edge &&
+			arm.trigger == original.logic.trigger && arm.predicate_bit == original.logic.predicate_bit &&
+			arm.predicate_when_set == original.logic.predicate_when_set,
+			"native-region-source", "A native arm changes the original edge ordering, guard or layout");
+	}
+	ProjectError error;
+	Require(VerifyCandidateSourceBinding(source, bindings->seed, bindings->input_sha256, *candidate, *transition, error),
+		"native-region-source", "The native fragment's guard and values cannot be recovered from its original source window");
+	return true;
+}
+
+bool EndsAtReturnHandoff(const SourceRegionIR &source, const NativeRegionBindings *bindings, const SourceEdge &edge,
+	const EncodingPlan &exit)
+{
+	if (!bindings || !edge.to.block.valid())
+		return false;
+	const auto &handoffs = bindings->return_handoffs;
+	const auto found = std::find_if(handoffs.begin(), handoffs.end(), [&](const NativeRegionHandoff &item) { return item.layout == exit.id; });
+	if (found == handoffs.end())
+		return false;
+	Require(found->cut == exit.cut && found->cut == edge.to.block && found->cut.index < source.blocks.size() &&
+		found->effect.index < source.effects.size(), "native-region-handoff", "A return handoff differs from its original source cut");
+	const SourceBlock &cut = source.blocks[found->cut.index];
+	const SourceEffect &effect = source.effects[found->effect.index];
+	Require(cut.effects.size() == 1 && cut.effects.front() == found->effect &&
+		effect.kind == SourceEffectKind::Load && effect.contract.width == 64 && effect.address == cut.input.registers[4],
+		"native-region-handoff", "The return handoff requires the original source stack load");
+	const EncodingPlan *expected = FindCandidateLayout(*bindings->candidate, exit.id);
+	Require(expected && SameEncodingPlan(exit, *expected), "native-region-handoff", "The handoff layout differs from the candidate's source frame");
+	return true;
+}
+
+std::vector<RegionRoute> RegionRoutes(const SourceRegionIR &source, const RegionViews &indexed, const NativeRegionTransitionView &view,
+	const NativeRegionBindings *bindings)
 {
 	const auto &block = FindWindowExit(source, indexed, view);
+	const bool source_attached = CheckSourceAttachment(source, view, bindings);
+	const PredicationPlan *predication = nullptr;
+	if (source_attached && view.source_transition->predication.decision.valid()) {
+		predication = &view.source_transition->predication;
+		ProjectError invalid;
+		Require(predication->decision == block.id && VerifyPredication(source, *predication, invalid),
+			"native-region-predication", "A native two-arm window does not reproduce its original decision and common join");
+		for (const auto &arm : predication->arms) {
+			Require(std::none_of(indexed.begin(), indexed.end(), [&](const RegionViews::value_type &entry) {
+				return std::find(arm.blocks.begin(), arm.blocks.end(), entry.second->entry->cut) != arm.blocks.end();
+			}), "native-region-predication", "A closed native two-arm window also installs an entry in a folded source arm");
+		}
+	}
 	Require(!view.arms->empty() && view.arms->size() <= 2 && view.arms->size() == block.outgoing.size(),
 		"native-region-edge", "The native transition does not cover every source edge of its cut");
 	std::set<SourceEdgeId> found;
 	std::vector<RegionRoute> routes;
-	for (const auto &arm : *view.arms) {
+	for (size_t index = 0; index < view.arms->size(); ++index) {
+		const auto &arm = view.arms->at(index);
+		const PredicatedArm *pure = predication ? &predication->arms.at(index) : nullptr;
+		const auto from = pure && !pure->blocks.empty() ? pure->blocks.back() : block.id;
 		Require(arm.exit && arm.exit->id.valid() && arm.edge.index < source.edges.size() &&
-			std::find(block.outgoing.begin(), block.outgoing.end(), arm.edge) != block.outgoing.end() && found.insert(arm.edge).second,
+			(pure ? arm.edge == pure->edges.back() : std::find(block.outgoing.begin(), block.outgoing.end(), arm.edge) != block.outgoing.end()) &&
+			found.insert(arm.edge).second,
 			"native-region-edge", "A native arm has an unknown or duplicate source edge");
 		const auto &edge = source.edges[arm.edge.index];
-		Require(edge.id == arm.edge && edge.from.block == block.id && !edge.effect.valid() &&
-			SourcePredicateMatches(source, edge, arm, *view.entry),
+		Require(edge.id == arm.edge && edge.from.block == from && !edge.effect.valid() &&
+			(source_attached || SourcePredicateMatches(source, edge, arm, *view.entry)),
 			"native-region-trigger", "The native arm does not establish the original source edge's trigger");
+		if (pure) {
+			Require(edge.to.block == predication->join && arm.trigger == TransitionTriggerKind::PurePredicate &&
+				arm.predicate_when_set == (index == 1),
+				"native-region-predication", "A predicated native arm does not end at the original shared successor");
+		}
 		if (edge.role == SourceEdgeRole::Exit && !edge.to.block.valid() && edge.to.exit.index < source.exits.size() &&
 			source.exits[edge.to.exit.index].kind == SourceExitKind::Return) {
 			Require(indexed.count(arm.exit->id) == 0, "native-region-return", "The return layout is also installed as an internal transition");
@@ -561,10 +618,15 @@ std::vector<RegionRoute> RegionRoutes(const SourceRegionIR &source, const Region
 		}
 		Require((edge.role == SourceEdgeRole::Direct || edge.role == SourceEdgeRole::Taken || edge.role == SourceEdgeRole::NotTaken) &&
 			edge.to.block.valid() && !edge.to.exit.valid() && edge.to.position == 0,
-			"native-region-edge", "The native trial container cannot link this source effect, call or exit");
+			"native-region-edge", "The native region cannot link this source effect, call or exit");
+		if (EndsAtReturnHandoff(source, bindings, edge, *arm.exit)) {
+			Require(indexed.count(arm.exit->id) == 0, "native-region-handoff", "The return handoff is also installed as an internal transition");
+			routes.push_back({arm.exit->id, true});
+			continue;
+		}
 		const auto target = indexed.find(arm.exit->id);
 		Require(target != indexed.end() && target->second->entry->cut == edge.to.block &&
-			SameLayout(*arm.exit, *target->second->entry), "native-region-link",
+			SameEncodingPlan(*arm.exit, *target->second->entry), "native-region-link",
 			"The native arm does not target the matching source cut and encoding layout");
 		routes.push_back({arm.exit->id, false});
 	}
@@ -676,7 +738,8 @@ void VerifyRegionTail(const NativeRegionBundle &bundle, const NativeRegionSpan &
 	Require(position == limit, "native-region-decode", "The native routing tail contains unverified trailing bytes");
 }
 
-void VerifyBundle(const SourceRegionIR &source, const RegionViews &indexed, const NativeRegionBundle &bundle)
+void VerifyBundle(const SourceRegionIR &source, const RegionViews &indexed, const NativeRegionBundle &bundle,
+	const NativeRegionBindings *bindings, bool decode_bodies = true)
 {
 	const auto byte_count = BundleOffset(bundle.bytes);
 	Require(bundle.spans.size() == indexed.size(),
@@ -702,20 +765,69 @@ void VerifyBundle(const SourceRegionIR &source, const RegionViews &indexed, cons
 	span = bundle.spans.begin();
 	for (const auto &item : indexed) {
 		const auto &view = *item.second;
-		const auto routes = RegionRoutes(source, indexed, view);
-		const auto schedule = CheckedSchedule(*view.entry, *view.arms, *view.network);
-		const auto slots = CheckFramePlacement(*view.network, schedule);
-		NativeBooleanFragment body;
-		body.input_bits = span->input_bits;
-		body.output_bits = span->output_bits;
-		body.frame_bytes = span->scratch_bytes;
-		const auto begin = bundle.bytes.begin() + span->offset;
-		body.bytes.assign(begin, begin + span->body_bytes);
-		body.bytes.push_back(0xc3);
-		std::vector<NativeBooleanInstruction> decoded;
-		CheckNativeSchedule(*view.network, schedule, slots, body, decoded);
+		const auto routes = RegionRoutes(source, indexed, view, bindings);
+		if (decode_bodies) {
+			const auto schedule = CheckedSchedule(*view.entry, *view.arms, *view.network);
+			const auto slots = CheckFramePlacement(*view.network, schedule);
+			NativeBooleanFragment body;
+			body.input_bits = span->input_bits;
+			body.output_bits = span->output_bits;
+			body.frame_bytes = span->scratch_bytes;
+			const auto begin = bundle.bytes.begin() + span->offset;
+			body.bytes.assign(begin, begin + span->body_bytes);
+			body.bytes.push_back(0xc3);
+			std::vector<NativeBooleanInstruction> decoded;
+			CheckNativeSchedule(*view.network, schedule, slots, body, decoded);
+		}
 		VerifyRegionTail(bundle, *span, offsets, routes);
 		++span;
+	}
+}
+
+void CandidateViews(const SourceRegionIR &source, const NativeRegionBindings &bindings,
+	std::vector<std::vector<TransitionArmPlan>> &arms, std::vector<NativeRegionTransitionView> &views)
+{
+	Require(bindings.candidate && !source.entries.empty(), "native-region-entry", "An accepted native region requires its source candidate and real ingress");
+	const RegionCandidate &candidate = *bindings.candidate;
+	std::map<LayoutId, const RegionTransition *> by_entry;
+	for (const RegionTransition &transition : candidate.transitions) {
+		Require(by_entry.emplace(transition.entry, &transition).second, "native-region-entry", "A candidate has repeated entry layouts");
+	}
+	std::set<LayoutId> handoffs;
+	for (const NativeRegionHandoff &handoff : bindings.return_handoffs) {
+		Require(handoff.layout.valid() && handoffs.insert(handoff.layout).second && !by_entry.count(handoff.layout),
+			"native-region-handoff", "A return handoff has an invalid or multiply bound layout");
+	}
+	std::vector<LayoutId> pending;
+	for (const SourceEntry &entry : source.entries) {
+		Require(entry.edge.index < source.edges.size(), "native-region-entry", "An ingress has no source edge");
+		const SourceEdge &edge = source.edges[entry.edge.index];
+		Require(edge.role == SourceEdgeRole::Entry && edge.to.position == 0 && edge.to.block.index < source.blocks.size(),
+			"native-region-entry", "The original ingress is missing a source entry cut");
+		pending.push_back(LayoutId(edge.to.block.index * 4));
+	}
+	std::set<LayoutId> visited;
+	arms.reserve(by_entry.size());
+	views.reserve(by_entry.size());
+	while (!pending.empty()) {
+		const LayoutId id = pending.back();
+		pending.pop_back();
+		if (!visited.insert(id).second)
+			continue;
+		auto known = by_entry.find(id);
+		Require(known != by_entry.end(), "native-region-entry", "A reachable source layout has no native transition");
+		const RegionTransition &transition = *known->second;
+		arms.emplace_back();
+		const EncodingPlan *entry = FindCandidateLayout(candidate, id);
+		Require(entry && !transition.arms.empty() && ResolveTransitionArms(candidate, transition, arms.back()),
+			"native-region-entry", "A reachable transition has an unresolved source or target layout");
+		views.push_back({entry, &arms.back(), &transition.network, &transition.arms.front().witness.preceding_edges, &transition});
+		for (const OwnedTransitionArm &arm : transition.arms) {
+			Require(arm.witness.edge.index < source.edges.size(), "native-region-edge", "An arm has no original source edge");
+			const auto &target = source.edges[arm.witness.edge.index].to;
+			if (target.block.valid() && !handoffs.count(arm.target))
+				pending.push_back(arm.target);
+		}
 	}
 }
 
@@ -723,14 +835,22 @@ void VerifyBundle(const SourceRegionIR &source, const RegionViews &indexed, cons
 
 bool EmitNativeBooleanFragment(const BooleanNetwork &network, NativeBooleanFragment &fragment, ProjectError &error)
 {
+	return EmitNativeBooleanFragment(network, 0, fragment, error);
+}
+
+bool EmitNativeBooleanFragment(const BooleanNetwork &network, uint32_t auxiliary_bits,
+	NativeBooleanFragment &fragment, ProjectError &error)
+{
 	try {
 		VerifyInput(network);
+		Require(auxiliary_bits <= network.input_bits, "native-boolean-input", "The auxiliary Win64 input is wider than the Boolean network");
 		NativeBooleanFragment generated;
 		generated.input_bits = network.input_bits;
+		generated.auxiliary_bits = auxiliary_bits;
 		generated.output_bits = static_cast<uint32_t>(network.outputs.size());
 		Emit(network, generated);
 		std::vector<NativeBooleanInstruction> native;
-		VerifyBytes(network, generated, native);
+		VerifyBytes(network, generated, native, no_slot, auxiliary_bits);
 		fragment = std::move(generated);
 		return true;
 	} catch (const NativeError &failure) {
@@ -743,10 +863,16 @@ bool EmitNativeBooleanFragment(const BooleanNetwork &network, NativeBooleanFragm
 bool VerifyNativeBooleanFragment(const BooleanNetwork &network, const NativeBooleanFragment &fragment,
 	std::vector<NativeBooleanInstruction> &instructions, ProjectError &error)
 {
+	return VerifyNativeBooleanFragment(network, 0, fragment, instructions, error);
+}
+
+bool VerifyNativeBooleanFragment(const BooleanNetwork &network, uint32_t auxiliary_bits, const NativeBooleanFragment &fragment,
+	std::vector<NativeBooleanInstruction> &instructions, ProjectError &error)
+{
 	try {
 		VerifyInput(network);
 		std::vector<NativeBooleanInstruction> decoded;
-		VerifyBytes(network, fragment, decoded);
+		VerifyBytes(network, fragment, decoded, no_slot, auxiliary_bits);
 		instructions = std::move(decoded);
 		return true;
 	} catch (const NativeError &failure) {
@@ -797,7 +923,7 @@ bool VerifyNativeTransitionNetwork(const EncodingPlan &entry, const std::vector<
 }
 
 bool EmitNativeRegionBundle(const SourceRegionIR &source, const std::vector<NativeRegionTransitionView> &transitions,
-	NativeRegionBundle &bundle, ProjectError &error)
+	NativeRegionBundle &bundle, ProjectError &error, const NativeRegionBindings *bindings)
 {
 	try {
 		const auto indexed = IndexRegionViews(transitions);
@@ -806,7 +932,7 @@ bool EmitNativeRegionBundle(const SourceRegionIR &source, const std::vector<Nati
 		std::vector<RegionFixup> fixups;
 		for (const auto &item : indexed) {
 			const auto &view = *item.second;
-			const auto routes = RegionRoutes(source, indexed, view);
+			const auto routes = RegionRoutes(source, indexed, view, bindings);
 			const auto schedule = CheckedSchedule(*view.entry, *view.arms, *view.network);
 			const auto slots = CheckFramePlacement(*view.network, schedule);
 			NativeBooleanFragment leaf;
@@ -814,6 +940,8 @@ bool EmitNativeRegionBundle(const SourceRegionIR &source, const std::vector<Nati
 			leaf.output_bits = static_cast<uint32_t>(view.network->published_bits.size());
 			leaf.frame_bytes = schedule.peak_slots;
 			EmitTransition(*view.network, schedule, slots, leaf);
+			std::vector<NativeBooleanInstruction> decoded;
+			CheckNativeSchedule(*view.network, schedule, slots, leaf, decoded);
 			NativeRegionSpan span;
 			span.entry = item.first;
 			span.offset = AlignBundleOffset(BundleOffset(generated.bytes));
@@ -836,7 +964,8 @@ bool EmitNativeRegionBundle(const SourceRegionIR &source, const std::vector<Nati
 			generated.scratch_bytes = std::max(generated.scratch_bytes, span.scratch_bytes);
 		}
 		PatchRegionBranches(generated, offsets, fixups);
-		VerifyBundle(source, indexed, generated);
+		// The verified leaf bytes were copied directly. Linking patches only the routing tails.
+		VerifyBundle(source, indexed, generated, bindings, false);
 		bundle = std::move(generated);
 		return true;
 	} catch (const NativeError &failure) {
@@ -847,16 +976,42 @@ bool EmitNativeRegionBundle(const SourceRegionIR &source, const std::vector<Nati
 }
 
 bool VerifyNativeRegionBundle(const SourceRegionIR &source, const std::vector<NativeRegionTransitionView> &transitions,
-	const NativeRegionBundle &bundle, ProjectError &error)
+	const NativeRegionBundle &bundle, ProjectError &error, const NativeRegionBindings *bindings)
 {
 	try {
 		const auto indexed = IndexRegionViews(transitions);
-		VerifyBundle(source, indexed, bundle);
+		VerifyBundle(source, indexed, bundle, bindings);
 		return true;
 	} catch (const NativeError &failure) {
 		return project_xml::Fail(error, SourceLocation(), failure.reason, failure.what());
 	} catch (const std::exception &) {
 		return project_xml::Fail(error, SourceLocation(), "native-region-decode", "Could not independently decode the trial region bundle");
+	}
+}
+
+bool EmitCandidateNativeRegion(const SourceRegionIR &source, const NativeRegionBindings &bindings,
+	NativeRegionBundle &bundle, ProjectError &error)
+{
+	try {
+		std::vector<std::vector<TransitionArmPlan>> arms;
+		std::vector<NativeRegionTransitionView> views;
+		CandidateViews(source, bindings, arms, views);
+		return EmitNativeRegionBundle(source, views, bundle, error, &bindings);
+	} catch (const NativeError &failure) {
+		return project_xml::Fail(error, SourceLocation(), failure.reason, failure.what(), source.region_id);
+	}
+}
+
+bool VerifyCandidateNativeRegion(const SourceRegionIR &source, const NativeRegionBindings &bindings,
+	const NativeRegionBundle &bundle, ProjectError &error)
+{
+	try {
+		std::vector<std::vector<TransitionArmPlan>> arms;
+		std::vector<NativeRegionTransitionView> views;
+		CandidateViews(source, bindings, arms, views);
+		return VerifyNativeRegionBundle(source, views, bundle, error, &bindings);
+	} catch (const NativeError &failure) {
+		return project_xml::Fail(error, SourceLocation(), failure.reason, failure.what(), source.region_id);
 	}
 }
 
