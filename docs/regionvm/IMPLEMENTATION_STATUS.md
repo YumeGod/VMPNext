@@ -313,6 +313,8 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 关闭优化的普通 C 调用方现在可以把回调指针存入栈槽，再由跨 DLL 包装函数经栈间接调用。前端按源指令顺序追踪槽中每个字节的来源，回放在同一份栈内存执行这些读写。主仓 Debug 工具从公开入口 `0x1020` 处理 7、−9、23，与直接加载原 DLL 同得 28、−4、60。三次均在包装函数的 `0x1026` 调用回调，从 `0x102a` 继续。源分析报告、输入和工具散列见 `tmp/regionvm/ordinary-win64-debug-semantics-01/callback-main.json`，该工程的成品回调执行仍待验收。
 
+具有固定原型的同步回调可以混合传递整数、`float` 和 `double`。源回放从实际调用点按参数位置取值，以 XMM0 传回浮点值。两个 MSVC `/Od` 工程分别从同一组混合参数中返回单精度或双精度数。主仓 Debug 的六次公开返回与直接调用各自原 DLL 逐位相同，包括两种宽度的负零及保有原位模式的 NaN。三项回调参数的宽度、顺序及有效位均已直接核对。项目分析状态为 `analyzed`。执行命令、两个模块的散列及原始轨迹见 `tmp/regionvm/win64-call-development-02/mixed-main-float.json`、`mixed-main-double.json` 和同目录的两个 `.stdout` 文件。
+
 固定栈帧上的一类 C `__finally` 已能在源回放中执行。对原 DLL 的 `NeedsCleanup`，输入 4 走正常路径，只在 `0x10c7` 执行一次清理，原生与源回放均返回 64。输入 0 先除零，再在 `0x11dd` 执行一次清理，进入外层 catch，两者均返回 144。主仓 Debug 返回值和带原指令地址的轨迹见 `tmp/regionvm/local-c-finally-source-dev-01/`。
 
 对调用 `AbnormalTermination()` 的原 DLL，源回放按 Win64 的 CL 参数执行清理函数原有的分支。除数为 4 时，正常路径在 `0x10a8` 写一次 37 并返回 58。除数为 0 时，异常清理在 `0x1118` 暂存 CL，经 `0x111b` 读回，在 `0x1123` 写一次 19，随后进入 `0x10b2` 的 catch 并返回 119。两项均与原 DLL 相同。该用例覆盖同一固定栈帧内的有界读写和向前分支。复现命令与输入位于 `tmp/regionvm/ordinary-win64-debug-semantics-01/finally-main.json`。

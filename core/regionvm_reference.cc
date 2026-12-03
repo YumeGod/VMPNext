@@ -248,11 +248,15 @@ void CheckMemoryFault(const SourceEffectRequest &request, const SourceEffectRepl
 			"The reported fault byte is outside the source memory access", invalid);
 }
 
+constexpr std::array<unsigned, 4> win64_integer_arguments{{1, 2, 8, 9}};
+constexpr std::array<unsigned, 8> win64_nonvolatile_gprs{{3, 5, 6, 7, 12, 13, 14, 15}};
+
 SourceExecutionInput SourceCallInput(const SourceExecutionInput &parent, uint64_t image_base, uint32_t entry,
-	uint64_t stack, const std::vector<SourceRuntimeBits> &arguments)
+	const Win64CallShape &shape, const SourceEffectRequest &request)
 {
-	const unsigned registers[] = {1, 2, 8, 9};
-	Require(arguments.size() <= sizeof(registers) / sizeof(registers[0]), "Too many scalar arguments for a source callback");
+	Require(request.caller_state && !shape.variadic && !shape.return_buffer_bytes && shape.arguments.size() == request.arguments.size() &&
+		shape.arguments.size() <= win64_integer_arguments.size(),
+		"A synchronous source entry needs its fixed scalar ABI and call state", SourceExecutionStatus::Unmodeled);
 	SourceExecutionInput input;
 	input.entry_rva = entry;
 	input.image_base = image_base;
@@ -265,14 +269,27 @@ SourceExecutionInput SourceCallInput(const SourceExecutionInput &parent, uint64_
 		flag = {1, 0, 0};
 	input.state.rflags_rest = {64, 0, 0};
 	input.state.flags[static_cast<size_t>(SourceFlag::Direction)] = {1, 0, 1};
-	input.state.registers[4] = {64, stack, UINT64_MAX};
-	for (size_t index = 0; index < arguments.size(); ++index)
-		input.state.registers[registers[index]] = {64, arguments[index].value, arguments[index].defined_mask};
+	input.state.registers[4] = {64, request.callee_stack, UINT64_MAX};
+	for (unsigned reg : win64_nonvolatile_gprs)
+		input.state.registers[reg] = request.caller_state->registers[reg];
+	for (size_t reg = 6; reg < input.state.xmm.size(); ++reg)
+		input.state.xmm[reg] = request.caller_state->xmm[reg];
+	for (size_t index = 0; index < shape.arguments.size(); ++index) {
+		const auto &slot = shape.arguments[index];
+		const auto &argument = request.arguments[index];
+		const bool xmm = slot.location == Win64ArgumentLocation::VectorRegister;
+		Require(slot.register_index < win64_integer_arguments.size() && slot.width == argument.bits &&
+			(xmm ? slot.width == ScalarXmmWidth(slot.type) : slot.location == Win64ArgumentLocation::IntegerRegister),
+			"A synchronous source argument has no matching Win64 register port", SourceExecutionStatus::Unmodeled);
+		auto &destination = xmm ? input.state.xmm[slot.register_index].low : input.state.registers[win64_integer_arguments[slot.register_index]];
+		const auto mask = WidthMask(slot.width);
+		destination = {64, argument.value & mask, argument.defined_mask & mask};
+	}
 	return input;
 }
 
 SourceRuntimeBits ScalarCallbackResult(const SourceExecutionInput &entry, const SourceExecutionResult &result,
-	uint16_t width, uint64_t destination)
+	const Win64CallShape &shape, uint64_t destination)
 {
 	Require(result.status != SourceExecutionStatus::Fault, "A synchronous callback fault needs modeled cross-frame propagation",
 		SourceExecutionStatus::Unmodeled);
@@ -284,16 +301,23 @@ SourceRuntimeBits ScalarCallbackResult(const SourceExecutionInput &entry, const 
 	Require(rsp.bits == 64 && rsp.defined_mask == UINT64_MAX &&
 		rsp.value == CheckedAddress(entry.state.registers[4].value, 8, "Callback stack return overflows") && df.defined_mask == 1 && !df.value,
 		"The synchronous callee returned with a different Win64 stack or direction state", SourceExecutionStatus::Unmodeled);
-	for (unsigned reg : {3u, 5u, 6u, 7u, 12u, 13u, 14u, 15u}) {
-		const auto &before = entry.state.registers[reg];
-		const auto &after = result.state.registers[reg];
-		Require(after.defined_mask == before.defined_mask && !((after.value ^ before.value) & before.defined_mask),
+	const auto preserved = [](const SourceRuntimeBits &before, const SourceRuntimeBits &after) {
+		return after.bits == before.bits && after.defined_mask == before.defined_mask && !((after.value ^ before.value) & before.defined_mask);
+	};
+	for (unsigned reg : win64_nonvolatile_gprs) {
+		Require(preserved(entry.state.registers[reg], result.state.registers[reg]),
 			"The synchronous callee changed its nonvolatile Win64 register state", SourceExecutionStatus::Unmodeled);
 	}
-	const auto &returned = result.state.registers[0];
-	const auto mask = WidthMask(width);
+	for (size_t reg = 6; reg < entry.state.xmm.size(); ++reg) {
+		const auto &before = entry.state.xmm[reg];
+		const auto &after = result.state.xmm[reg];
+		Require(preserved(before.low, after.low) && preserved(before.high, after.high),
+			"The synchronous callee changed its nonvolatile Win64 XMM state", SourceExecutionStatus::Unmodeled);
+	}
+	const auto &returned = ScalarXmmWidth(shape.returns) ? result.state.xmm[0].low : result.state.registers[0];
+	const auto mask = WidthMask(shape.return_width);
 	Require((returned.defined_mask & mask) == mask, "The synchronous callee returned undefined bits", SourceExecutionStatus::UndefinedObservation);
-	return {width, returned.value & mask, mask};
+	return {shape.return_width, returned.value & mask, mask};
 }
 
 class SynchronousStackEnvironment : public SourceEnvironment {
@@ -318,9 +342,9 @@ private:
 class SynchronousWrapperEnvironment : public SynchronousStackEnvironment {
 public:
 	SynchronousWrapperEnvironment(SourceEnvironment &parent, const SourceExecutionInput &input,
-		const VerifiedInterfaceContract &proof, uint16_t width, uint64_t stack, uint64_t inner_return,
+		const VerifiedInterfaceContract &proof, const Win64CallShape &shape, uint64_t stack, uint64_t inner_return,
 		SourceCallbackTrace &trace)
-		: SynchronousStackEnvironment(parent, proof.synchronous_callee, stack), input_(input), proof_(proof), width_(width),
+		: SynchronousStackEnvironment(parent, proof.synchronous_callee, stack), input_(input), proof_(proof), shape_(shape),
 		inner_return_(inner_return), trace_(trace) {}
 	SourceEffectReply Perform(const SourceEffectRequest &request) override
 	{
@@ -337,7 +361,7 @@ public:
 		Require(!trace_.entry_rva && request.effect->id.index == known.effect && request.callee_stack == child_stack &&
 			request.has_address && request.address == CheckedAddress(input_.image_base, proof_.callback_rva, "Callback address overflows"),
 			"The wrapper call differs from the proved synchronous callback", SourceExecutionStatus::Unmodeled);
-		const auto child = SourceCallInput(input_, input_.image_base, proof_.callback_rva, child_stack, request.arguments);
+		const auto child = SourceCallInput(input_, input_.image_base, proof_.callback_rva, shape_, request);
 		SynchronousStackEnvironment child_environment(parent_, proof_.synchronous_body, child_stack);
 		trace_.body = std::make_shared<SourceExecutionResult>(ExecuteSourceRegion(*proof_.synchronous_body.source, child, child_environment));
 		trace_.entry_rva = proof_.callback_rva;
@@ -345,7 +369,7 @@ public:
 		trace_.callee_continuation_rva = known.continuation_rva;
 		trace_.entry_stack = child_stack;
 		trace_.arguments = request.arguments;
-		trace_.result = ScalarCallbackResult(child, *trace_.body, width_, inner_return_);
+		trace_.result = ScalarCallbackResult(child, *trace_.body, shape_, inner_return_);
 		SourceEffectReply reply;
 		reply.outcome = SourceOutcome::Normal;
 		reply.results.push_back(trace_.result);
@@ -354,14 +378,14 @@ public:
 private:
 	const SourceExecutionInput &input_;
 	const VerifiedInterfaceContract &proof_;
-	uint16_t width_;
+	const Win64CallShape &shape_;
 	uint64_t inner_return_;
 	SourceCallbackTrace &trace_;
 };
 
 SourceEffectReply ReplaySynchronousWrapper(const SourceEffectRequest &request, const InterfaceBindingPlan &original_bindings,
 	const SourceRegionIR &region, const SourceExecutionInput &input, SourceEnvironment &environment, uint64_t continuation,
-	uint16_t return_width, SourceCallbackTrace &trace)
+	const Win64CallShape &shape, SourceCallbackTrace &trace)
 {
 	const auto &proof = *request.reviewed_call;
 	const auto &known = proof.synchronous_callee;
@@ -405,16 +429,16 @@ SourceEffectReply ReplaySynchronousWrapper(const SourceEffectRequest &request, c
 	frame.entry_rva = proof.callee_rva;
 	frame.stack_offset = known.stack_offset;
 	std::vector<Win64CallFrame> frames{frame};
-	auto wrapper = SourceCallInput(input, callee_base, proof.callee_rva, request.callee_stack, request.arguments);
+	auto wrapper = SourceCallInput(input, callee_base, proof.callee_rva, shape, request);
 	wrapper.call_bindings = &bindings;
 	wrapper.verified_calls = &contracts;
 	wrapper.call_frames = &frames;
-	SynchronousWrapperEnvironment child_environment(environment, input, proof, callback->shape.return_width,
+	SynchronousWrapperEnvironment child_environment(environment, input, proof, callback->shape,
 		request.callee_stack, inner_return, trace);
 	trace.wrapper = std::make_shared<SourceExecutionResult>(ExecuteSourceRegion(*known.source, wrapper, child_environment));
 	SourceEffectReply reply;
 	reply.outcome = SourceOutcome::Normal;
-	reply.results.push_back(ScalarCallbackResult(wrapper, *trace.wrapper, return_width, continuation));
+	reply.results.push_back(ScalarCallbackResult(wrapper, *trace.wrapper, shape, continuation));
 	Require(trace.entry_rva == proof.callback_rva, "The original wrapper returned without calling the synchronous callback",
 		SourceExecutionStatus::Unmodeled);
 	return reply;
@@ -492,6 +516,7 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 	SourceEffectRequest request;
 	request.effect = &effect;
 	request.reviewed_call = &*proof;
+	request.caller_state = &caller;
 	request.caller_stack = caller_sp.value;
 	request.callee_stack = caller_sp.value - 8;
 	request.permits_fault = true;
@@ -512,7 +537,6 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 		request.has_address = true;
 		request.address = address.value;
 	}
-	const unsigned integer_registers[] = {1, 2, 8, 9};
 	size_t synchronous_callbacks = 0;
 	for (const auto &argument : target->shape.arguments) {
 		const bool xmm = argument.location == Win64ArgumentLocation::VectorRegister;
@@ -541,13 +565,13 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 			Require(argument.register_index < 4, "An argument selects an invalid Win64 register");
 			Require(!xmm || (region_.tracks_xmm && argument.width == ScalarXmmWidth(argument.type)),
 				"The reviewed scalar floating-point argument needs an unavailable source port", unmodeled);
-			const auto &raw = xmm ? caller.xmm[argument.register_index].low : caller.registers[integer_registers[argument.register_index]];
+			const auto &raw = xmm ? caller.xmm[argument.register_index].low : caller.registers[win64_integer_arguments[argument.register_index]];
 			bits = {argument.width, raw.value & WidthMask(argument.width), raw.defined_mask & WidthMask(argument.width)};
 		}
 		Require(bits.defined_mask == WidthMask(argument.width), "A reviewed call observes undefined argument bits",
 			SourceExecutionStatus::UndefinedObservation);
 		if (mirrored) {
-			const auto &copy = caller.registers[integer_registers[argument.register_index]];
+			const auto &copy = caller.registers[win64_integer_arguments[argument.register_index]];
 			Require(copy.bits == 64 && copy.defined_mask == WidthMask(64),
 				"A variadic call observes undefined integer-register copy bits", SourceExecutionStatus::UndefinedObservation);
 			Require(copy.value == bits.value, "The variadic integer-register copy differs from its original XMM argument", unmodeled);
@@ -580,7 +604,7 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 	SourceEffectReply reply;
 	try {
 		reply = proof->synchronous_callee.source ? ReplaySynchronousWrapper(request, *input_.call_bindings,
-			region_, input_, environment_, continuation, target->shape.return_width, callback_trace) : environment_.Perform(request);
+			region_, input_, environment_, continuation, target->shape, callback_trace) : environment_.Perform(request);
 	} catch (const ExecutionError &) {
 		if (callback_trace.wrapper || callback_trace.body) {
 			SourceTraceEffect attempted;

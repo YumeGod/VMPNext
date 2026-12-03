@@ -183,7 +183,9 @@
         "tmp/regionvm/win64-callback-source-dev-01/strict-result.json",
         "tmp/regionvm/win64-callback-source-dev-01/reference-main.log",
         "tmp/regionvm/win64-callback-source-dev-01/cli/trace.json",
-        "tmp/regionvm/ordinary-win64-debug-semantics-01/callback-main.json"
+        "tmp/regionvm/ordinary-win64-debug-semantics-01/callback-main.json",
+        "tmp/regionvm/win64-call-development-02/mixed-main-float.json",
+        "tmp/regionvm/win64-call-development-02/mixed-main-double.json"
       ],
       "product_evidence": []
     },

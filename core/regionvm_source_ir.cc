@@ -935,8 +935,8 @@ void LiftBuilder::BeginBlocks()
 		if (cleanup != ownership_.local_cleanups.end())
 			region_.local_cleanups.emplace(*cleanup);
 		const auto &instruction = source_.instructions.at(owned.first);
-		if (mode_ == SourceLiftMode::ScalarXmm &&
-			(instruction.opcode == cmMovss || instruction.opcode == cmMovsd || IsLowXmmQwordToGpr(instruction)))
+		if (mode_ == SourceLiftMode::SynchronousCallback || (mode_ == SourceLiftMode::ScalarXmm &&
+			(instruction.opcode == cmMovss || instruction.opcode == cmMovsd || IsLowXmmQwordToGpr(instruction))))
 			region_.tracks_xmm = true;
 		const bool repeat = IsRepeatedMove(instruction);
 		region_.blocks.push_back(std::move(block));

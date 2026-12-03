@@ -68,6 +68,8 @@ struct SourceMemoryFault {
 struct SourceEffectRequest {
 	const SourceEffect *effect = nullptr;
 	const VerifiedInterfaceContract *reviewed_call = nullptr;
+	// The reviewed call's pre-state is borrowed only for the duration of the call request.
+	const SourceMachineState *caller_state = nullptr;
 	uint64_t input_token = 0;
 	bool has_address = false;
 	uint64_t address = 0;

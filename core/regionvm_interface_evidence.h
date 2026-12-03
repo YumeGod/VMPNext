@@ -69,7 +69,7 @@ struct InterfaceEvidenceMatch {
 	std::vector<InterfaceArtifactDigest> fixture_references;
 };
 
-SynchronousBodyEvidence InspectScalarCallbackEntry(const SourceAnalysis &source, uint32_t entry_rva);
+SynchronousBodyEvidence InspectScalarCallbackEntry(const SourceAnalysis &source, uint32_t entry_rva, InterfaceType returns);
 
 bool MatchInterfaceEvidence(const ProjectConfig &project, const std::string &project_directory,
 	const SourceAnalysis &source, const InterfaceBindingPlan &bindings, const std::vector<Win64CallFrame> &frames,
