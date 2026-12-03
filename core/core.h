@@ -475,6 +475,8 @@ public:
 	bool SaveAs(const std::string &file_name);
 	void Close();
 	bool Compile();
+	// Analyze the original RegionVM project, retaining source evidence without publishing an image.
+	bool AnalyzeRegionVMSource();
 	const regionvm::BuildResult &regionvm_result() const;
 	void SetRegionVMReportRoot(const std::string &path);
 	bool WriteRegionVMReport();
@@ -524,7 +526,8 @@ public:
 private:
 	friend class Script;
 	friend class regionvm::StagedOutputView;
-	bool CompileProject();
+	bool RunRegionVMOperation(bool source_only);
+	bool CompileProject(bool source_only = false);
 	HANDLE BeginCompileTransaction();
 	void EndCompileTransaction(HANDLE locked_file, bool commit);
 	bool CompileRegionVM(CompileOptions &options);

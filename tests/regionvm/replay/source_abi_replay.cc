@@ -442,15 +442,15 @@ int RunAbiReplay(int argc, char **argv)
 	core.SetRegionVMReportRoot(argv[3]);
 	if (!core.Open(argv[2]))
 		return 3;
+	bool analyzed;
 	try {
-		if (core.Compile())
-			return 3;
+		analyzed = core.AnalyzeRegionVMSource();
 	} catch (const std::exception &failure) {
 		std::cerr << core.regionvm_result().stage << ' ' << core.regionvm_result().reason << ": " << failure.what() << '\n';
 		return 3;
 	}
 	const auto &build = core.regionvm_result();
-	if (!build.interface_contracts_verified || !build.verified_contracts || !build.source_regions ||
+	if (!analyzed || !build.interface_contracts_verified || !build.verified_contracts || !build.source_regions ||
 		build.source_regions->size() != 1 || !build.call_frames || !build.interface_bindings) {
 		std::cerr << build.stage << ' ' << build.reason << ' ' << build.diagnostic_selector << '\n';
 		return 3;
@@ -482,6 +482,10 @@ int RunAbiReplay(int argc, char **argv)
 	}
 	if (mode != "borrow" && mode != "caller" && mode != "fault" && mode != "unreviewed")
 		return 2;
+	if (build.call_frames->empty()) {
+		std::cerr << "Reviewed replay mode " << mode << " requires a Win64 call frame\n";
+		return 3;
+	}
 	while (std::cin >> std::hex >> supplied) {
 		try {
 			const auto &region = build.source_regions->front();

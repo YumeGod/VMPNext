@@ -36,13 +36,15 @@ private:
 
 struct BuildContext {
 	BuildContext(const ProjectConfig &project_config, const SelectionPlan &plan, const std::string &directory,
-		BuildSeed &reported_seed)
-		: project(project_config), selection(plan), project_directory(directory), build_seed(reported_seed) {}
+		BuildSeed &reported_seed, bool analyze_source_only = false)
+		: project(project_config), selection(plan), project_directory(directory), build_seed(reported_seed),
+		  source_only(analyze_source_only) {}
 
 	const ProjectConfig &project;
 	const SelectionPlan &selection;
 	const std::string project_directory;
 	BuildSeed &build_seed;
+	const bool source_only;
 	std::vector<EffectiveMemberSelection> frozen_members;
 	IArchitecture *source_architecture = nullptr;
 	StagedOutputView *staged_view = nullptr;
@@ -74,6 +76,7 @@ struct BuildContext {
 };
 
 bool RunProjectScript(IArchitecture &input, Script &script, BuildContext &build);
+bool AnalyzeRegionVMArchitecture(IArchitecture &architecture, const CompileOptions &options, BuildContext &build);
 bool CompileRegionVMArchitecture(IArchitecture &architecture, CompileOptions &options, BuildContext &build);
 
 #ifdef _WIN32

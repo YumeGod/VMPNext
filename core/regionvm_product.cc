@@ -523,7 +523,7 @@ bool RunProjectScript(IArchitecture &input, Script &script, BuildContext &build)
 	return ReconcileSelections(input, build.selection, before, effective, build.error);
 }
 
-bool CompileRegionVMArchitecture(IArchitecture &architecture, CompileOptions &options, BuildContext &build)
+bool AnalyzeRegionVMArchitecture(IArchitecture &architecture, const CompileOptions &options, BuildContext &build)
 {
 	Script *script = options.script;
 	build.effective_flags = options.flags;
@@ -592,6 +592,15 @@ bool CompileRegionVMArchitecture(IArchitecture &architecture, CompileOptions &op
 			return project_xml::Fail(build.error, SourceLocation(), result.reason, result.detail, selector);
 		}
 	}
+	return true;
+}
+
+bool CompileRegionVMArchitecture(IArchitecture &architecture, CompileOptions &options, BuildContext &build)
+{
+	if (!AnalyzeRegionVMArchitecture(architecture, options, build))
+		return false;
+	if (build.source_only)
+		return true;
 
 	for (const SourceRegionIR &region : *build.source_regions) {
 		if (region.tracks_xmm) {

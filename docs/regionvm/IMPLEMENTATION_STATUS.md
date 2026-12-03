@@ -283,6 +283,8 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 ## 源程序归属的工程验证
 
+原工程的 ABI 回放现通过 `Core::AnalyzeRegionVMSource()` 读取同一套选区、原指令及调用合同。无脚本项目允许正式目标目录不存在；启用 Lua 的项目仍在隔离的暂存文件上执行冻结前钩子。分析在源结构核对后返回 `analyzed`。主仓 Debug 实测一个原 C 工程的三个字段与原生一致，回放与原生均返回 75。另一个工程从真实 Lua 钩子修改冻结配置，得到 `frozen-regionvm-config`，原目标保全。无外调的工程完成源分析后，要求调用帧的回放模式给出缺帧诊断。三例均未开始候选生成。普通严格编译复跑仍报 `backend-not-ready`，无发布回执。构建、输入和结果在 `tmp/regionvm/original-source-inspection-dev-01/`。
+
 源参考现在分别记录访存起点和环境报告的故障字节。主仓 Debug 回放原始 `M3RepMove` DLL 时，模拟权限在读区的 `0x6002` 和写区的 `0x5002` 首次拒绝访问，两次回放均报告了该字节。复制长度为零时没有故障。三个定向核心用例覆盖了操作数内部字节、访问方向和无效环境应答。输入、回放输出和构建耗时见 `tmp/regionvm/source-memory-fault-detail-dev-01/`。本记录对应源参考模型。
 
 源结构校验器现在按寄存器、标志、XMM 半部和效果令牌核对每条入边传入的值。此前两个同宽寄存器互换仍可能通过结构检查。现在入口、普通分支、重复指令回边和外调续点上的同宽错接均会指出目标 RVA、入边和错接端口。打乱 phi 记录的存放顺序仍可通过。主仓 Debug 的真实变参 DLL 完成了 8 个基本块、17 条边、5 个效果的结构检查，原有未证明的外调效果仍记录为 `unresolved-boundary`。见 `tmp/regionvm/win64-scalar-source-dev-01/phi-ports-ordinary-call/structure.json` 和 `phi-ports.xml`。

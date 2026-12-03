@@ -1893,7 +1893,25 @@ bool Core::Compile()
 {
 	if (regionvm_config_->backend == regionvm::Backend::Legacy)
 		return CompileProject();
+	return RunRegionVMOperation(false);
+}
 
+bool Core::AnalyzeRegionVMSource()
+{
+	if (regionvm_config_->backend != regionvm::Backend::RegionVM) {
+		*regionvm_result_ = regionvm::BuildResult();
+		regionvm_report_attempted_ = false;
+		regionvm_result_->stage = "input";
+		regionvm_result_->status = "error";
+		regionvm_result_->reason = "not-regionvm-project";
+		regionvm_result_->detail = "Source analysis requires a RegionVM project";
+		return false;
+	}
+	return RunRegionVMOperation(true);
+}
+
+bool Core::RunRegionVMOperation(bool source_only)
+{
 	regionvm::BuildResult &report = *regionvm_result_;
 	report.status.clear();
 	report.reason.clear();
@@ -1946,11 +1964,17 @@ bool Core::Compile()
 			return false;
 		}
 #endif
-		const bool compiled = CompileProject();
-		if (!compiled && report.reason.empty())
-			SetRegionVMFailure("regionvm-build-failed", "Compilation did not produce a validated image");
+		const bool completed = CompileProject(source_only);
+		if (completed && source_only)
+			report.status = "analyzed";
+		if (!completed && report.reason.empty()) {
+			if (source_only)
+				SetRegionVMFailure("regionvm-source-analysis-failed", "Original source analysis did not complete");
+			else
+				SetRegionVMFailure("regionvm-build-failed", "Compilation did not produce a validated image");
+		}
 		const bool report_written = WriteRegionVMReport();
-		return compiled && report_written;
+		return completed && report_written;
 	} catch (const std::runtime_error &error) {
 		const std::string detail = error.what();
 		if (report.reason.empty()) {
@@ -1958,6 +1982,8 @@ bool Core::Compile()
 				SetRegionVMFailure("frozen-regionvm-config", "A build hook tried to change frozen project settings");
 			else if (report.stage == "project-script" || report.stage == "before-compilation" || report.stage == "after-compilation")
 				SetRegionVMFailure("regionvm-script-error", "A RegionVM script or build hook failed");
+			else if (source_only)
+				SetRegionVMFailure("regionvm-source-analysis-failed", "Original source analysis was interrupted");
 			else
 				SetRegionVMFailure("regionvm-build-failed", "RegionVM compilation was interrupted");
 		}
@@ -1992,7 +2018,7 @@ static bool HashRegionVMConfiguration(const regionvm::ProjectConfig &config, con
 }
 #endif
 
-bool Core::CompileProject()
+bool Core::CompileProject(bool source_only)
 {
 	const bool is_regionvm = regionvm_config_->backend == regionvm::Backend::RegionVM;
 	if (is_regionvm && regionvm_selection_->members.empty()) {
@@ -2021,7 +2047,7 @@ bool Core::CompileProject()
 	output_file_ = NULL;
 	output_architecture_ = NULL;
 	regionvm::BuildContext regionvm_build(*regionvm_config_, *regionvm_selection_, os::ExtractFilePath(project_file_name_.c_str()),
-		regionvm_result_->build_seed);
+		regionvm_result_->build_seed, source_only);
 	if (is_regionvm) {
 		if (!input_file_ || input_file_->count() != 1) {
 			Notify(mtError, NULL, "[unsupported-regionvm-input] RegionVM requires a native user-mode AMD64 PE32+ input");
@@ -2215,6 +2241,62 @@ bool Core::CompileRegionVM(CompileOptions &options)
 {
 #ifdef _WIN32
 	regionvm::BuildResult &report = *regionvm_result_;
+	regionvm::BuildContext &build = *options.regionvm_build;
+	const auto record_analysis = [&](bool completed) {
+		report.source_analysis = build.source_analysis;
+		report.ownership_plan = build.ownership_plan;
+		report.source_regions = build.source_regions;
+		report.interface_bindings = build.interface_bindings;
+		report.call_frames = build.call_frames;
+		report.interface_evidence = build.interface_evidence;
+		report.verified_contracts = build.verified_contracts;
+		report.source_verifications = build.source_verifications;
+		report.region_rewrites = build.region_rewrites;
+		report.source_analysis_complete = build.source_analysis_complete;
+		report.source_lift_complete = build.source_lift_complete;
+		report.call_frames_complete = build.call_frames_complete;
+		report.interface_evidence_matched = build.interface_evidence_matched;
+		report.interface_contracts_verified = build.interface_contracts_verified;
+		report.effective_flags = build.effective_flags;
+		report.effective_vm_flags = build.effective_vm_flags;
+		report.effective_sdk_flags = build.effective_sdk_flags;
+		report.effective_section_name = build.effective_section_name;
+		report.effective_policy_captured = build.effective_policy_captured;
+		report.effective_registered = (build.effective_flags & cpUnregisteredVersion) == 0;
+		report.packing = build.packing;
+		if (report.reason == "frozen-regionvm-config") {
+			Notify(mtError, NULL, "[frozen-regionvm-config] " + report.detail);
+			return false;
+		}
+		if (!build.frozen_members.empty()) {
+			report.stage = build.stage;
+			for (size_t index = 0; index < build.frozen_members.size(); ++index) {
+				regionvm::ReportMember &member = report.members.at(index);
+				member.frozen = true;
+				if (!build.frozen_members[index].name.empty())
+					member.member = build.frozen_members[index].name;
+			}
+		}
+		if (log_ && build.staged_view) {
+			log_->EndProgress();
+			log_->set_arch_name("");
+		}
+		if (!completed) {
+			if (build.error.reason == "backend-not-ready") {
+				SetRegionVMFailure(build.error.reason, build.error.detail);
+				Notify(mtError, NULL, "[backend-not-ready] " + build.error.detail);
+			} else if (!build.error.reason.empty()) {
+				NotifyProjectError(project_file_name_, build.error);
+			}
+			return false;
+		}
+		return true;
+	};
+	if (build.source_only && (!options.script->need_compile() || options.script->text().empty())) {
+		report.stage = "before-compilation";
+		return record_analysis(regionvm::AnalyzeRegionVMArchitecture(*build.source_architecture, options, build));
+	}
+
 	report.stage = "staging";
 	regionvm::RegionVMTransaction transaction;
 	std::string error;
@@ -2238,57 +2320,16 @@ bool Core::CompileRegionVM(CompileOptions &options)
 	if (log_)
 		log_->StartProgress(string_format("%s...", language[lsCompiling].c_str()), 1);
 
-	regionvm::BuildContext &build = *options.regionvm_build;
 	build.staged_view = &view;
 	report.stage = "before-compilation";
-	const bool compiled = stage->Compile(options);
-	report.source_analysis = build.source_analysis;
-	report.ownership_plan = build.ownership_plan;
-	report.source_regions = build.source_regions;
-	report.interface_bindings = build.interface_bindings;
-	report.call_frames = build.call_frames;
-	report.interface_evidence = build.interface_evidence;
-	report.verified_contracts = build.verified_contracts;
-	report.source_verifications = build.source_verifications;
-	report.region_rewrites = build.region_rewrites;
-	report.source_analysis_complete = build.source_analysis_complete;
-	report.source_lift_complete = build.source_lift_complete;
-	report.call_frames_complete = build.call_frames_complete;
-	report.interface_evidence_matched = build.interface_evidence_matched;
-	report.interface_contracts_verified = build.interface_contracts_verified;
-	report.effective_flags = build.effective_flags;
-	report.effective_vm_flags = build.effective_vm_flags;
-	report.effective_sdk_flags = build.effective_sdk_flags;
-	report.effective_section_name = build.effective_section_name;
-	report.effective_policy_captured = build.effective_policy_captured;
-	report.effective_registered = (build.effective_flags & cpUnregisteredVersion) == 0;
-	report.packing = build.packing;
-	if (report.reason == "frozen-regionvm-config") {
-		Notify(mtError, NULL, "[frozen-regionvm-config] " + report.detail);
+	// A script sees the same staged clone and source bytes as in a build. The analysis
+	// path skips PEFile's protection runtime setup and stops before candidate planning.
+	const bool completed = build.source_only ? stage->IFile::Compile(options) : stage->Compile(options);
+	if (!record_analysis(completed))
 		return false;
-	}
-	if (!build.frozen_members.empty()) {
-		report.stage = build.stage;
-		for (size_t index = 0; index < build.frozen_members.size(); ++index) {
-			regionvm::ReportMember &member = report.members.at(index);
-			member.frozen = true;
-			if (!build.frozen_members[index].name.empty())
-				member.member = build.frozen_members[index].name;
-		}
-	}
-	if (log_) {
-		log_->EndProgress();
-		log_->set_arch_name("");
-	}
-	if (!compiled) {
-		if (build.error.reason == "backend-not-ready") {
-			SetRegionVMFailure(build.error.reason, build.error.detail);
-			Notify(mtError, NULL, "[backend-not-ready] " + build.error.detail);
-		} else if (!build.error.reason.empty()) {
-			NotifyProjectError(project_file_name_, build.error);
-		}
-		return false;
-	}
+	if (build.source_only)
+		return true;
+
 	if (!build.verify_staged_image) {
 		Notify(mtError, NULL, "[backend-not-ready] " + language[lsRegionVMBackendNotReady]);
 		return false;
