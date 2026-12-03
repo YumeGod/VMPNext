@@ -283,6 +283,8 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 ## 源程序归属的工程验证
 
+第 3 组的只读源参考工具按实际地址合并同址符号。相同名称确实对应多个地址时，使用 `--symbol-rva <名称> <0xRVA>` 从该名称的候选中选定入口。保留原 MSVC Debug DLL 和 MAP 后，同一次回放可分别指定 32 位与 64 位最高置位函数以及高半乘积函数，三个结果均与 Windows 原生调用相符。将第一个名称配上第二个函数的 RVA 会退出 2。主仓定向复跑见 `tmp/regionvm/source-symbol-main-debug-01/named-rva-main.json`。
+
 普通 Debug 控制台在 Lua 执行前从打开的 PE 和 MAP 取样。前端逐地址记录原始指令、文件偏移和来源，所有权检查识别跨成员的私有调用、回边和同一区域共享的尾块，并指出哪些入口来自区域外。分别核对导出、DIR64、CFG、TLS 和展开记录。有限跳表的重复槽位分别记录。选区内无法给出完整目标集合的间接转移会终止构建。三个接纳样本各自记录了 56 条未证明的区域外间接转移。[前端](../../core/regionvm_frontend.cc) · [区域归属](../../core/regionvm_regions.cc) · [产品入口](../../core/regionvm_product.cc) · [可复跑工程](../../tests/regionvm/fixtures/source-ownership/README.md)
 
 在主仓库执行 Debug Test 和 Console 均退出 0，用时 122.215 秒和 0.804 秒。部署的 CLI 为 23,422,464 字节，SHA-256 为 `082f58473695bcff1946bb63c3a0955b09ec3e414ba27c0ce98399feea612a7c`。以同一工具从原生源码重建 DLL，核对 18 个数值输入、TLS 回调和重定位。九个项目验收通过 257 项断言。三个项目通过源归属检查后以 `backend-not-ready` 退出，六个项目按预期原因被拒绝。九份旧 DLL 的字节与修改时间均保全。另在冻结的业务 EXE 上逐地址比对运费 35 条和库存 65 条机器指令，包括跨函数调用和回边。两份工程均未生成保护产品。

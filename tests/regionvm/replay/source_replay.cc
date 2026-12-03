@@ -4,6 +4,7 @@
 #include "../../../core/streams.h"
 #include "../../../core/files.h"
 #include "../../../core/pefile.h"
+#include "../../../core/regionvm_project_xml.h"
 #include "../../../core/regionvm_reference.h"
 #include "../../../core/regionvm_selection.h"
 #include "../../../core/regionvm_verify.h"
@@ -414,18 +415,50 @@ int main(int argc, char **argv)
 	if (argc < input_index + 2 || image.Open(argv[input_index], foRead) != osSuccess || !image.arch_pe())
 		return 2;
 	auto &architecture = *image.arch_pe();
+	const uint64_t image_base = architecture.image_base();
 	SelectionPlan selection;
 	std::map<std::string, uint32_t> symbols;
 	for (int index = input_index + 1; index < argc; ++index) {
-		const auto addresses = architecture.map_function_list()->GetAddressListByName(argv[index], true);
-		if (addresses.size() != 1)
+		const bool explicit_rva = std::string(argv[index]) == "--symbol-rva";
+		uint32_t requested_rva = 0;
+		if (explicit_rva) {
+			if (argc - index < 3 || !project_xml::ParseRva(argv[index + 2], requested_rva)) {
+				std::cerr << "Expected --symbol-rva <name> <0xRVA>.\n";
+				return 2;
+			}
+			++index;
+		}
+		const std::string symbol = argv[index];
+		if (explicit_rva)
+			++index;
+		const auto matches = architecture.map_function_list()->GetAddressListByName(symbol, true);
+		const std::set<uint64_t> addresses(matches.begin(), matches.end());
+		if (addresses.empty()) {
+			std::cerr << "No code symbol named '" << symbol << "' in the input image.\n";
 			return 2;
+		}
+		const auto selected = explicit_rva ? addresses.find(image_base + requested_rva) : addresses.begin();
+		if (selected == addresses.end() || (!explicit_rva && addresses.size() > 1)) {
+			if (explicit_rva)
+				std::cerr << "RVA " << project_xml::FormatRva(requested_rva) << " does not match code symbol '" << symbol << "'.";
+			else
+				std::cerr << "Ambiguous code symbol '" << symbol << "'.";
+			std::cerr << " Use --symbol-rva \"" << symbol << "\" <RVA> with one of";
+			for (uint64_t address : addresses)
+				std::cerr << ' ' << project_xml::FormatRva(static_cast<uint32_t>(address - image_base));
+			std::cerr << ".\n";
+			return 2;
+		}
 		SelectedMember member;
 		member.region_id = "reference";
-		member.address = addresses.front();
-		member.rva = static_cast<uint32_t>(member.address - architecture.image_base());
-		member.selector.raw = argv[index];
-		symbols.emplace(argv[index], member.rva);
+		member.address = *selected;
+		member.rva = static_cast<uint32_t>(member.address - image_base);
+		member.selector.raw = symbol;
+		const auto binding = symbols.emplace(symbol, member.rva);
+		if (!binding.second && binding.first->second != member.rva) {
+			std::cerr << "Use one RVA per fixture symbol '" << symbol << "'.\n";
+			return 2;
+		}
 		selection.members.push_back(std::move(member));
 	}
 	SourceAnalysis source;
@@ -483,7 +516,7 @@ int main(int argc, char **argv)
 				mode.erase(mode.size() - 3);
 			FixtureEnvironment environment(mode, bytes, initial_output);
 			SourceExecutionInput input;
-			input.image_base = architecture.image_base();
+			input.image_base = image_base;
 			input.entry_rva = symbols.at(symbol);
 			input.state = InitialState(arguments, flags);
 			const auto result = inject ? ExecuteSourceRegion(InjectAuxiliaryDefinedness(regions.front()), input, environment) :
