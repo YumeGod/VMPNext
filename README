@@ -1,0 +1,25 @@
+VMProtect project
+-----------------
+
+Windows x64
+
+  Run build.bat from the project directory. It builds the application, console,
+  and native SDK in the Ultimate x64 configuration and deploys the runnable
+  files to bin\win-x64. Launch VMProtect.exe to use the desktop application
+  or run VMProtectCon.exe to display the command syntax.
+
+  If core\VMProtectLicense.ini exists, the build copies it into the local
+  bin\win-x64 directory beside both executables.
+
+  The build uses Visual Studio with the C++ desktop workload, the v145 toolset,
+  and a Windows SDK. It expects these project-local dependencies by default:
+
+    .deps\Qt\5.15.2\msvc2019_64   Qt 5.15.2 with Qt Base, Help and Win Extras
+    .deps\libffi                  vcpkg libffi:x64-windows-static-md
+
+  To use different dependency locations, pass -QtDirectory and -LibffiDirectory.
+  Use -DeployDirectory to select the deployment destination.
+
+POSIX
+
+  The original build instructions use ./build.sh.
