@@ -1,11 +1,118 @@
-"""Run core, runtime, and console tests on disposable copies of their input files."""
+"""Run core, runtime and console tests on disposable copies of their input files."""
 
 import argparse
+import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import tempfile
+
+from regionvm.engineering_evidence import FIXTURE_MANIFESTS, artifact, command, read_json, sha256, verified_artifact, write_json
+
+
+def fixture_build(args, repository, output):
+    return [
+        args.regionvm_msbuild.resolve(strict=True),
+        repository / "tests" / "regionvm" / "fixtures" / "regionvm-fixtures.proj",
+        "/nologo", "/verbosity:minimal", "/nr:false",
+        "/p:Configuration=Debug", "/p:Platform=x64",
+        f"/p:PlatformToolset={args.regionvm_toolset}",
+        f"/p:VmpLibffiDir={args.regionvm_libffi.resolve(strict=True)}",
+        f"/p:RegionVMVsDevCmd={args.regionvm_vsdevcmd.resolve(strict=True)}",
+        f"/p:PythonExe={sys.executable}", f"/p:RegionVMFixtureOutput={output}",
+    ]
+
+
+def collect_fixtures(output, destination, root):
+    primary = {name: artifact(output / path, root) for name, path in FIXTURE_MANIFESTS.items()}
+    records = [artifact(path, output) for path in sorted(output.rglob("*")) if path.is_file()]
+    index = output.parent / "fixture-artifacts.json"
+    write_json(index, {"schema_version": 1, "artifacts": records})
+    shutil.copytree(output, destination)
+    shutil.copyfile(index, destination / index.name)
+    for record in read_json(destination / index.name)["artifacts"]:
+        verified_artifact(record, destination)
+    return {"index": artifact(index, root), "manifests": primary, "copied_artifacts": len(records),
+            "workspace_directory": destination.name}
+
+
+def run_suites(args, tests_dir, evidence):
+    repository = tests_dir.parent
+    targets = {
+        "VMProtectCon": args.console.resolve(strict=True),
+        "unit-tests": args.core_tests.resolve(strict=True),
+        "win_runtime.Tests": args.runtime_tests.resolve(strict=True),
+    }
+    builds = [{"project": name, "target_path": str(path), "sha256": sha256(path)}
+              for name, path in targets.items()]
+    commands = {}
+    xml = {}
+    fixtures = None
+    fixture_error = None
+    solver = None
+    with tempfile.TemporaryDirectory(prefix="vmprotect-tests-") as directory:
+        workspace = Path(directory)
+        root = evidence or workspace
+        shutil.copytree(tests_dir / "fixtures", workspace / "test-binaries")
+        if args.regionvm_msbuild:
+            if evidence:
+                fixture_parent = evidence
+            else:
+                fixture_root = repository / "tmp" / "regionvm"
+                fixture_root.mkdir(parents=True, exist_ok=True)
+                fixture_parent = Path(tempfile.mkdtemp(prefix="reference-debug-", dir=fixture_root))
+            output = fixture_parent / ("fixtures" if evidence else "run")
+            build = fixture_build(args, repository, output)
+            solver = args.regionvm_solver or repository / ".deps" / "regionvm-z3-5.3.3" / "z3-5.3.3-x64-win" / "bin" / "z3.exe"
+            if solver.is_file():
+                build.append(f"/p:RegionVMSolver={solver.resolve()}")
+            commands["fixture_build"] = command([*build, "/t:Build"], repository, root, "fixture-build.log")
+            if commands["fixture_build"]["exit_code"] == 0:
+                try:
+                    fixtures = collect_fixtures(output, workspace / "regionvm-fixtures", evidence or fixture_parent)
+                except (KeyError, OSError, ValueError) as exc:
+                    fixture_error = str(exc)
+
+        gtest_env = ({name: value for name, value in os.environ.items() if not name.startswith("GTEST_")}
+                     if args.regionvm_msbuild else None)
+        for label, project in (("core", "unit-tests"), ("runtime", "win_runtime.Tests")):
+            result = root / f"{label}.xml"
+            argv = [targets[project]]
+            if evidence:
+                argv.append(f"--gtest_output=xml:{result}")
+            commands[label] = command(argv, workspace, root, f"{label}.log", env=gtest_env)
+            if result.is_file():
+                xml[label] = artifact(result, root)
+        commands["console"] = command(
+            [sys.executable, tests_dir / "console" / "test_console.py", targets["VMProtectCon"]],
+            workspace, root, "console.log",
+        )
+
+        if fixtures:
+            target = "/t:ReplayMutations;Proof" if solver.is_file() else "/t:ReplayMutations"
+            commands["fixture_replay"] = command([*build, target], repository, root, "fixture-replay.log")
+            proof = output / "proof" / "proof.json"
+            if not solver.is_file():
+                proof.parent.mkdir(exist_ok=True)
+                write_json(proof, {"status": "not_run", "reason": "pinned-solver-unavailable"})
+            if evidence and proof.is_file():
+                fixtures["proof"] = artifact(proof, root)
+        if evidence:
+            write_json(evidence / "standard-test.json", {
+                "schema_version": 1, "configuration": "Debug", "platform": "x64",
+                "targets": builds, "commands": commands, "xml": xml, "fixtures": fixtures,
+                "fixture_error": fixture_error,
+            })
+    for result in commands.values():
+        if result["exit_code"] != 0:
+            return result["exit_code"] or 1
+    if fixture_error:
+        print(f"Could not verify the fresh RegionVM fixtures: {fixture_error}", file=sys.stderr)
+        return 1
+    if evidence and set(xml) != {"core", "runtime"}:
+        print("GTest did not produce both XML records.", file=sys.stderr)
+        return 1
+    return 0
 
 
 def main():
@@ -18,45 +125,20 @@ def main():
     parser.add_argument("--regionvm-libffi", type=Path)
     parser.add_argument("--regionvm-toolset")
     parser.add_argument("--regionvm-solver", type=Path)
+    parser.add_argument("--test-evidence-directory", type=Path)
     args = parser.parse_args()
-    tests_dir = Path(__file__).resolve().parent
-    console_suite = tests_dir / "console" / "test_console.py"
-    suites = [
-        [args.core_tests.resolve(strict=True)],
-        [args.runtime_tests.resolve(strict=True)],
-        [sys.executable, console_suite, args.console.resolve(strict=True)],
-    ]
-    first_error = 0
-    with tempfile.TemporaryDirectory(prefix="vmprotect-tests-") as directory:
-        shutil.copytree(tests_dir / "fixtures", Path(directory) / "test-binaries")
-        for command in suites:
-            result = subprocess.run(command, cwd=directory)
-            if result.returncode and not first_error:
-                first_error = result.returncode
-    if args.regionvm_msbuild:
-        if not (args.regionvm_vsdevcmd and args.regionvm_libffi and args.regionvm_toolset):
-            parser.error("RegionVM native fixtures need VsDevCmd, libffi and the active platform toolset.")
-        repository = tests_dir.parent
-        fixture_root = repository / "tmp" / "regionvm"
-        fixture_root.mkdir(parents=True, exist_ok=True)
-        output = Path(tempfile.mkdtemp(prefix="reference-debug-", dir=fixture_root)) / "run"
-        command = [
-            args.regionvm_msbuild.resolve(strict=True),
-            tests_dir / "regionvm" / "fixtures" / "regionvm-fixtures.proj",
-            "/nologo", "/verbosity:minimal", "/nr:false", "/t:Test",
-            "/p:Configuration=Debug", "/p:Platform=x64",
-            f"/p:PlatformToolset={args.regionvm_toolset}",
-            f"/p:VmpLibffiDir={args.regionvm_libffi.resolve(strict=True)}",
-            f"/p:RegionVMVsDevCmd={args.regionvm_vsdevcmd.resolve(strict=True)}",
-            f"/p:PythonExe={sys.executable}",
-            f"/p:RegionVMFixtureOutput={output}",
-        ]
-        if args.regionvm_solver:
-            command.append(f"/p:RegionVMSolver={args.regionvm_solver.resolve(strict=True)}")
-        result = subprocess.run(command, cwd=repository)
-        if result.returncode and not first_error:
-            first_error = result.returncode
-    return first_error
+    if args.regionvm_msbuild and not (args.regionvm_vsdevcmd and args.regionvm_libffi and args.regionvm_toolset):
+        parser.error("RegionVM native fixtures need VsDevCmd, libffi and the active platform toolset.")
+    evidence = args.test_evidence_directory
+    if evidence:
+        if not args.regionvm_msbuild:
+            parser.error("Test evidence requires the Debug x64 RegionVM fixture build.")
+        evidence = evidence.resolve()
+        try:
+            evidence.mkdir(parents=True)
+        except OSError as exc:
+            parser.error(str(exc))
+    return run_suites(args, Path(__file__).resolve().parent, evidence)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,412 @@
+"""Run RegionVM engineering acceptance using the ordinary Debug x64 build."""
+
+import argparse
+from fnmatch import fnmatchcase
+import os
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sys
+from uuid import uuid4
+import xml.etree.ElementTree as ET
+
+from engineering_evidence import FIXTURE_MANIFESTS, artifact, combined_status as status, command, read_json, sha256, verified_artifact, write_json
+from engineering_product import product_requests
+
+
+REPOSITORY = Path(__file__).resolve().parents[2]
+SPEC = "docs/regionvm/IMPLEMENTATION_SPEC.md"
+IMPLEMENTATION = ("build.ps1", "tests/run_tests.py", "tests/regionvm/run.py",
+                  "tests/regionvm/engineering_evidence.py", "tests/regionvm/engineering_product.py")
+TARGETS = {
+    "VMProtectCon": "VMProtectCon.exe", "unit-tests": "unit-tests.exe",
+    "win_runtime.Tests": "win_runtime.Tests.exe",
+}
+SUITES = {
+    "unit": ("RegionVMUnit*.*", "RegionVMUnitPrivateMemory.NativeDirectAndScanMatchBytesAndUseTheProvedPhysicalRange"),
+    "product": ("RegionVMProduct*.*", "RegionVMProductPrivateMemory.*"),
+}
+
+
+def suite_records(xml, pattern, allow_unexecuted=False):
+    matching = []
+    names = set()
+    tree = ET.parse(xml)
+    if tree.getroot().tag != "testsuites":
+        raise ValueError("Expected GTest testsuites XML")
+    for suite in tree.findall("testsuite"):
+        for case in suite.findall("testcase"):
+            name = f"{suite.attrib['name']}.{case.attrib['name']}"
+            if name in names:
+                raise ValueError(f"Duplicate GTest case: {name}")
+            names.add(name)
+            if not fnmatchcase(name, pattern):
+                continue
+            ran = case.get("status") == "run" and case.get("result") not in ("skipped", "suppressed") and case.find("skipped") is None
+            failed = case.find("failure") is not None or case.find("error") is not None
+            matching.append({"name": name, "executed": ran, "status": "fail" if failed else "pass" if ran else "not_run"})
+    if int(tree.getroot().get("tests", "-1")) != len(names):
+        raise ValueError("GTest total does not match its collected cases")
+    passed = sum(row["status"] == "pass" for row in matching)
+    executed = sum(row["executed"] for row in matching)
+    expected = executed if allow_unexecuted else len(matching)
+    return {"pattern": pattern, "matched": len(matching), "executed": executed,
+            "passed": passed, "cases": matching,
+            "status": "pass" if expected and expected == passed and not any(row["status"] == "fail" for row in matching) else "fail"}
+
+
+def run_id(value):
+    reserved = r"(?i:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", value) or value.endswith(".") or re.fullmatch(reserved, value.split(".")[0]):
+        raise argparse.ArgumentTypeError("run ID must be one safe directory component")
+    return value
+
+
+def positive_seconds(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("observation seconds must be positive")
+    return number
+
+
+def build(args, target, root, log, directory):
+    env = dict(os.environ)
+    env["REGIONVM_ACCEPTANCE_PATH"] = str(directory)
+    env["REGIONVM_ACCEPTANCE_FFI"] = str(args.libffi_directory)
+    env["REGIONVM_ACCEPTANCE_SOLVER"] = str(args.regionvm_solver) if args.regionvm_solver else ""
+    destination = "-TestEvidenceDirectory" if target == "Test" else "-DeployDirectory"
+    invocation = (f'build.bat -Target {target} -Configuration Debug -LibffiDirectory "%REGIONVM_ACCEPTANCE_FFI%" '
+                  f'{destination} "%REGIONVM_ACCEPTANCE_PATH%"')
+    if target == "Test" and args.regionvm_solver:
+        invocation += ' -RegionVMSolver "%REGIONVM_ACCEPTANCE_SOLVER%"'
+    shell = ["cmd.exe", "/d", "/v:off", "/s", "/c"]
+    observed = command([*shell, invocation], REPOSITORY, root, log, env=env,
+                       command_line=" ".join(shell) + ' "' + invocation + '"')
+    observed["build_parameters"] = {"target": target, "configuration": "Debug", "platform": "x64",
+                                    "libffi_directory": str(args.libffi_directory), "evidence_or_deploy_directory": str(directory),
+                                    "regionvm_solver": str(args.regionvm_solver) if target == "Test" and args.regionvm_solver else None}
+    return observed
+
+
+def standard_evidence(directory):
+    standard = read_json(directory / "standard-test.json")
+    if (standard.get("schema_version"), standard.get("configuration"), standard.get("platform")) != (1, "Debug", "x64"):
+        raise ValueError("Unexpected test evidence format or build configuration")
+    return standard
+
+
+def verify_targets(standard):
+    paths = {}
+    targets = standard["targets"]
+    by_name = {row["project"]: row for row in targets}
+    if set(by_name) != TARGETS.keys() or len(targets) != len(TARGETS):
+        raise ValueError("Missing or duplicate Debug build targets")
+    for project, name in TARGETS.items():
+        row = by_name[project]
+        path = Path(row["target_path"]).resolve(strict=True)
+        if path != (REPOSITORY / "bin" / "64" / "Debug" / name).resolve() or sha256(path) != row["sha256"]:
+            raise ValueError(f"Build output identity differs for {project}")
+        paths[project] = path
+    return paths
+
+
+def gtest_checks(directory, standard, phase):
+    result = {}
+    for label, patterns in (("core", ("*.*",)), ("runtime", ("*.*",)),
+                            *((name, SUITES[name]) for name in selected_phases(phase))):
+        report_name = label if label == "runtime" else "core"
+        try:
+            xml = verified_artifact(standard["xml"][report_name], directory)
+            rows = [suite_records(xml, pattern, allow_unexecuted=label in ("core", "runtime")) for pattern in patterns]
+            result[label] = {"status": status(*(row["status"] for row in rows)), "xml": artifact(xml, directory.parent),
+                             "requirements": rows}
+        except (ET.ParseError, KeyError, OSError, TypeError, ValueError) as exc:
+            result[label] = {"status": "blocked", "reason": str(exc), "requirements": []}
+    return result
+
+
+def fixture_checks(directory, standard):
+    fixtures = standard["fixtures"]
+    if not fixtures:
+        raise ValueError(standard.get("fixture_error") or "The standard Test produced no fresh fixture inventory")
+    index = verified_artifact(fixtures["index"], directory)
+    records = read_json(index)
+    if records.get("schema_version") != 1 or len(records["artifacts"]) != fixtures["copied_artifacts"]:
+        raise ValueError("Missing or incomplete fixture inventory")
+    fixture_root = directory / "fixtures"
+    entries = {row["uri"]: row for row in records["artifacts"]}
+    if len(entries) != len(records["artifacts"]) or not entries:
+        raise ValueError("Empty or duplicate fixture inventory")
+    paths = set()
+    errors = {}
+    for name, row in entries.items():
+        try:
+            paths.add(verified_artifact(row, fixture_root))
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            errors[name] = str(exc)
+    manifests = {}
+    for key, name in FIXTURE_MANIFESTS.items():
+        try:
+            path = verified_artifact(fixtures["manifests"][key], directory)
+            if path != fixture_root / name or path not in paths:
+                raise ValueError(f"Manifest not bound to the fresh inventory: {key}")
+            manifests[key] = path
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            errors[name] = str(exc)
+    return manifests, errors
+
+
+def standard_checks(directory, phase):
+    standard = standard_evidence(directory)
+    errors = {}
+    targets = {}
+    manifests = {}
+    try:
+        targets = verify_targets(standard)
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        errors["targets"] = str(exc)
+    try:
+        manifests, fixture_errors = fixture_checks(directory, standard)
+        if fixture_errors:
+            errors["fixture_inventory"] = fixture_errors
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        errors["fixtures"] = str(exc)
+    checks = gtest_checks(directory, standard, phase)
+    stages = {}
+    for name in ("fixture_build", "core", "runtime", "console", "fixture_replay"):
+        try:
+            row = standard["commands"][name]
+            verified_artifact(row["log"], directory)
+            code = row["exit_code"]
+            stages[name] = "blocked" if code is None else "pass" if code == 0 else "fail"
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            errors[name] = str(exc)
+            stages[name] = "blocked"
+    proof = {"status": "not_run"}
+    if isinstance(standard.get("fixtures"), dict) and standard["fixtures"].get("proof"):
+        try:
+            proof_path = verified_artifact(standard["fixtures"]["proof"], directory)
+            report = read_json(proof_path)
+            proof = {"status": "not_run" if report.get("status") == "not_run" else stages["fixture_replay"],
+                     "record": artifact(proof_path, directory.parent), "obligations": report.get("proof"),
+                     "qualification": report.get("qualification"), "solver_version": report.get("solver"),
+                     "solver_sha256": report.get("solver_sha256")}
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            proof = {"status": "blocked", "reason": str(exc)}
+    return {"status": status(*stages.values(), *(checks[name]["status"] for name in ("core", "runtime")),
+                             "blocked" if errors else "pass"),
+            "stages": stages, "errors": errors, "gtest": checks, "formal_replay": proof,
+            "report": artifact(directory / "standard-test.json", directory.parent),
+            "targets": standard["targets"], "fixtures": standard["fixtures"]}, targets, manifests
+
+
+def selected_phases(phase):
+    return ("unit", "product") if phase == "all" else (phase,)
+
+
+def console_smoke(args, root, targets, build_targets):
+    directory = root / "console-deployment"
+    deployed = build(args, "Console", root, "build-console.log", directory)
+    result = {"build": deployed, "status": "blocked"}
+    if deployed["exit_code"] != 0:
+        return result
+    try:
+        paths = [directory / name for name in ("VMProtectCon.exe", "VMProtectSDK64.dll")]
+        result["artifacts"] = [artifact(path, root) for path in paths]
+        smoke = command(paths[:1], directory, root, "console-deployment-smoke.log")
+        usage = (root / smoke["log"]["uri"]).read_bytes()
+        witnessed_console = next((row["sha256"] for row in build_targets if row["project"] == "VMProtectCon"), None)
+        same_console = bool("VMProtectCon" in targets and
+                            result["artifacts"][0]["sha256"] == witnessed_console == sha256(targets["VMProtectCon"]))
+        same_sdk = bool("VMProtectCon" in targets and
+                        result["artifacts"][1]["sha256"] == sha256(targets["VMProtectCon"].with_name("VMProtectSDK64.dll")))
+        matches = same_console and same_sdk
+        result.update(smoke=smoke, same_binaries_as_test=matches,
+                      same_console_as_test=same_console, same_sdk_as_current_build=same_sdk,
+                      status="pass" if matches and smoke["exit_code"] == 1 and b"-rvm-report" in usage else "fail")
+    except OSError as exc:
+        result["reason"] = str(exc)
+    return result
+
+
+def security_record(common):
+    return {**common, "scope": "independent-security", "status": "not_run",
+            "protocol_sha256": None, "corpus_commitment": None, "training_manifest_hash": None,
+            "toolchain_hashes": None, "hidden_domain_ids": None, "capabilities": None, "arms": None,
+            "allocation": None, "budgets": None, "tasks": [], "matching": None, "exclusion_reasons": [],
+            "baseline_controls": None, "channel_calibrations": [], "effect_oracle_coverage": None,
+            "point_estimates": None, "confidence_bounds": None, "rmst": None, "raw_refs": [], "decision": None,
+            "limitations": ["This engineering run did not run an independent strength assessment."]}
+
+
+def gate(identifier, result, reason, *records):
+    return {"id": identifier, "status": result, "reason": reason, "evidence_refs": [row for row in records if row]}
+
+
+def replay_arguments(argv):
+    replay = [sys.executable, str(Path(__file__).resolve())]
+    arguments = iter(argv)
+    for item in arguments:
+        if item == "--run-id":
+            next(arguments)
+        elif not item.startswith("--run-id="):
+            replay.append(item)
+    return replay
+
+
+def engineering(args, root, argv):
+    common = {"schema_version": 1, "run_id": root.name,
+              "git_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPOSITORY, text=True).strip(),
+              "spec_sha256": sha256(REPOSITORY / SPEC)}
+    source = [{"uri": path, "sha256": sha256(REPOSITORY / path)} for path in IMPLEMENTATION]
+    standard_dir = root / "standard-test"
+    commands = []
+    tests = {"status": "blocked", "gtest": {}, "targets": [], "fixtures": None}
+    targets, manifests = {}, {}
+    requests = {"status": "not_run", "requests": []}
+    deployment = {"status": "not_run"}
+    if os.name == "nt":
+        commands.append(build(args, "Test", root, "build-test.log", standard_dir))
+        try:
+            tests, targets, manifests = standard_checks(standard_dir, args.phase)
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            tests["reason"] = str(exc)
+        if commands[0]["exit_code"] != 0 and tests["status"] == "pass":
+            tests.update(status="fail", reason="standard-test-exit-mismatch")
+        if "product" in selected_phases(args.phase):
+            if targets.get("VMProtectCon") and manifests.get("business"):
+                requests = product_requests(root / "product", targets["VMProtectCon"], manifests["business"],
+                                            args.product_observation_seconds, tests.get("errors", {}).get("fixture_inventory", {}))
+                if sha256(targets["VMProtectCon"]) != next(row["sha256"] for row in tests["targets"] if row["project"] == "VMProtectCon"):
+                    requests.update(status="fail", reason="console-changed-during-product-requests")
+            else:
+                requests = {"status": "blocked", "requests": [], "reason": "fresh Console or public business fixtures unavailable"}
+        if args.phase == "all":
+            deployment = console_smoke(args, root, targets, tests["targets"])
+            commands.append(deployment["build"])
+            if "smoke" in deployment:
+                commands.append(deployment["smoke"])
+    else:
+        tests["reason"] = "The selected engineering acceptance requires the Windows Debug x64 build."
+
+    suites = {name: tests["gtest"].get(name, {"status": "blocked"}) for name in selected_phases(args.phase)}
+    outcomes = [tests["status"], *(row["status"] for row in suites.values())]
+    if "product" in suites:
+        outcomes.append(requests["status"])
+    if args.phase == "all":
+        outcomes.append(deployment["status"])
+        outcomes.append("pass" if tests.get("formal_replay", {}).get("status") == "pass" else "blocked")
+        seed = requests.get("seed_replay", {})
+        outcomes.append("pass" if seed.get("random_to_fixed") == seed.get("worker_count_variation") == "pass" else "blocked")
+    result = status(*outcomes)
+    code = {"pass": 0, "fail": 1, "blocked": 3, "not_run": 3}[result]
+    full_rows = requests["requests"]
+    positives = [row for row in full_rows if "format" in row and row.get("expected_rejection") is None]
+    bad = [row for row in full_rows if row.get("acceptance_status", row["status"]) != "pass"]
+    phases = {"standard_test": tests["status"], **{name: row["status"] for name, row in suites.items()}}
+    if "product" in suites:
+        phases["ordinary_product_requests"] = requests.get("request_status", requests["status"])
+        phases["seed_replay"] = requests.get("seed_replay", {}).get("status", "blocked")
+        phases.update({row["kind"]: row["status"] for row in requests.get("mechanisms", [])})
+    if args.phase == "all":
+        phases["console_deployment"] = deployment["status"]
+        phases["formal_fixture_replay"] = tests.get("formal_replay", {}).get("status", "not_run")
+        phases["random_to_fixed_seed"] = seed.get("random_to_fixed", "not_run")
+        phases["worker_count_seed_invariance"] = seed.get("worker_count_variation", "not_run")
+    product_report_path = root / "product" / "requests.json"
+    product_report = artifact(product_report_path, root) if product_report_path.is_file() else None
+    integrated = [phases[name] for name in phases if name in ("ordinary_product_requests", "seed_replay") or
+                  name in {row["kind"] for row in requests.get("mechanisms", [])}]
+    gates = [
+        gate("implementation", result if args.phase == "all" else "blocked",
+             "The engineering checks report the measured suite and product requirements.", tests.get("report"), product_report),
+        gate("build", "pass" if targets else "blocked", "Debug x64 outputs are checked against the standard build manifest.",
+             tests.get("report"), commands[0]["log"] if commands else None),
+        gate("function", status(*(row["status"] for row in suites.values())), "Registered GTest XML requirements.",
+             *(row.get("xml") for row in suites.values())),
+        gate("integration", status(*integrated) if integrated else "not_run",
+             "Ordinary CLI, publication, native execution and required mechanism evidence.", product_report),
+        gate("regression", tests["status"], "Standard Test suites and fixture replay.", tests.get("report")),
+        gate("evidence", "pass" if tests.get("report") and not tests.get("errors") else "blocked",
+             "Validated fixture identities, command logs and XML from this run.", tests.get("report"), product_report),
+    ]
+    replay_argv = replay_arguments(argv)
+    evidence = {
+        **common, "task_id": "M8.1" if args.phase == "all" else "M6.3",
+        "task_state": ("Completed" if result == "pass" and args.phase == "all" else
+                       "Blocked" if result in ("blocked", "not_run") else "In Progress"),
+        "maturity": "Functional" if result == "pass" and args.phase == "all" else "Bootstrap",
+        "status": result, "exit_code": code, "phase": args.phase, "requirements": phases,
+        "implementation_paths": source, "config": {"configuration": "Debug", "platform": "x64"},
+        "environment": {"os": platform.platform(), "python": sys.version, "checkout": str(REPOSITORY),
+                        "host_make_test": "na" if os.name == "nt" else "not_run"},
+        "tool_versions": {"python": sys.version, "solver": tests.get("formal_replay", {}).get("solver_version")},
+        "commands": commands, "build_targets": tests["targets"],
+        "input_pe_sha256": sorted({row["inputs"]["image"]["sha256"] for row in full_rows if row.get("inputs")}) or None,
+        "product_pe_sha256": sorted({row["output_after"]["artifact"]["sha256"] for row in full_rows if row.get("outcome") == "published"}) or None,
+        "proof": tests.get("formal_replay"), "gates": gates, "replay_argv": replay_argv,
+        "unverified": [name for name, value in phases.items() if value != "pass"],
+        "first_counterexample_ref": next((row.get("request_coverage", {}).get("evidence") for row in bad
+                                          if row["status"] == "fail" and row.get("request_coverage")),
+                                         next((row["xml"] for row in suites.values() if row["status"] == "fail"), None)),
+        "standard_test": tests, "console_deployment": deployment,
+    }
+    coverage = {
+        **common, "scope": "engineering", "requested_profile": "max" if "product" in suites else None,
+        "actual_profile": "max" if positives and requests["status"] == "pass" else None,
+        "build_seed": None, "product_pe_sha256": evidence["product_pe_sha256"], "fixture": tests["fixtures"],
+        "protected_targets": [row["name"] for row in positives if row.get("outcome") == "published"],
+        "regions": [{**item, "case_id": row["name"], "build_run_id": row["request_coverage"]["build_run_id"]}
+                    for row in full_rows for item in row.get("request_coverage", {}).get("records", [])],
+        "denominator": {
+            "requested": len(positives) if "product" in suites and full_rows else None,
+            "eligible": None, "selected": None,
+            "materialized": sum(row.get("publication_status") == "published" for row in positives) if full_rows else None,
+            "executed": sum(row.get("native_execution_status") in ("pass", "fail") for row in positives) if full_rows else None,
+        },
+        "effect_counts": {"expected": None, "observed": None}, "cases": full_rows,
+        "mechanisms": requests.get("mechanisms", []), "unmatched": [row["name"] for row in bad], "exclusions": [],
+        "gtest": suites, "seed_replay": requests.get("seed_replay"), "product_status": requests["status"],
+        "ordinary_requests_status": requests.get("request_status"),
+        "product_registry": requests.get("registry"),
+    }
+    write_json(root / "evidence.json", evidence)
+    write_json(root / "coverage.json", coverage)
+    write_json(root / "security-report.json", security_record(common))
+    write_json(root / "replay.json", {**common, "scope": "local-replay", "argv": replay_argv,
+                                     "observed_argv": [sys.executable, str(Path(__file__).resolve()), *argv]})
+    print(f"RegionVM {args.phase}: {result} (exit {code})", flush=True)
+    return code
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--phase", choices=("unit", "product", "all"), default="all")
+    parser.add_argument("--run-id", type=run_id)
+    parser.add_argument("--out-root", type=Path, default=REPOSITORY / "tmp" / "regionvm")
+    parser.add_argument("--libffi-directory", type=Path)
+    parser.add_argument("--regionvm-solver", type=Path, help="Path to the repository-pinned Z3 executable.")
+    parser.add_argument("--product-observation-seconds", type=positive_seconds, default=3600)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    args = parser.parse_args(argv)
+    explicit_libffi = args.libffi_directory is not None
+    args.libffi_directory = (args.libffi_directory or REPOSITORY / ".deps" / "libffi").resolve()
+    if explicit_libffi and not all((args.libffi_directory / name).is_file() for name in ("include/ffi.h", "debug/lib/ffi.lib")):
+        parser.error("libffi must contain include/ffi.h and debug/lib/ffi.lib")
+    if args.regionvm_solver:
+        args.regionvm_solver = args.regionvm_solver.resolve()
+        if not args.regionvm_solver.is_file():
+            parser.error("solver must name an existing executable")
+    name = args.run_id or f"engineering-{uuid4().hex}"
+    root = args.out_root.resolve() / name
+    try:
+        root.mkdir(parents=True)
+    except OSError as exc:
+        parser.error(f"cannot create new acceptance run directory: {exc}")
+    print(f"RegionVM engineering run {name} at {root}", flush=True)
+    return engineering(args, root, argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

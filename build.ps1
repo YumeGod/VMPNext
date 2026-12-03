@@ -5,12 +5,23 @@ param(
     [string] $LibffiDirectory,
     [string] $DeployDirectory,
     [string] $RegionVMSolver,
+    [string] $TestEvidenceDirectory,
     [string] $PlatformToolset = 'v145',
     [ValidateSet('Release', 'Debug')]
     [string] $Configuration = 'Release'
 )
 
 $ErrorActionPreference = 'Stop'
+
+if ($TestEvidenceDirectory) {
+    if ($Target -ne 'Test' -or $Configuration -ne 'Debug') {
+        throw '-TestEvidenceDirectory requires -Target Test -Configuration Debug.'
+    }
+    $TestEvidenceDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TestEvidenceDirectory)
+    if (Test-Path -LiteralPath $TestEvidenceDirectory) {
+        throw "Test evidence directory already exists: $TestEvidenceDirectory"
+    }
+}
 
 if (!$LibffiDirectory) { $LibffiDirectory = Join-Path $PSScriptRoot '.deps\libffi' }
 $isDebug = $Configuration -eq 'Debug'
@@ -76,6 +87,9 @@ if ($Target -eq 'Test') {
         if ($RegionVMSolver) {
             $testArguments += @('--regionvm-solver', $RegionVMSolver)
         }
+    }
+    if ($TestEvidenceDirectory) {
+        $testArguments += @('--test-evidence-directory', $TestEvidenceDirectory)
     }
     Invoke-BuildTool 'python' $testArguments
     return
