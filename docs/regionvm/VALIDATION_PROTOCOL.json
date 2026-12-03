@@ -1,0 +1,187 @@
+{
+  "schema_version": 1,
+  "protocol_version": "1.0-draft",
+  "task_id": "M0.3",
+  "task_state": "Blocked",
+  "spec_sha256": "cba9d2776097fce068f4ab2244d5ada99e998a4fd40fb27858a1aa6c886d0530",
+  "baseline_git": "dd40a8303afbd73a60471ef6d604d68aa37b03eb",
+  "freeze": {
+    "status": "not_frozen",
+    "primary_B": null,
+    "hidden_corpus_commitment": null,
+    "allocation_commitment": null,
+    "independent_scoring_oracle_sha256": null,
+    "evaluation_toolchain_hashes": null,
+    "hardware_and_concurrency": null,
+    "analyst_roster_commitment": null,
+    "first_measurement": null
+  },
+  "public_development": {
+    "id": "m0.2-engineering-v1",
+    "source": "tests/regionvm/baseline/native.cpp",
+    "inputs": "tests/regionvm/baseline/cases.json",
+    "cases": 23,
+    "source_workloads": 4,
+    "cases_sha256": "b0491f87653772244923813c3f246623a75a055990b336b91aeb8297c5bab871",
+    "configuration": "Debug|x64",
+    "native_pe_sha256": "00f336a82744b24597a384ffa003265693d2f011307c7c514201a61b981ac064",
+    "baseline_report_sha256": "b0c041cdb36e4e8b584a80fcfe6d8ea77df8944eda67abc656b1289bc121c11a",
+    "restriction": "Public engineering cases and answers. Independent hidden workloads, held-out domains and channel calibration are separate."
+  },
+  "arms": {
+    "N": "Native implementation of the same source workload and public interface.",
+    "B": {
+      "eligible": [
+        "Virtualization",
+        "Ultra"
+      ],
+      "policy": "Match registered state, input, optimization, source scope, symbol policy and effective product settings. Record actual VM family, count, selected members and execution coverage for each artifact.",
+      "selection": "Before unblinding, compare eligible configurations on identical development workloads and budgets. Choose the configuration with the lower measured independent reconstruction rate.",
+      "coverage_floor": "Each eligible configuration must pass every registered oracle case on the common development workloads through the public entry with the same source selections and product policy. Record native transfers, missing paths and measured coverage separately. Preserve the full inventory outside this shared denominator.",
+      "tie_rule": "For equal measured rates, designate Virtualization as primary and retain Ultra as a separate arm. Missing measurements do not constitute a tie.",
+      "alternate_result": "Retain the second supported configuration, native transfers and uncovered paths.",
+      "artifact_seed": null
+    },
+    "R": "Same source selections, native linking and effect boundaries as F with experimental identity state and direct continuations.",
+    "F": "Functional product RegionVM/max, reached from the public interface. Bind to a PE with all four mechanism witnesses.",
+    "M": "Resource-matched version of primary B. Freeze development calibration before evaluation and pair identical business inputs and coverage."
+  },
+  "ablations": {
+    "A_rewrite": "Disable whole-region reconstruction search.",
+    "A_circuit": "Disable cross-source gate fusion and selection among circuit families; retain operations required for encoded execution.",
+    "A_predication": "Execute only the condition-selected pure arm.",
+    "A_scan": "Use encoded-direct for the same admitted private object.",
+    "record": [
+      "changed_switches",
+      "forced_changes",
+      "source_digest",
+      "effect_contract_digest",
+      "seed_domains",
+      "coverage_delta"
+    ]
+  },
+  "information": {
+    "visible": [
+      "product PE",
+      "generator source and history",
+      "public training and answers",
+      "build seed at task start",
+      "chosen inputs",
+      "local process and effects",
+      "time and resource budgets"
+    ],
+    "held_out": [
+      "business oracle and grading inputs",
+      "allocation before assignment"
+    ]
+  },
+  "corpus": {
+    "min_workloads": 24,
+    "min_business_domains": 6,
+    "min_workloads_per_domain": 4,
+    "min_entirely_held_out_domains": 2,
+    "min_new_F_seeds_per_workload": 3,
+    "common_coverage_claim": {
+      "min_workloads": 12,
+      "min_domains": 3,
+      "verify_actual_execution_for": [
+        "B",
+        "F"
+      ]
+    },
+    "hidden_grading": {
+      "min_inputs": 1024,
+      "finite_small_domains": "exhaust",
+      "observations": [
+        "results",
+        "paths",
+        "faults",
+        "aliasing",
+        "callback order",
+        "external responses",
+        "observable effects"
+      ]
+    }
+  },
+  "allocation": {
+    "min_independent_analysts_or_groups": 5,
+    "human_arms": [
+      "N",
+      "B",
+      "R",
+      "F",
+      "M"
+    ],
+    "human_seeds_per_workload": 1,
+    "assignment": "Preselect the seed for each workload and rotate arms across analysts. One analyst may see only one arm for that workload. Commit the balanced random assignment and analyst experience before opening.",
+    "automated_seed_coverage": "all",
+    "budgets": {
+      "wall_hours": 2,
+      "person_hours": 2,
+      "aggregate_cpu_core_hours": 4,
+      "trace_acquisition_charged": true
+    }
+  },
+  "outcomes": {
+    "measured_separately": [
+      "independent_reconstruction",
+      "portable_reuse",
+      "decision_condition_recovery",
+      "business_rule_change"
+    ],
+    "independent_reconstruction": "Freeze submission hash and time. The scorer rebuilds it independently and checks the complete registered oracle. Original binary invocation, code transplant, and runtime queries do not qualify.",
+    "portable_reuse": "Score an independently hosted transplanted region against the same observable effects.",
+    "channels": [
+      "static lifting and simplification",
+      "dynamic observation and slicing",
+      "semantic synthesis",
+      "analyst with tools",
+      "local-relation-fit-and-stitch"
+    ],
+    "calibration": "An independent complete reconstruction of the positive control with both four-bit interfaces and all 256 reachable combinations must satisfy the effect oracle. A failed control makes that channel inconclusive.",
+    "invalid_or_absent_measurements": "Record invalid, failed, unavailable and not_run separately. Missing times are null; valid unresolved attempts at two hours are right censored."
+  },
+  "acceptance": {
+    "assay_sensitivity": {
+      "min_B_development_unrecovered_fraction_at_15_minutes": 0.25,
+      "min_blind_N_reconstruction_rate": 0.8,
+      "min_blind_B_reconstruction_rate": 0.6
+    },
+    "resource_match": {
+      "observables": [
+        "executable_code_bytes",
+        "batch_wall_seconds",
+        "trace_bytes_per_batch"
+      ],
+      "min_ratio": 0.8,
+      "max_ratio": 1.25,
+      "failed_matches_remain_registered": true
+    },
+    "max_F_reconstruction_rate": 0.25,
+    "min_paired_rate_difference": {
+      "B_minus_F": 0.3,
+      "M_minus_F": 0.2,
+      "R_minus_F": 0.15
+    },
+    "statistics": {
+      "weighting": "Equal domains, then equal workloads within domain. Pair by workload, not by seed. For the human-sampled seed count success by either human or automated channel.",
+      "min_domain_stratified_paired_bootstrap_repetitions": 10000,
+      "simultaneous_one_sided_confidence": 0.95,
+      "bonferroni_comparisons": 3,
+      "all_three_lower_bounds_greater_than": 0,
+      "time_summary": "First correct submission, survival curve and restricted mean up to two hours; report censoring and failures."
+    },
+    "min_unseen_domain_frozen_B_minus_F": 0.2,
+    "min_matched_offline_M_minus_F": 0.2,
+    "transfer": "Freeze tools and rules before held-out evaluation. Reuse a prior correct implementation directly if available. Report first and later seeds, unseen domains and intervals, and any extra adaptation time separately.",
+    "stopping": "Retain failed workloads and withdrawals. Two independent hidden batches missing the preregistered F advantage over R or M reopen the generator. Over half the full F tasks admitting transplant withdraws the matching non-reuse claim."
+  },
+  "required_before_blinding": [
+    "independently controlled corpus, oracle commitments, roles and reproducible assignment",
+    "channel calibration and application of the primary-B selection rule",
+    "effective target inventories, accepted capabilities, matching/calibration policy",
+    "tool versions and hashes, measured hardware, concurrency and invalid-environment retry rule",
+    "same-hash product paths and actual M8.1 engineering coverage before scoring"
+  ],
+  "security_decision": null
+}

@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | M0.1 基线环境 | Completed | 最初 Release x64 基线提交 `daa98b7`。依用户更新另以 Debug x64、指定的本地 INI 和同一基线源代码复跑。两配置分别记账。 |
 | M0.2 旧产品基线 | Completed | Debug x64 同一原生 PE、四种公开业务、23 个用例。注册配置 N/V/U/M 均逐例验证；未注册拒绝、未知超时、未执行分别留档。六份旧后端 PE 的实际构造和普通 CLI 产物散列一致。 |
-| M0.3 独立协议 | Pending | 依赖 M0.2 的有效对照。主 B 选择、独立判卷、隐藏样本承诺均待核实。 |
+| M0.3 独立协议 | Blocked | M0.2 基线提交 `b947275`。公开样本、实验臂、校准和统计规则已登记；尚无独立分析者清单、隐藏样本承诺、独立判分端和用于选主 B 的独立实测。[协议草案](VALIDATION_PROTOCOL.json) |
 | M1.1–M1.3 配置与入口 | Pending | 依赖 M0.1、M0.2。XML 往返、按来源选择、拒绝事务和 Lua 生命周期待测。 |
 | M2.1–M2.3 源语义 | Pending | 依赖 M1。所有权、提升、外调与回调绑定待验证。 |
 | M3.1–M3.2 语义验证 | Pending | 依赖 M2。原生差分、参考执行器和实例化证明待验证。 |
@@ -35,7 +35,7 @@
 | RVM-10 | Pending | M5/M6，许可、SDK、最终 PE 公开入口与策略覆盖。 |
 | RVM-11 | Pending | M1/M7/M8，固定 seed、并发重放及陌生业务迁移。 |
 | RVM-12 | Pending | M1/M6，请求对账、拒绝、旧输出保全、原子发布。 |
-| RVM-13 | Pending | M0/M8，样本承诺、对照、独立提交、判卷与统计。 |
+| RVM-13 | In Progress | M0/M8，已取得旧产品对照。冻结、独立采集和判分仍缺。 |
 | RVM-14 | In Progress | M0–M8，本页登记各阶段、运行证据和缺口。 |
 
 ## 当前配置与 Debug x64 基线
@@ -86,6 +86,12 @@ Windows 11 x64 25H2，构建 26200.9974。MSBuild 18.12.3.55912，v145，MSVC 14
 ### 旧产品严格请求误报反例
 
 对基线 CLI 的三次调用均退出 0。输入为仓库 `tests/fixtures/win64-app-msvc-amd64`（41,472 字节，SHA-256 `c0c5e1818b517b4578de3381bb72b22b016c64e58ea7ce23a0e064fc11ae415f`）。在隔离运行目录经位置参数传入声明 RegionVM 的空选区项目，再用 `fixture.exe output.exe -pf explicit-member.vmp` 形式传入声明 `entry` 区域和 `RVA="0x13ec"` 的项目，最后移除 RegionVM 声明作 legacy 对照。三者均显示 `[V] 1400013EC EntryPoint` 及 `Compilation completed`，生成的文件逐字节相同（1,664,512 字节，SHA-256 `f35e97a1bf97f4f701ae1ca247da46268687a5c57a25d1848aadad5b7088aa29`）。项目、日志和 PE 在 `tmp/regionvm/m0-strict-dd40a830/`。该结果是 RVM-12 在固定基线上的失败见证。
+
+## 独立验收的当前边界
+
+M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.json`。其中绑定原始取证时的状态和散列。可运行的 Debug 原生、Virtualization、Ultra 为独立实验提供工程输入。已登记工程集内相同覆盖下的主 B 决策规则：比较同预算下的独立重建率，实测同分时选择 Virtualization，另列 Ultra。当前两项重建率均未知，主 B 尚未选定。规则、四项消融、样本分层、预算和门槛见协议草案。
+
+尚未取得独立方控制的至少 24 个隐藏工作负载、6 个业务域、至少 5 位独立分析者或小组、分配承诺和判卷资料。草案中这些字段保留为空，协议状态为 `not_frozen`。工程开发集的 23 个公开输入只用于工程验证。M8.2 与 M8.3 缺少实测，未报告恢复率、置信区间或保护强度。
 
 ## 产品与强度结论
 
