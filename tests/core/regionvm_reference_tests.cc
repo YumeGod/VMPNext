@@ -721,6 +721,143 @@ TEST(RegionVMReferenceTest, ValidatesMemoryFaultDirectionRangeAndOutcome)
 	EXPECT_EQ(SourceMemoryAccess::Write, preflight.memory_fault.access);
 }
 
+TEST(RegionVMReferenceTest, StructuralCheckRejectsFaultExitPortSubstitutions)
+{
+	auto load = MemoryMove(false);
+	load.opcode = cmMovsd;
+	load.bytes = {0xf2, 0x0f, 0x10, 0x01};
+	load.operands[0].native_kind = otXMMRegistr;
+	load.operands[0].width = 128;
+	const LeafFixture fixture(load);
+	std::vector<SourceRegionIR> regions;
+	ProjectError error;
+	ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error, SourceLiftMode::ScalarXmm)) << error.detail;
+	const auto &source = regions.front();
+	ASSERT_TRUE(source.tracks_xmm);
+	ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(source, fixture.ownership).status);
+	const auto &load_effect = source.effects.front();
+	ASSERT_EQ(SourceEffectKind::Load, load_effect.kind);
+	const auto &fault = load_effect.outcomes.back();
+	ASSERT_EQ(SourceOutcome::Fault, fault.kind);
+	const auto exit = source.edges.at(fault.edge.index).to.exit;
+
+	constexpr uint64_t base = 0x7000;
+	auto input = Input(base);
+	input.state.xmm[0].low = {64, 0x1122, ~uint64_t(0)};
+	input.state.xmm[0].high = {64, 0x3344, ~uint64_t(0)};
+	ReportedMemoryFault environment({SourceMemoryAccess::Read, true, base});
+	const auto original = ExecuteSourceRegion(source, input, environment);
+	ASSERT_EQ(SourceExecutionStatus::Fault, original.status) << original.detail;
+	EXPECT_EQ(17u, original.state.registers[regEAX].value);
+	EXPECT_EQ(0x1122u, original.state.xmm[0].low.value);
+	EXPECT_EQ(0x3344u, original.state.xmm[0].high.value);
+
+	auto altered = source;
+	auto &state = altered.exits.at(exit.index).state;
+	const auto expect_rejected = [&](const char *port) {
+		SCOPED_TRACE(port);
+		const auto result = VerifySourceStructure(altered, fixture.ownership);
+		EXPECT_EQ(SourceVerificationStatus::InvalidStructure, result.status);
+		EXPECT_EQ("source-fault-state", result.reason);
+		EXPECT_EQ(entry_rva, result.rva);
+		EXPECT_NE(std::string::npos, result.detail.find(port)) << result.detail;
+	};
+	state.registers[regEAX] = state.registers[regECX];
+	const auto substituted = ExecuteSourceRegion(altered, input, environment);
+	ASSERT_EQ(SourceExecutionStatus::Fault, substituted.status) << substituted.detail;
+	EXPECT_EQ(base, substituted.state.registers[regEAX].value);
+	RecordProperty("original_fault_rax", std::to_string(original.state.registers[regEAX].value));
+	RecordProperty("substituted_fault_rax", std::to_string(substituted.state.registers[regEAX].value));
+	expect_rejected("RAX");
+
+	const auto substitute = [&](const char *name, SourceValueId &slot, SourceValueId replacement) {
+		const auto prior = slot;
+		ASSERT_NE(prior, replacement);
+		slot = replacement;
+		expect_rejected(name);
+		slot = prior;
+	};
+	state = source.exits.at(exit.index).state;
+	substitute("CF", state.flags[static_cast<size_t>(SourceFlag::Carry)], state.flags[static_cast<size_t>(SourceFlag::Zero)]);
+	substitute("RFLAGS remainder", state.rflags_rest, state.registers[regEAX]);
+	substitute("XMM0 low", state.xmm[0].low, state.xmm[0].high);
+	substitute("XMM0 high", state.xmm[0].high, state.xmm[0].low);
+	substitute("effect token", state.token, load_effect.outcomes.front().token);
+}
+
+TEST(RegionVMReferenceTest, FaultRestorationUsesCompletedRepIterationsAndUnpoppedReturnStack)
+{
+	SourceInstruction repeated;
+	repeated.rva = entry_rva;
+	repeated.opcode = cmMovs;
+	repeated.prefix = cmRep;
+	repeated.bytes = {0xf3, 0xa4};
+	repeated.operands[0].width = 8;
+	const LeafFixture loop(repeated);
+	std::vector<SourceRegionIR> regions;
+	ProjectError error;
+	ASSERT_TRUE(LiftSourceRegions(loop.source, loop.ownership, regions, error)) << error.detail;
+	ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(regions.front(), loop.ownership).status);
+
+	struct RepeatEnvironment final : SourceEnvironment {
+		std::vector<uint64_t> committed;
+
+		SourceEffectReply Perform(const SourceEffectRequest &request) override
+		{
+			SourceEffectReply reply;
+			reply.outcome = SourceOutcome::Normal;
+			if (request.effect->kind == SourceEffectKind::Load)
+				reply.results.emplace_back(8, request.address & 255, 255);
+			else if (committed.empty())
+				committed.push_back(request.arguments.at(0).value);
+			else {
+				reply.outcome = SourceOutcome::Fault;
+				reply.memory_fault = {SourceMemoryAccess::Write, true, request.address};
+			}
+			return reply;
+		}
+	} repeat_environment;
+	auto input = Input(3);
+	input.state.registers[regESI].value = 0x6040;
+	input.state.registers[regEDI].value = 0x7000;
+	const auto interrupted = ExecuteSourceRegion(regions.front(), input, repeat_environment);
+	ASSERT_EQ(SourceExecutionStatus::Fault, interrupted.status) << interrupted.detail;
+	EXPECT_EQ((std::vector<uint64_t>{0x40}), repeat_environment.committed);
+	EXPECT_EQ(entry_rva, interrupted.origin.instruction_rva);
+	ASSERT_EQ(4u, interrupted.effects.size());
+	EXPECT_EQ(SourceEffectKind::Store, interrupted.effects[1].kind);
+	EXPECT_EQ(0x7000u, interrupted.effects[1].address);
+	EXPECT_EQ(SourceOutcome::Normal, interrupted.effects[1].outcome);
+	EXPECT_EQ(SourceEffectKind::Load, interrupted.effects[2].kind);
+	EXPECT_EQ(0x6041u, interrupted.effects[2].address);
+	EXPECT_EQ(SourceOutcome::Normal, interrupted.effects[2].outcome);
+	EXPECT_EQ(SourceEffectKind::Store, interrupted.effects[3].kind);
+	EXPECT_EQ(0x7001u, interrupted.effects[3].address);
+	EXPECT_EQ(SourceOutcome::Fault, interrupted.effects[3].outcome);
+	EXPECT_EQ(interrupted.effects[2].output_token, interrupted.effects[3].input_token);
+	EXPECT_EQ(2u, interrupted.state.registers[regECX].value);
+	EXPECT_EQ(0x6041u, interrupted.state.registers[regESI].value);
+	EXPECT_EQ(0x7001u, interrupted.state.registers[regEDI].value);
+
+	SourceInstruction nop;
+	nop.rva = entry_rva;
+	nop.opcode = cmNop;
+	nop.bytes = {0x90};
+	const LeafFixture leaf(nop);
+	ASSERT_TRUE(LiftSourceRegions(leaf.source, leaf.ownership, regions, error)) << error.detail;
+	ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(regions.front(), leaf.ownership).status);
+	ReportedMemoryFault bad_stack({SourceMemoryAccess::Read, true, stack_pointer + 2});
+	const auto blocked = ExecuteSourceRegion(regions.front(), Input(0), bad_stack);
+	ASSERT_EQ(SourceExecutionStatus::Fault, blocked.status) << blocked.detail;
+	EXPECT_EQ(entry_rva + 1, blocked.origin.instruction_rva);
+	EXPECT_EQ(stack_pointer, blocked.state.registers[regESP].value);
+	ReferenceEnvironment good_stack;
+	const auto returned = ExecuteSourceRegion(regions.front(), Input(0), good_stack);
+	ASSERT_EQ(SourceExecutionStatus::Returned, returned.status) << returned.detail;
+	EXPECT_EQ(outside_return, returned.destination.value);
+	EXPECT_EQ(stack_pointer + 8, returned.state.registers[regESP].value);
+}
+
 TEST(RegionVMReferenceTest, StructuralCheckRejectsFaultLocationAndEffectOrderMutations)
 {
 	LeafFixture fixture;

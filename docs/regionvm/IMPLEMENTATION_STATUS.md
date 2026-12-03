@@ -283,6 +283,8 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 ## 源程序归属的工程验证
 
+结构校验器现在逐项核对故障出口上的寄存器、标志、XMM 和效果令牌。此前一次同宽错接把故障时的 RAX 从 17 换成 28672，旧校验器仍接受该图。主仓 Debug 的两个定向用例确认错接被拒，也确认了重复复制和返回指令的故障现场：第二次复制写入失败时保留第一次写入，返回地址读取失败时 RSP 保持原值。记录见 `tmp/regionvm/source-fault-port-state-debug-01/two-cases.xml`。
+
 原工程的 ABI 回放现通过 `Core::AnalyzeRegionVMSource()` 读取同一套选区、原指令及调用合同。无脚本项目允许正式目标目录不存在；启用 Lua 的项目仍在隔离的暂存文件上执行冻结前钩子。分析在源结构核对后返回 `analyzed`。主仓 Debug 实测一个原 C 工程的三个字段与原生一致，回放与原生均返回 75。另一个工程从真实 Lua 钩子修改冻结配置，得到 `frozen-regionvm-config`，原目标保全。无外调的工程完成源分析后，要求调用帧的回放模式给出缺帧诊断。三例均未开始候选生成。普通严格编译复跑仍报 `backend-not-ready`，无发布回执。构建、输入和结果在 `tmp/regionvm/original-source-inspection-dev-01/`。
 
 源参考现在分别记录访存起点和环境报告的故障字节。主仓 Debug 回放原始 `M3RepMove` DLL 时，模拟权限在读区的 `0x6002` 和写区的 `0x5002` 首次拒绝访问，两次回放均报告了该字节。复制长度为零时没有故障。三个定向核心用例覆盖了操作数内部字节、访问方向和无效环境应答。输入、回放输出和构建耗时见 `tmp/regionvm/source-memory-fault-detail-dev-01/`。本记录对应源参考模型。

@@ -406,8 +406,17 @@ void Verification::CheckEffect(const SourceEffect &effect, const SourceBlock &bl
 			Require(edge.role == SourceEdgeRole::Fault && outcome.results.empty() && edge.from.position == effect.point.position,
 				"source-fault-position", "A source fault is attached outside its exact effect position");
 			const auto &exit = ir.exits.at(edge.to.exit.index);
-			Require(exit.origin.instruction_rva == effect.origin.instruction_rva && exit.origin.substep == effect.origin.substep &&
-				exit.state.token == outcome.token, "source-fault-position", "A fault exit lost the originating operation or token");
+			Require(exit.origin.instruction_rva == effect.origin.instruction_rva && exit.origin.substep == effect.origin.substep,
+				"source-fault-position", "A fault exit lost the originating instruction or substep");
+			// The block input already includes any completed REP iterations.
+			ForMachinePort(block.input, ir.tracks_xmm, [&](MachinePort port) {
+				const auto expected = port.kind == MachinePort::Token ? outcome.token : port.Value(block.input);
+				const auto actual = port.Value(exit.state);
+				if (actual != expected)
+					throw InvalidSource("source-fault-state", "Fault edge " + std::to_string(edge.id.index) +
+						" binds " + port.Name() + " to SSA value " + std::to_string(actual.index) +
+						" instead of " + std::to_string(expected.index));
+			});
 			continue;
 		}
 		next = outcome.token;
