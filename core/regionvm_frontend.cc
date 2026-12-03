@@ -693,6 +693,7 @@ bool AddMemberRoots(const ImageView &image, const SelectionPlan &selection, cons
 	for (size_t i = 0; i < selection.members.size(); ++i) {
 		const auto &member = selection.members[i];
 		const auto &selector = member.selector;
+		error.member_declaration = selector.location;
 		if (!selector.map_address.empty()) {
 			auto current = loaded.GetAddressListByName(selector.map_address, true);
 			auto found = raw_map.find(selector.map_address);
@@ -710,6 +711,7 @@ bool AddMemberRoots(const ImageView &image, const SelectionPlan &selection, cons
 					"The declared external entry is not in file-backed executable code", selector.raw);
 			AddRoot(analysis, rva, SourceRootKind::ExplicitExternalEntry, true, true, member.rva, 0, false, selector.raw);
 		}
+		error.member_declaration = {};
 	}
 	return true;
 }

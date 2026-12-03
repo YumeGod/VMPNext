@@ -147,8 +147,10 @@ bool MatchCallbacks(const InterfaceTable &interfaces, const SelectionPlan &selec
 		const auto entry = std::find_if(ownership.public_entries.begin(), ownership.public_entries.end(), [&](const RegionEntry &candidate) {
 			return candidate.rva == member->rva && candidate.region_id == descriptor.region;
 		});
-		if (entry == ownership.public_entries.end())
+		if (entry == ownership.public_entries.end()) {
+			error.member_declaration = member->selector.location;
 			return Fail(error, descriptor.entry.location, "unproved-callback-entry", "Callback has no approved public entry in the original code", descriptor.entry.raw);
+		}
 		BoundCallback callback;
 		callback.descriptor_id = descriptor.id;
 		callback.region_id = descriptor.region;
@@ -337,6 +339,7 @@ bool BindRegionInterfaces(const ProjectConfig &project, const SelectionPlan &sel
 	}
 	for (const Region &region : project.regions) {
 		for (const CallSite &declaration : region.call_sites) {
+			error.source.SetSite(region.id, declaration.rva);
 			if (internal_calls.count(declaration.rva))
 				return Fail(error, declaration.location, "external-target-owned-by-region", "CallSite overrides a call to owned code", declaration.raw);
 			const auto site = sites.find(declaration.rva);
@@ -348,16 +351,19 @@ bool BindRegionInterfaces(const ProjectConfig &project, const SelectionPlan &sel
 			site->second.declarations.push_back({&declaration, descriptor->second});
 		}
 	}
+	error.source = {};
 	if (!MatchCallbacks(project.interfaces, selection, ownership, plan, error))
 		return false;
 	PhysicalEdges outgoing;
 	for (const SourceControlEdge &edge : source.edges)
 		outgoing[edge.from_rva].push_back(&edge);
 	for (const auto &row : sites) {
+		error.source.SetSite(row.second.region, row.first);
 		if (internal_calls.count(row.first))
 			return Fail(error, SourceLocation(), "incompatible-call-target-ownership", "One finite target set combines owned and external code", SiteName(row.second.region, row.first));
 		if (!MatchSite(row.first, row.second, project.interfaces, source, outgoing, plan, error))
 			return false;
+		error.source = {};
 	}
 	plan.matched = true;
 	return true;

@@ -639,6 +639,8 @@ bool AnalyzeRegionVMArchitecture(IArchitecture &architecture, const CompileOptio
 		build.source_verifications->push_back(VerifySourceStructure(region, *build.ownership_plan));
 		const SourceVerification &result = build.source_verifications->back();
 		if (result.status == SourceVerificationStatus::InvalidStructure) {
+			if (result.rva)
+				build.error.source.SetSite(region.region_id, result.rva);
 			const std::string selector = result.rva ? "Region=" + region.region_id + ", RVA=" + project_xml::FormatRva(result.rva) : region.region_id;
 			return project_xml::Fail(build.error, SourceLocation(), result.reason, result.detail, selector);
 		}
@@ -656,6 +658,7 @@ bool CompileRegionVMArchitecture(IArchitecture &architecture, CompileOptions &op
 	for (const SourceRegionIR &region : *build.source_regions) {
 		if (region.tracks_xmm) {
 			build.stage = "backend";
+			build.error.source.region_id = region.region_id;
 			return project_xml::Fail(build.error, SourceLocation(), "unsupported-backend-xmm-state",
 				"The RegionVM backend cannot yet carry scalar XMM source state", "Region=" + region.region_id);
 		}
@@ -665,8 +668,10 @@ bool CompileRegionVMArchitecture(IArchitecture &architecture, CompileOptions &op
 	for (const SourceRegionIR &source : *build.source_regions) {
 		RegionRewrite rewrite;
 		rewrite.region_id = source.region_id;
-		if (!PlanRegionCandidates(source, rewrite.candidates, build.error))
+		if (!PlanRegionCandidates(source, rewrite.candidates, build.error)) {
+			build.error.source.region_id = source.region_id;
 			return false;
+		}
 		build.region_rewrites->push_back(std::move(rewrite));
 	}
 #ifdef _WIN32

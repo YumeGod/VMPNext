@@ -213,6 +213,59 @@ TEST(RegionVMReportTest, RecordsSeparatePrivateRunsAndEscapesUtf8Json)
 	EXPECT_EQ(std::string::npos, evidence.find(second.run_id));
 }
 
+TEST(RegionVMReportTest, AssociatesOnlyAUniqueOriginalSourceOwnerWithTheMemberFailure)
+{
+	ScratchDirectory scratch;
+	ASSERT_FALSE(scratch.root().empty());
+	BuildResult result;
+	result.requested = true;
+	result.declarations_captured = true;
+	result.requested_regions = 1;
+	result.stage = "backend";
+	result.status = "unsupported";
+	result.reason = "backend-not-ready";
+	result.detail = "Fixture source failure";
+	for (const uint32_t rva : {0x1000u, 0x1010u}) {
+		ReportMember member;
+		member.region_id = "math";
+		member.input_selector = rva == 0x1000 ? "RVA=0x1000" : "RVA=0x1010";
+		member.source_rva = rva;
+		member.resolved = true;
+		member.frozen = true;
+		result.members.push_back(member);
+	}
+	const auto ownership = std::make_shared<RegionOwnershipPlan>();
+	ownership->accepted = true;
+	ownership->instructions.emplace(0x1020, OwnedSourceInstruction{"math", {0x1010}});
+	result.ownership_plan = ownership;
+	result.diagnostic_source.SetSite("math", 0x1020);
+	for (const char *mode : {"unique", "shared", "region"}) {
+		SCOPED_TRACE(mode);
+		if (std::string(mode) == "shared")
+			ownership->instructions.at(0x1020).member_rvas.push_back(0x1000);
+		if (std::string(mode) == "region")
+			result.diagnostic_source.has_rva = false;
+		std::string error, coverage;
+		ASSERT_TRUE(WriteBuildResult(result, scratch.root(), error)) << error;
+		scratch.AddRun(result);
+		ASSERT_TRUE(ReadText(result.directory, "coverage.json", coverage));
+		const auto begin = coverage.find("\"input_selector\": \"RVA=0x1010\"");
+		ASSERT_NE(std::string::npos, begin);
+		const auto row = coverage.substr(begin, coverage.find('\n', begin) - begin);
+		EXPECT_NE(std::string::npos, row.find("\"status\": \"frozen\", \"execution_status\": \"not_run\""));
+		if (std::string(mode) == "unique") {
+			EXPECT_NE(std::string::npos, row.find("\"reason\": \"backend-not-ready\""));
+			EXPECT_NE(std::string::npos, row.find("\"failure_stage\": \"backend\", \"failure_status\": \"unsupported\""));
+			EXPECT_NE(std::string::npos, row.find("\"source_rva\": 4128"));
+			EXPECT_EQ(std::string::npos, coverage.find("\"region_id\": null"));
+		} else {
+			EXPECT_NE(std::string::npos, row.find("\"reason\": null"));
+			EXPECT_NE(std::string::npos, coverage.find("\"region_id\": null"));
+			EXPECT_NE(std::string::npos, coverage.find("\"diagnostic_region_id\": \"math\""));
+		}
+	}
+}
+
 TEST(RegionVMReportTest, RejectsInvalidRootAndDataWithoutPublishingRunId)
 {
 	ScratchDirectory scratch;

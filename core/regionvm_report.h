@@ -58,6 +58,8 @@ struct ReportMember {
 	std::string region_id;
 	std::string input_selector;
 	std::string member;
+	SourceLocation declaration;
+	bool parsed = true;
 	bool resolved = false;
 	bool frozen = false;
 	uint32_t source_rva = 0;
@@ -87,6 +89,7 @@ struct BuildResult {
 #endif
 	std::string diagnostic_selector;
 	ProjectDiagnosticSource diagnostic_source;
+	SourceLocation diagnostic_member_declaration;
 	std::string project_sha256;
 	std::string input_sha256;
 	std::string configuration_sha256;

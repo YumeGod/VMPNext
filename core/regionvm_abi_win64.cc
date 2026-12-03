@@ -1141,6 +1141,7 @@ bool RejectWin64StackObservations(const SourceAnalysis &source, const RegionOwne
 			return true;
 		});
 		if (observation != ObservedStackUse::None) {
+			error.source.SetSite(region, flow.failed_pc);
 			const std::string selector = "Region=" + region + ", RVA=" + project_xml::FormatRva(flow.failed_pc);
 			if (observation == ObservedStackUse::ReturnSlot)
 				return Fail(error, SourceLocation(), "stack-return-address-observed",
@@ -1163,6 +1164,7 @@ bool ProveWin64CallFrames(const ProjectConfig &project, const SelectionPlan &sel
 		descriptors.emplace(call.id, &call);
 	const FrameGraph graph(source, ownership, bindings);
 	for (const BoundCallSite &site : bindings.sites) {
+		error.source.SetSite(site.region_id, site.instruction_rva);
 		const std::string selector = "Region=" + site.region_id + ", RVA=" + project_xml::FormatRva(site.instruction_rva);
 		Win64CallFrame ground;
 		ground.call_rva = site.instruction_rva;
@@ -1196,6 +1198,7 @@ bool ProveWin64CallFrames(const ProjectConfig &project, const SelectionPlan &sel
 			}
 			frames.push_back(std::move(witness));
 		}
+		error.source = {};
 	}
 	return true;
 }

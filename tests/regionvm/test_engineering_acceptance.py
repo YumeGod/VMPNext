@@ -1,6 +1,7 @@
 """Regression tests for engineering evidence decisions that do not require MSBuild."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import sys
@@ -148,6 +149,17 @@ class EngineeringEvidenceTest(unittest.TestCase):
         write_json(report / "coverage.json", coverage)
         declared = [(item["region_id"], item["input_selector"]) for item in records]
         self.assertEqual(request_coverage(row, output, declared)["records"], records)
+        records[0]["parsed"] = True
+        records[1]["parsed"] = False
+        coverage["denominator"]["parsed"] = 1
+        (report / "coverage.json").write_text(json.dumps(coverage), encoding="utf-8")
+        self.assertEqual(request_coverage(row, output, declared)["records"], records)
+        coverage["denominator"]["parsed"] = 2
+        (report / "coverage.json").write_text(json.dumps(coverage), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Coverage count differs"):
+            request_coverage(row, output, declared)
+        coverage["denominator"]["parsed"] = 1
+        (report / "coverage.json").write_text(json.dumps(coverage), encoding="utf-8")
         with self.assertRaises(ValueError):
             request_coverage(row, output, declared[:1])
         (report / "evidence.json").unlink()

@@ -518,6 +518,7 @@ bool VerifyReviewedInterfaces(const ProjectConfig &project, IArchitecture &image
 	}
 	std::set<std::string> verified_callbacks;
 	for (const BoundCallSite &site : bindings.sites) {
+		error.source.SetSite(site.region_id, site.instruction_rva);
 		for (const BoundCallTarget &target : site.targets) {
 			const auto call = std::find_if(project.interfaces.calls.begin(), project.interfaces.calls.end(), [&](const CallDescriptor &descriptor) {
 				return descriptor.id == target.descriptor_id;
@@ -551,6 +552,7 @@ bool VerifyReviewedInterfaces(const ProjectConfig &project, IArchitecture &image
 			verified.push_back(std::move(contract));
 		}
 	}
+	error.source = {};
 	for (const BoundCallback &callback : bindings.callbacks) {
 		if (!verified_callbacks.count(callback.descriptor_id))
 			return Fail(error, SourceLocation(), "unverified-effect-claim", "Original callback address does not prove the declared callback lifetime", callback.descriptor_id);

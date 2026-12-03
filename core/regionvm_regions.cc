@@ -135,6 +135,7 @@ bool OwnershipBuilder::Fail(const std::string &reason, const std::string &detail
 		selector += ", related RVA=" + project_xml::FormatRva(*conflict);
 	if (member)
 		selector = "Region=" + member->region_id + ", " + member->selector.raw + ", " + selector;
+	error_.source.SetSite(member ? member->region_id : std::string(), rva);
 	return project_xml::Fail(error_, member ? member->selector.location : SourceLocation(), reason, detail, selector);
 }
 
@@ -258,8 +259,11 @@ bool OwnershipBuilder::ClaimFrom(const SelectedMember &member, uint32_t entry_rv
 				"A selected control path does not reach an original instruction boundary", rva, &member,
 				containing ? &containing->rva : nullptr);
 		}
-		if (!CheckExceptionPath(member, source_.instructions.at(rva), local))
+		if (!CheckExceptionPath(member, source_.instructions.at(rva), local)) {
+			if (member.rva == rva)
+				error_.member_declaration = member.selector.location;
 			return false;
+		}
 		if (local_scope && rva >= local_scope->begin_rva && rva < local_scope->end_rva) {
 			reached_scope = true;
 			const uint32_t first_cleanup = cleanup && rva >= cleanup->begin_rva && rva < cleanup->end_rva ?
@@ -358,6 +362,7 @@ bool OwnershipBuilder::AddExplicitEntries()
 		if (found == members_.end())
 			return Fail("unproven-external-entry", "The explicit entry has no selected member origin", root.rva, nullptr, &root.origin_rva);
 		const SelectedMember &member = *found->second;
+		error_.member_declaration = member.selector.location;
 		if (!IsVerifiedEntry(source_, root.rva))
 			return Fail("entry-not-instruction-boundary", "The explicit external entry is not an original instruction boundary", root.rva, &member);
 		const OwnedSourceInstruction *owner = FindOwner(root.rva);
@@ -368,6 +373,7 @@ bool OwnershipBuilder::AddExplicitEntries()
 			return Fail("unproven-external-entry", "The explicit entry is outside the member's proven code", root.rva, &member);
 		if (owner && owner->region_id != member.region_id)
 			return Fail("conflicting-region-ownership", "The explicit entry targets code assigned to another region", root.rva, &member);
+		error_.member_declaration = {};
 		if (!reachable_from_member && !ClaimFrom(member, root.rva))
 			return false;
 		AddEntry(root.rva, &root, nullptr);
@@ -711,8 +717,10 @@ bool OwnershipBuilder::Build()
 	if (members_.empty())
 		return project_xml::Fail(error_, SourceLocation(), "empty-region-selection", "No selected members to plan");
 	for (const auto &member : members_) {
-		if (!CheckMemberEntry(*member.second))
+		if (!CheckMemberEntry(*member.second)) {
+			error_.member_declaration = member.second->selector.location;
 			return false;
+		}
 	}
 	for (const SourceTargetSet &set : source_.complete_target_sets) {
 		if (!target_sets_.emplace(set.dispatch_rva, &set).second)

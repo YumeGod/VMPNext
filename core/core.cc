@@ -506,7 +506,9 @@ void Core::SetRegionVMFailure(const std::string &reason, const std::string &deta
 		"unsupported" : "error";
 	regionvm_result_->reason = reason;
 	regionvm_result_->detail = detail;
+	regionvm_result_->diagnostic_selector.clear();
 	regionvm_result_->diagnostic_source = {};
+	regionvm_result_->diagnostic_member_declaration = {};
 }
 
 void Core::NotifyProjectError(const std::string &path, const regionvm::ProjectError &error)
@@ -516,23 +518,44 @@ void Core::NotifyProjectError(const std::string &path, const regionvm::ProjectEr
 		SetRegionVMFailure(error.reason, error.detail);
 		regionvm_result_->diagnostic_selector = error.selector;
 		regionvm_result_->diagnostic_source = error.source;
+		regionvm_result_->diagnostic_member_declaration = error.member_declaration;
 		if (!error.project_sha256.empty())
 			regionvm_result_->project_sha256 = error.project_sha256;
 	}
 	Notify(mtError, NULL, ProjectErrorMessage(path, error));
 }
 
+static void RecordRequestedMember(regionvm::BuildResult &result, const std::string &region, const regionvm::Selector &selector, bool parsed)
+{
+	regionvm::ReportMember member;
+	member.region_id = region;
+	member.input_selector = selector.raw;
+	member.member = selector.map_address;
+	member.declaration = selector.location;
+	member.parsed = parsed;
+	result.members.push_back(std::move(member));
+}
+
 static void RecordSelectionRequest(const regionvm::SelectionRequest &request, regionvm::BuildResult &result)
 {
 	result.declarations_captured = true;
 	result.requested_regions = request.regions.size();
-	for (const regionvm::Region &region : request.regions) {
-		for (const regionvm::Selector &selector : region.members) {
-			regionvm::ReportMember member;
-			member.region_id = region.id;
-			member.input_selector = selector.raw;
-			member.member = selector.map_address;
-			result.members.push_back(std::move(member));
+	for (const auto &region : request.regions) {
+		for (const auto &selector : region.members)
+			RecordRequestedMember(result, region.id, selector, true);
+	}
+}
+
+static void RecordRejectedSelectionRequest(const TiXmlDocument &document, size_t parsed, regionvm::BuildResult &result)
+{
+	const auto *regions = document.RootElement()->FirstChildElement("Protection")->FirstChildElement("Regions");
+	result.declarations_captured = true;
+	for (const auto *region = regions->FirstChildElement("Region"); region; region = region->NextSiblingElement("Region")) {
+		++result.requested_regions;
+		const char *id = region->Attribute("Id");
+		for (const auto *node = region->FirstChildElement("Member"); node; node = node->NextSiblingElement("Member")) {
+			const auto selector = regionvm::project_xml::CaptureSelector(*node);
+			RecordRequestedMember(result, id ? id : "", selector, result.members.size() < parsed);
 		}
 	}
 }
@@ -586,6 +609,8 @@ bool Core::Open(const std::string &file_name, const std::string &user_project_fi
 			document, config, project_input, project_error);
 	}
 	if (project_format == ProjectFormat::Error) {
+		if (project_error.region_declarations_available)
+			RecordRejectedSelectionRequest(document, project_error.parsed_members, *regionvm_result_);
 		NotifyProjectError(project_file_name_, project_error);
 		return false;
 	}
@@ -689,9 +714,18 @@ bool Core::Open(const std::string &file_name, const std::string &user_project_fi
 #endif
 		if (request.regions.empty()) {
 			selection.procedures = std::move(request.procedures);
-		} else if (!ResolveSelections(input_file_, request, selection, project_error)) {
-			NotifyProjectError(project_file_name_, project_error);
-			return false;
+		} else {
+			std::vector<uint32_t> resolved_members;
+			const bool resolved = ResolveSelections(input_file_, request, selection, project_error, &resolved_members);
+			for (size_t index = 0; index < resolved_members.size(); ++index) {
+				ReportMember &record = regionvm_result_->members.at(index);
+				record.resolved = true;
+				record.source_rva = resolved_members[index];
+			}
+			if (!resolved) {
+				NotifyProjectError(project_file_name_, project_error);
+				return false;
+			}
 		}
 	}
 
@@ -710,11 +744,6 @@ bool Core::Open(const std::string &file_name, const std::string &user_project_fi
 		if (is_regionvm && !selection.members.empty() && !MaterializeSelections(*input_file_, selection, project_error, project_folders)) {
 			NotifyProjectError(project_file_name_, project_error);
 			return false;
-		}
-		for (size_t index = 0; index < selection.members.size(); ++index) {
-			ReportMember &record = regionvm_result_->members.at(index);
-			record.resolved = true;
-			record.source_rva = selection.members[index].rva;
 		}
 	} else if (project_format == ProjectFormat::Ini) {
 		if (!LoadFromIni(project_file_name_.c_str())) {
@@ -1926,6 +1955,7 @@ bool Core::RunRegionVMOperation(bool source_only)
 #endif
 	report.diagnostic_selector.clear();
 	report.diagnostic_source = {};
+	report.diagnostic_member_declaration = {};
 	report.run_id.clear();
 	report.directory.clear();
 	report.input_sha256.clear();

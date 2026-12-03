@@ -82,7 +82,8 @@ struct SelectionCheckpoint {
 };
 
 SelectionRequest CaptureSelectionRequest(const ProjectConfig &config, const TiXmlDocument &document);
-bool ResolveSelections(const IFile *image, const SelectionRequest &request, SelectionPlan &result, ProjectError &error);
+bool ResolveSelections(const IFile *image, const SelectionRequest &request, SelectionPlan &result, ProjectError &error,
+	std::vector<uint32_t> *resolved_members = nullptr);
 bool MaterializeSelections(IFile &image, const SelectionPlan &plan, ProjectError &error,
 	const std::vector<Folder *> &project_folders = {});
 bool IsMemberOnlySelection(const SelectionPlan &plan, const IArchitecture &architecture, const IFunction &function);

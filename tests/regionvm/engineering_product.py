@@ -78,7 +78,12 @@ def request_coverage(row, output, declared):
     if Counter((item["region_id"], item["input_selector"]) for item in records) != Counter(declared):
         raise ValueError("Coverage differs from the original project declarations")
     count = coverage["denominator"]
-    if declared and (count["requested"] != len(declared) or count["parsed"] != len(declared)):
+    parsed = len(declared)
+    if any("parsed" in item for item in records):
+        if any(type(item.get("parsed")) is not bool for item in records):
+            raise ValueError("Coverage contains invalid member parse states")
+        parsed = sum(item["parsed"] for item in records)
+    if declared and (count["requested"] != len(declared) or count["parsed"] != parsed):
         raise ValueError("Coverage count differs from the original project declarations")
     if any(count[key] is not None and (type(count[key]) is not int or not 0 <= count[key] <= len(records))
            for key in ("requested", "parsed", "resolved", "frozen", "materialized", "linked", "verified")):

@@ -104,6 +104,7 @@ std::string SelectedLocation(const SelectedMember &member)
 
 bool MemberConflict(ProjectError &error, const SelectedMember &member, const std::string &detail)
 {
+	error.member_declaration = member.selector.location;
 	return Fail(error, member.selector.location, "region-selection-conflict", detail, SelectedLocation(member));
 }
 
@@ -181,6 +182,7 @@ std::vector<uint64_t> ProcedureTargets(const IArchitecture &architecture, const 
 
 bool ProcedureConflict(ProjectError &error, const SelectedMember &member, const ProcedureDeclaration &procedure, const std::string &detail)
 {
+	error.member_declaration = member.selector.location;
 	return Fail(error, procedure.location, "region-selection-conflict",
 		"Procedure [" + procedure.raw_selector + "] " + detail, SelectedLocation(member));
 }
@@ -249,14 +251,18 @@ bool BindProcedures(const IArchitecture &architecture, SelectionPlan &plan, cons
 {
 	for (size_t index = 0; index < plan.procedures.size(); ++index) {
 		const auto &procedure = plan.procedures[index];
-		for (uint64_t address : ProcedureTargets(architecture, procedure)) {
+		const auto targets = ProcedureTargets(architecture, procedure);
+		for (uint64_t address : targets) {
 			const auto owner = owners.find(address);
 			if (owner == owners.end())
 				continue;
 			auto &member = plan.members[owner->second];
 			if ((member.procedure_indices.empty() || member.procedure_indices.back() != index) &&
-				!BindProcedure(plan, index, member, error))
+				!BindProcedure(plan, index, member, error)) {
+				if (std::any_of(targets.begin(), targets.end(), [&](uint64_t target) { return target != address && owners.count(target); }))
+					error.member_declaration = {};
 				return false;
+			}
 		}
 	}
 	return true;
@@ -269,8 +275,10 @@ bool CheckEffectiveMember(const IArchitecture &architecture, const SelectedMembe
 	if (!function->need_compile() || function->compilation_type() != ctVirtualization)
 		return MemberConflict(error, member, "Effective function has CompilationType=" + std::to_string(function->compilation_type()) +
 			", IncludedInCompilation=" + (function->need_compile() ? "true" : "false"));
-	if (!IsCodeEntry(function->type()) || !function->entry() || function->entry()->address() != member.address)
+	if (!IsCodeEntry(function->type()) || !function->entry() || function->entry()->address() != member.address) {
+		error.member_declaration = member.selector.location;
 		return Fail(error, member.selector.location, "unproven-member-entry", "Function reader could not establish the requested entry", SelectedLocation(member));
+	}
 	const auto *symbols = architecture.map_function_list();
 	if (!member.selector.map_address.empty() && symbols->GetAddressListByName(member.selector.map_address, true) != member.map_candidates)
 		return MemberConflict(error, member, "The original Member MapAddress lookup changed");
@@ -339,8 +347,11 @@ SelectionRequest CaptureSelectionRequest(const ProjectConfig &config, const TiXm
 	return request;
 }
 
-bool ResolveSelections(const IFile *image, const SelectionRequest &request, SelectionPlan &result, ProjectError &error)
+bool ResolveSelections(const IFile *image, const SelectionRequest &request, SelectionPlan &result, ProjectError &error,
+	std::vector<uint32_t> *resolved_members)
 {
+	if (resolved_members)
+		resolved_members->clear();
 	if (request.regions.empty())
 		return Fail(error, SourceLocation(), "empty-region-selection", "RegionVM requires at least one region with a member");
 	for (const auto &region : request.regions) {
@@ -359,8 +370,12 @@ bool ResolveSelections(const IFile *image, const SelectionRequest &request, Sele
 	for (const auto &region : request.regions) {
 		for (const auto &selector : region.members) {
 			SelectedMember member;
-			if (!ResolveMember(*architecture, region, selector, member, error))
+			if (!ResolveMember(*architecture, region, selector, member, error)) {
+				error.member_declaration = selector.location;
 				return false;
+			}
+			if (resolved_members)
+				resolved_members->push_back(member.rva);
 			const auto inserted = owners.emplace(member.address, plan.members.size());
 			if (!inserted.second) {
 				const auto &first = plan.members[inserted.first->second];

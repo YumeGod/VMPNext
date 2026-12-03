@@ -1695,6 +1695,7 @@ bool LiftBuilder::Unsupported(ProjectError &error, const char *detail)
 	if (block_) {
 		diagnostic.source_rva = block_->origin.instruction_rva;
 		diagnostic.has_source_rva = true;
+		error.source.SetSite(region_.region_id, diagnostic.source_rva);
 	}
 	region_.diagnostics.push_back(diagnostic);
 	const std::string selector = diagnostic.has_source_rva ? "RVA=" + project_xml::FormatRva(diagnostic.source_rva) : region_.region_id;

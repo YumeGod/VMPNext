@@ -232,7 +232,8 @@ std::string EvidenceJson(const BuildResult &result, const std::string &id)
 		",\n  \"reason\": " + StringValue(result.reason) +
 		",\n  \"detail\": " + StringValue(result.detail) +
 		",\n  \"diagnostic_selector\": " + StringValue(result.diagnostic_selector) +
-		",\n  \"diagnostic_source\": " + (result.diagnostic_source.region_id.empty() ? "null" : "{" + DiagnosticSourceFields(result.diagnostic_source) + "}") +
+		",\n  \"diagnostic_source\": " + (result.diagnostic_source.region_id.empty() && !result.diagnostic_source.has_rva ?
+			"null" : "{" + DiagnosticSourceFields(result.diagnostic_source) + "}") +
 		",\n  \"project_sha256\": " + StringValue(result.project_sha256) +
 		",\n  \"input_sha256\": " + StringValue(result.input_sha256) +
 		",\n  \"input_pe_sha256\": " + StringValue(result.input_sha256) +
@@ -260,14 +261,48 @@ std::string EvidenceJson(const BuildResult &result, const std::string &id)
 	return json;
 }
 
+const ReportMember *FindDiagnosticMember(const BuildResult &result)
+{
+	const auto find_unique = [&](const auto &matches) -> const ReportMember * {
+		const ReportMember *match = nullptr;
+		for (const ReportMember &member : result.members) {
+			if (matches(member)) {
+				if (match)
+					return nullptr;
+				match = &member;
+			}
+		}
+		return match;
+	};
+	const SourceLocation &declaration = result.diagnostic_member_declaration;
+	if (declaration.row > 0 && declaration.column > 0) {
+		return find_unique([&](const ReportMember &member) {
+			return member.declaration.row == declaration.row && member.declaration.column == declaration.column &&
+				member.declaration.path == declaration.path;
+		});
+	}
+	const ProjectDiagnosticSource &source = result.diagnostic_source;
+	if (!source.has_rva || !result.ownership_plan || !result.ownership_plan->accepted)
+		return nullptr;
+	const auto owner = result.ownership_plan->instructions.find(source.rva);
+	if (owner == result.ownership_plan->instructions.end() || owner->second.member_rvas.size() != 1 ||
+		(!source.region_id.empty() && source.region_id != owner->second.region_id))
+		return nullptr;
+	return find_unique([&](const ReportMember &member) {
+		return member.resolved && member.region_id == owner->second.region_id && member.source_rva == owner->second.member_rvas.front();
+	});
+}
+
 std::string CoverageJson(const BuildResult &result, const std::string &id)
 {
+	const size_t parsed = std::count_if(result.members.begin(), result.members.end(), [](const ReportMember &member) { return member.parsed; });
 	const size_t resolved = std::count_if(result.members.begin(), result.members.end(), [](const ReportMember &member) { return member.resolved; });
 	const size_t frozen = std::count_if(result.members.begin(), result.members.end(), [](const ReportMember &member) { return member.frozen; });
 	const auto quantity = [&result](size_t count) { return result.declarations_captured ? std::to_string(count) : "null"; };
 	const std::string verified = result.staged_image_verified ? quantity(result.members.size()) : "null";
 	const BuildSeed &seed = result.build_seed;
 	const bool seed_available = seed.mode != BuildSeedMode::Unavailable;
+	const ReportMember *failed_member = result.reason.empty() ? nullptr : FindDiagnosticMember(result);
 	std::string json = "{\n  \"schema_version\": 1,\n  \"scope\": \"build\",\n  \"schema_kind\": \"regionvm-build-request-coverage\",\n  \"run_id\": " + JsonString(id) +
 		",\n  \"requested_profile\": " + (result.requested && result.declarations_captured ? "\"max\"" : "null") +
 		",\n  \"actual_profile\": " + (result.max_profile_verified ? "\"max\"" : "null") +
@@ -277,7 +312,7 @@ std::string CoverageJson(const BuildResult &result, const std::string &id)
 		",\n  \"verified_staged_pe_sha256\": " + StringValue(result.staged_image_verified ? result.output_sha256 : std::string()) +
 		",\n  \"requested_regions\": " + quantity(result.requested_regions) +
 		",\n  \"denominator\": {\"requested\": " + quantity(result.members.size()) +
-		", \"parsed\": " + quantity(result.members.size()) +
+		", \"parsed\": " + quantity(parsed) +
 		", \"resolved\": " + quantity(resolved) +
 		", \"frozen\": " + quantity(frozen) +
 		", \"materialized\": " + verified + ", \"linked\": " + verified + ", \"verified\": " + verified + "},\n  \"records\": [";
@@ -286,10 +321,11 @@ std::string CoverageJson(const BuildResult &result, const std::string &id)
 		json += std::string(separator) + "\n    {\"region_id\": " + StringValue(member.region_id) +
 			", \"input_selector\": " + StringValue(member.input_selector) +
 			", \"member\": " + StringValue(member.member) +
+			", \"parsed\": " + (member.parsed ? "true" : "false") +
 			", \"source_rva\": " + (member.resolved ? std::to_string(member.source_rva) : "null") +
 			", \"stage\": " + (member.native.entry_rva ? "\"verification\"" : (member.frozen ? "\"freeze\"" : (member.resolved ? "\"resolve\"" : "\"request\""))) +
 			", \"status\": " + (member.native.entry_rva ? "\"verified\"" : (member.frozen ? "\"frozen\"" : (member.resolved ? "\"resolved\"" : "\"requested\""))) +
-			", \"selected_backend\": " + (member.native.entry_rva ? "\"regionvm\"" : "null") +
+			", \"execution_status\": \"not_run\", \"selected_backend\": " + (member.native.entry_rva ? "\"regionvm\"" : "null") +
 			", \"installed_entry_rva\": " + (member.native.entry_rva ? std::to_string(member.native.entry_rva) : "null") +
 			", \"native_code\": [";
 		const char *range_separator = "";
@@ -297,11 +333,27 @@ std::string CoverageJson(const BuildResult &result, const std::string &id)
 			json += std::string(range_separator) + "{\"rva\":" + std::to_string(range.rva) + ",\"size\":" + std::to_string(range.size) + "}";
 			range_separator = ",";
 		}
-		json += "], \"reason\": null, \"detail\": null}";
+		json += "]";
+		if (member.declaration.row > 0 && member.declaration.column > 0) {
+			json += ", \"declaration\": {\"row\": " + std::to_string(member.declaration.row) +
+				", \"column\": " + std::to_string(member.declaration.column) + "}";
+		}
+		if (&member == failed_member) {
+			json += ", \"reason\": " + JsonString(result.reason) + ", \"detail\": " + StringValue(result.detail) +
+				", \"failure_stage\": " + StringValue(result.stage) + ", \"failure_status\": " + StringValue(result.status);
+			if (result.diagnostic_source.has_rva)
+				json += ", \"diagnostic_source\": {" + DiagnosticSourceFields(result.diagnostic_source) + "}";
+		} else {
+			json += ", \"reason\": null, \"detail\": null";
+		}
+		json += "}";
 		separator = ",";
 	}
-	if (!result.reason.empty()) {
-		json += std::string(separator) + "\n    {" + DiagnosticSourceFields(result.diagnostic_source) +
+	if (!result.reason.empty() && !failed_member) {
+		ProjectDiagnosticSource project_source = result.diagnostic_source;
+		project_source.region_id.clear();
+		json += std::string(separator) + "\n    {" + DiagnosticSourceFields(project_source) +
+			", \"diagnostic_region_id\": " + StringValue(result.diagnostic_source.region_id) +
 			", \"input_selector\": " + StringValue(result.diagnostic_selector) + ", \"member\": null, \"stage\": " + StringValue(result.stage) +
 			", \"status\": " + StringValue(result.status) + ", \"reason\": " + JsonString(result.reason) +
 			", \"detail\": " + StringValue(result.detail) + "}";

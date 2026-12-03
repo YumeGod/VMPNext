@@ -115,15 +115,17 @@ std::string FormatRva(uint32_t rva)
 	return text;
 }
 
-bool ReadSelector(const TiXmlElement &node, Selector &selector, ProjectError &error)
+Selector CaptureSelector(const TiXmlElement &node)
 {
 	const char *name = node.Attribute("MapAddress");
 	const char *rva = node.Attribute("RVA");
 	const char *index = node.Attribute("Index");
 	Selector parsed;
 	parsed.location = Location(node);
-	if (name)
+	if (name) {
+		parsed.map_address = name;
 		parsed.raw = std::string("MapAddress=") + name;
+	}
 	if (rva) {
 		if (!parsed.raw.empty())
 			parsed.raw += ", ";
@@ -134,11 +136,18 @@ bool ReadSelector(const TiXmlElement &node, Selector &selector, ProjectError &er
 			parsed.raw += ", ";
 		parsed.raw += std::string("Index=") + index;
 	}
+	return parsed;
+}
 
+bool ReadSelector(const TiXmlElement &node, Selector &selector, ProjectError &error)
+{
+	const char *name = node.Attribute("MapAddress");
+	const char *rva = node.Attribute("RVA");
+	const char *index = node.Attribute("Index");
+	Selector parsed = CaptureSelector(node);
 	if ((!name && !rva) || (name && rva) || (name && !*name) || (rva && index))
 		return Fail(error, parsed.location, "invalid-selector", "Expected exactly one MapAddress or RVA and Index only with MapAddress", parsed.raw);
 	if (name) {
-		parsed.map_address = name;
 		parsed.has_index = index != NULL;
 		if (index && !ParseUnsigned(index, parsed.index))
 			return Fail(error, parsed.location, "invalid-selector", "Index must be a zero-based decimal integer", parsed.raw);

@@ -218,6 +218,8 @@ bool ParseSeed(const TiXmlElement &node, ProjectConfig &config, ProjectError &er
 bool ParseRegions(const TiXmlElement &node, std::vector<Region> &regions, ProjectError &error)
 {
 	using namespace project_xml;
+	error.region_declarations_available = true;
+	error.parsed_members = 0;
 	if (!ValidateAttributes(node, {}, error) || !ValidateContent(node, error))
 		return false;
 
@@ -242,6 +244,7 @@ bool ParseRegions(const TiXmlElement &node, std::vector<Region> &regions, Projec
 		std::set<std::pair<uint32_t, std::string>> call_sites;
 		for (const TiXmlElement *child = region_node->FirstChildElement(); child; child = child->NextSiblingElement()) {
 			if (std::strcmp(child->Value(), "Member") == 0) {
+				error.member_declaration = Location(*child);
 				if (!ValidateAttributes(*child, { "MapAddress", "RVA", "Index" }, error) || !ValidateContent(*child, error))
 					return false;
 				if (child->FirstChildElement())
@@ -249,9 +252,11 @@ bool ParseRegions(const TiXmlElement &node, std::vector<Region> &regions, Projec
 				Selector member;
 				if (!ReadSelector(*child, member, error))
 					return false;
+				++error.parsed_members;
 				if (!members.insert(member).second)
 					return Fail(error, *child, "duplicate-member", "Member selector has already been claimed", member.raw);
 				region.members.push_back(member);
+				error.member_declaration = {};
 			} else if (std::strcmp(child->Value(), "CallSite") == 0) {
 				CallSite site;
 				if (!ParseCallSite(*child, site, error))
