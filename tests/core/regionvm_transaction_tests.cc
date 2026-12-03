@@ -5,9 +5,11 @@
 #include "../../core/regionvm_transaction.h"
 
 #include <atomic>
+#include <aclapi.h>
 #include <cstring>
 #include <iostream>
 #include <shellapi.h>
+#include <stdexcept>
 #include "gtest/gtest.h"
 
 namespace {
@@ -26,6 +28,101 @@ struct CloseWorkerHandle {
 };
 
 using WorkerHandle = std::unique_ptr<void, CloseWorkerHandle>;
+
+struct FreeAclMemory {
+	void operator()(void *memory) const { LocalFree(memory); }
+};
+
+using AclMemory = std::unique_ptr<void, FreeAclMemory>;
+
+struct FileDacl {
+	AclMemory descriptor;
+	PACL acl = nullptr;
+	SECURITY_DESCRIPTOR_CONTROL control = 0;
+	std::vector<uint8_t> bytes;
+
+	DWORD Read(const std::wstring &path)
+	{
+		PSECURITY_DESCRIPTOR raw = nullptr;
+		const auto status = GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+			nullptr, nullptr, &acl, nullptr, &raw);
+		descriptor.reset(raw);
+		if (status != ERROR_SUCCESS)
+			return status;
+		DWORD revision = 0;
+		if (!GetSecurityDescriptorControl(raw, &control, &revision))
+			return GetLastError();
+		if (acl) {
+			ACL_SIZE_INFORMATION size{};
+			if (!GetAclInformation(acl, &size, sizeof(size), AclSizeInformation))
+				return GetLastError();
+			const auto *start = reinterpret_cast<const uint8_t *>(acl);
+			bytes.assign(start, start + size.AclBytesInUse);
+		}
+		return ERROR_SUCCESS;
+	}
+};
+
+class ScopedPathDeny {
+public:
+	explicit ScopedPathDeny(const std::wstring &path) : path_(path) {}
+	~ScopedPathDeny() { EXPECT_EQ(ERROR_SUCCESS, Restore()); }
+
+	DWORD Apply(DWORD access)
+	{
+		const auto read = prior_.Read(path_);
+		if (read != ERROR_SUCCESS)
+			return read;
+		HANDLE token = nullptr;
+		if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+			return GetLastError();
+		WorkerHandle held(token);
+		DWORD length = 0;
+		GetTokenInformation(token, TokenUser, nullptr, 0, &length);
+		if (!length)
+			return GetLastError();
+		std::vector<uint8_t> user(length);
+		if (!GetTokenInformation(token, TokenUser, user.data(), length, &length))
+			return GetLastError();
+		EXPLICIT_ACCESS_W deny{};
+		deny.grfAccessPermissions = access;
+		deny.grfAccessMode = DENY_ACCESS;
+		deny.grfInheritance = NO_INHERITANCE;
+		BuildTrusteeWithSidW(&deny.Trustee, reinterpret_cast<TOKEN_USER *>(user.data())->User.Sid);
+		PACL updated = nullptr;
+		const auto add = SetEntriesInAclW(1, &deny, prior_.acl, &updated);
+		AclMemory owned(updated);
+		if (add != ERROR_SUCCESS)
+			return add;
+		const auto apply = SetNamedSecurityInfoW(&path_[0], SE_FILE_OBJECT,
+			DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, updated, nullptr);
+		applied_ = apply == ERROR_SUCCESS;
+		return apply;
+	}
+
+	DWORD Restore()
+	{
+		if (!applied_)
+			return ERROR_SUCCESS;
+		const SECURITY_INFORMATION inheritance = (prior_.control & SE_DACL_PROTECTED) ?
+			PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION;
+		const auto status = SetNamedSecurityInfoW(&path_[0], SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | inheritance,
+			nullptr, nullptr, prior_.acl, nullptr);
+		applied_ = status != ERROR_SUCCESS;
+		return status;
+	}
+
+private:
+	std::wstring path_;
+	FileDacl prior_;
+	bool applied_ = false;
+};
+
+struct RestoreFileAttributes {
+	std::wstring path;
+	DWORD attributes;
+	~RestoreFileAttributes() { EXPECT_TRUE(SetFileAttributesW(path.c_str(), attributes)); }
+};
 
 std::wstring WorkerOption(const std::wstring &prefix)
 {
@@ -139,6 +236,7 @@ protected:
 
 	std::wstring Path(const wchar_t *name = L"result.txt") const { return directory_ + L'\\' + name; }
 	std::string Target(const wchar_t *name = L"result.txt") const { return os::ToUTF8(Path(name)); }
+	const std::wstring &Directory() const { return directory_; }
 
 	void Create(const std::wstring &path, const char *bytes)
 	{
@@ -535,6 +633,117 @@ TEST_F(RegionVMTransactionTest, RejectsSameSizeTargetEditWithPreservedWriteTime)
 		return Read(reader) == "new" && ReadTarget() == "edt";
 	}, error)) << error;
 	EXPECT_EQ("new", ReadTarget());
+	ExpectNoTransactionFiles();
+}
+
+TEST_F(RegionVMTransactionTest, PreservesInputSnapshotWhenOutputUsesTheSamePath)
+{
+	Create(Path(), "original input bytes");
+	WorkerHandle input(CreateFileW(Path().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr));
+	ASSERT_NE(INVALID_HANDLE_VALUE, input.get());
+	const std::string snapshot = Read(input.get());
+	ASSERT_EQ("original input bytes", snapshot);
+	const std::string staged = "verified result from " + snapshot;
+	RegionVMTransaction transaction;
+	std::string error;
+	ASSERT_TRUE(transaction.Begin(Target(), error)) << error;
+	Stage(transaction, staged.c_str());
+	EXPECT_EQ(snapshot, ReadTarget());
+	unsigned verifications = 0;
+	const auto verify = [&](HANDLE reader, std::string &) {
+		++verifications;
+		return Read(reader) == staged && ReadTarget() == snapshot;
+	};
+	EXPECT_FALSE(transaction.Publish(verify, error));
+	EXPECT_EQ(1u, verifications);
+	EXPECT_EQ(snapshot, ReadTarget());
+	std::cout << "Same input and output path, publication with the input open returned " << error << '\n';
+	input.reset();
+	ASSERT_TRUE(transaction.Publish(verify, error)) << error;
+	EXPECT_EQ(2u, verifications);
+	EXPECT_EQ(staged, ReadTarget());
+	EXPECT_EQ("original input bytes", snapshot);
+	ExpectNoTransactionFiles();
+}
+
+TEST_F(RegionVMTransactionTest, PreservesExistingFileDaclAndAttributesThroughValidationAndRenameFailures)
+{
+	const auto path = Path();
+	Create(path, "original content");
+	ScopedPathDeny permission(path);
+	ASSERT_EQ(ERROR_SUCCESS, permission.Apply(FILE_APPEND_DATA));
+	const DWORD original_attributes = GetFileAttributesW(path.c_str());
+	ASSERT_NE(INVALID_FILE_ATTRIBUTES, original_attributes);
+	RestoreFileAttributes attributes{path, original_attributes};
+	ASSERT_TRUE(SetFileAttributesW(path.c_str(), original_attributes | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_READONLY));
+	const DWORD before_attributes = GetFileAttributesW(path.c_str());
+	FileDacl before_dacl;
+	ASSERT_EQ(ERROR_SUCCESS, before_dacl.Read(path));
+	ASSERT_NE(0u, before_dacl.control & SE_DACL_PROTECTED);
+	ASSERT_FALSE(before_dacl.bytes.empty());
+	const auto check_original = [&]() {
+		FileDacl after_dacl;
+		ASSERT_EQ(ERROR_SUCCESS, after_dacl.Read(path));
+		EXPECT_EQ(before_dacl.control, after_dacl.control);
+		EXPECT_EQ(before_dacl.bytes, after_dacl.bytes);
+		EXPECT_EQ(before_attributes, GetFileAttributesW(path.c_str()));
+		EXPECT_EQ("original content", ReadTarget());
+		ExpectNoTransactionFiles();
+	};
+	std::string error;
+	{
+		RegionVMTransaction transaction;
+		ASSERT_TRUE(transaction.Begin(Target(), error)) << error;
+		Stage(transaction, "candidate bytes");
+		EXPECT_FALSE(transaction.Publish([](HANDLE, std::string &) { return false; }, error));
+		EXPECT_EQ("transaction-stage-validation", error);
+	}
+	check_original();
+	try {
+		RegionVMTransaction transaction;
+		ASSERT_TRUE(transaction.Begin(Target(), error)) << error;
+		Stage(transaction, "candidate bytes");
+		transaction.Publish([](HANDLE, std::string &) -> bool { throw std::runtime_error("fixture validation exception"); }, error);
+		ADD_FAILURE() << "The validation exception must leave the transaction.";
+	} catch (const std::runtime_error &failure) {
+		EXPECT_STREQ("fixture validation exception", failure.what());
+	}
+	check_original();
+	{
+		RegionVMTransaction transaction;
+		ASSERT_TRUE(transaction.Begin(Target(), error)) << error;
+		Stage(transaction, "candidate bytes");
+		EXPECT_FALSE(transaction.Publish([&](HANDLE reader, std::string &) { return Read(reader) == "candidate bytes"; }, error));
+		EXPECT_EQ(0u, error.find("transaction-target-replace")) << error;
+		std::cout << "Read-only existing target reached final rename and returned " << error << '\n';
+	}
+	check_original();
+}
+
+TEST_F(RegionVMTransactionTest, ReadOnlyDirectoryDeniesStagingAndBothTargetsCanRetry)
+{
+	Create(Path(L"existing.txt"), "old file");
+	ScopedPathDeny permission(Directory());
+	ASSERT_EQ(ERROR_SUCCESS, permission.Apply(FILE_ADD_FILE));
+	for (const auto name : {L"existing.txt", L"missing.txt"}) {
+		RegionVMTransaction transaction;
+		std::string error;
+		EXPECT_FALSE(transaction.Begin(Target(name), error));
+		EXPECT_EQ("transaction-directory-open (Win32 5)", error);
+		EXPECT_TRUE(transaction.staged_path().empty());
+	}
+	EXPECT_EQ("old file", ReadTarget(L"existing.txt"));
+	EXPECT_FALSE(Exists(Path(L"missing.txt")));
+	ExpectNoTransactionFiles();
+	ASSERT_EQ(ERROR_SUCCESS, permission.Restore());
+	for (const auto name : {L"existing.txt", L"missing.txt"}) {
+		RegionVMTransaction retry;
+		std::string error;
+		ASSERT_TRUE(retry.Begin(Target(name), error)) << error;
+		Stage(retry, "published");
+		ASSERT_TRUE(retry.Publish([&](HANDLE reader, std::string &) { return Read(reader) == "published"; }, error)) << error;
+		EXPECT_EQ("published", ReadTarget(name));
+	}
 	ExpectNoTransactionFiles();
 }
 

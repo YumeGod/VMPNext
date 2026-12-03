@@ -167,6 +167,8 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 实测范围是 NTFS 普通文件及使用本事务的发布进程。外部程序在最后一次核对与改名之间再次更换路径的行为尚未取得保证，其他文件系统及完整产品发布验收仍待验证。主仓库的命令、日志和计数在 `tmp/regionvm/ntfs-target-state-main-debug/evidence.json`。
 
+同批普通文件事务另在主仓库 x64 Debug 执行 14 项用例，连续十轮全部通过。以同一路径作输入和输出时，打开的输入句柄使发布失败，原文件与内存快照一致，关闭后同一事务重新验证并成功。验证拒绝、异常和最终改名失败均保留原文件内容、属性和 DACL。目录实际拒绝创建文件时，新目标保持不可见，已有目标保全，还原权限后两者重试成功。独立构建在 D 盘使用临时目录、向 C 盘发布，分别验证新旧目标的暂存件与目标同卷，且验证句柄与发布后的文件标识相同。命令、原始日志和逐项结果在 `tmp/regionvm/ntfs-target-state-main-debug/followup/evidence.json`。
+
 ## M1.3 Lua 绑定与构建报告
 
 `core/script.*` 为每个 Script 绑定其所属 Core。顶层脚本、回调以及 Lua 状态关闭时临时安装该绑定，退出后恢复先前的对象。旧基线的两个活 Core 用例出现过打印和嵌套回调路由到错误 Core 的行为。现已验证交替调用、内层抛错后外层继续、顶层脚本出错后的恢复和 legacy 钩子顺序。[Lua 用例](../../tests/core/regionvm_lua_tests.cc)
