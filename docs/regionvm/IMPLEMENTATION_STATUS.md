@@ -313,6 +313,8 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 ## 源语义与外部调用
 
+普通 C 计数器和位标记经 MSVC 优化后会使用带 `LOCK` 的加法、自增、自减以及按位与、或、异或。源模型现在把这些指令各记为一次原子读改写。主仓 Debug 在同一原 DLL 上核对了七个正常输入和两个访问受限的输入。32 位运算保留相邻的高四字节，64 位按位或也与原程序一致。后两例在同一原指令处发生写访问故障，保留原内存及标志。严格 CLI 进入后端后以 `backend-not-ready` 退出 1，保全旧 DLL。另有普通 C++ 原件将原子减法编译为取负后执行锁定加法，直接编码的 `LOCK SUB` 尚无单独的 Win64 原生对照。成品和多线程争用均待统一工程验收。主仓数据见 `tmp/regionvm/win64-call-development-02/atomic-fixture/result.json`、`atomic-fixture/strict.json` 和 `atomic-metrics.json`。
+
 仓库自带的 `regionvm-source-replay --reviewed <工程> <报告目录> callback` 可以直接回放已支持的普通整数同步回调。标准输入每行写十六进制公开入口 RVA 和参数。对同一原 C 工程输入 `1008`，主仓 Debug 工具返回 28，并记录回调入参 11、回调返回 23、包装函数返回 26。JSON 另列回放用的模块基址、导入槽和值、共享栈上的读写。该入口只读取原工程，报告状态为 `analyzed`。结果见 `tmp/regionvm/win64-callback-source-dev-01/cli/trace.json`。
 
 关闭优化的普通 C 调用方现在可以把回调指针存入栈槽，再由跨 DLL 包装函数经栈间接调用。前端按源指令顺序追踪槽中每个字节的来源，回放在同一份栈内存执行这些读写。主仓 Debug 工具从公开入口 `0x1020` 处理 7、−9、23，与直接加载原 DLL 同得 28、−4、60。三次均在包装函数的 `0x1026` 调用回调，从 `0x102a` 继续。源分析报告、输入和工具散列见 `tmp/regionvm/ordinary-win64-debug-semantics-01/callback-main.json`，该工程的成品回调执行仍待验收。

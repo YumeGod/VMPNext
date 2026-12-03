@@ -135,7 +135,7 @@
       "implementation": ["core/regionvm_source_ir.cc", "core/regionvm_reference.cc"],
       "positive_tests": ["tests/regionvm/replay/verify_native.py"],
       "negative_tests": ["tests/core/regionvm_source_ir_tests.cc"],
-      "source_analysis_evidence": ["tmp/regionvm/source-reference-integrated-main/evidence.json"],
+      "source_analysis_evidence": ["tmp/regionvm/source-reference-integrated-main/evidence.json", "tmp/regionvm/win64-call-development-02/atomic-fixture/result.json"],
       "product_evidence": []
     },
     {

@@ -111,8 +111,13 @@ struct SourceEdge {
 	SourceEffectId effect;
 };
 
-enum class SourceEffectKind { Load, Store, AtomicExchange, AtomicAdd, AtomicCompareExchange, Fence, IntegerDivide, UnboundCall };
+enum class SourceEffectKind {
+	Load, Store, AtomicExchange, AtomicAdd, AtomicCompareExchange, Fence, IntegerDivide, UnboundCall,
+	AtomicSubtract, AtomicAnd, AtomicOr, AtomicXor
+};
 const char *SourceEffectName(SourceEffectKind kind);
+// A binary RMW updates memory using this operation and returns the old value.
+SourceOp SourceAtomicBinaryOp(SourceEffectKind kind);
 enum class SourceMemoryOrder { ProgramOrder, Locked, LoadFence, StoreFence, FullFence };
 enum class SourceOutcome { Normal, Fault, Unbound };
 enum class SourceFaultKind { None, Memory, DivideError, External };

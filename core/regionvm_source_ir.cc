@@ -319,12 +319,28 @@ const char *SourceEffectName(SourceEffectKind kind)
 	case SourceEffectKind::Store: return "store";
 	case SourceEffectKind::AtomicExchange: return "atomic-exchange";
 	case SourceEffectKind::AtomicAdd: return "atomic-add";
+	case SourceEffectKind::AtomicSubtract: return "atomic-subtract";
+	case SourceEffectKind::AtomicAnd: return "atomic-and";
+	case SourceEffectKind::AtomicOr: return "atomic-or";
+	case SourceEffectKind::AtomicXor: return "atomic-xor";
 	case SourceEffectKind::AtomicCompareExchange: return "atomic-compare-exchange";
 	case SourceEffectKind::Fence: return "fence";
 	case SourceEffectKind::IntegerDivide: return "integer-divide";
 	case SourceEffectKind::UnboundCall: return "unbound-call";
 	}
 	return "unknown";
+}
+
+SourceOp SourceAtomicBinaryOp(SourceEffectKind kind)
+{
+	switch (kind) {
+	case SourceEffectKind::AtomicAdd: return SourceOp::Add;
+	case SourceEffectKind::AtomicSubtract: return SourceOp::Subtract;
+	case SourceEffectKind::AtomicAnd: return SourceOp::And;
+	case SourceEffectKind::AtomicOr: return SourceOp::Or;
+	case SourceEffectKind::AtomicXor: return SourceOp::Xor;
+	default: return SourceOp::Undefined;
+	}
 }
 
 bool EvaluateSourceValue(const SourceValue &node, const std::vector<SourceRuntimeBits> &args,
@@ -1007,18 +1023,35 @@ void LiftBuilder::SetArithmeticFlags(SourceArithmetic formula, SourceValueId lhs
 		state_.flags[i] = Value(SourceOp::ArithmeticFlag, 1, {lhs, rhs, output, carry}, (static_cast<uint64_t>(formula) << 8) | i);
 }
 
+SourceEffectKind LockedArithmeticEffect(IntelCommandType opcode)
+{
+	switch (opcode) {
+	case cmAdd: case cmInc: return SourceEffectKind::AtomicAdd;
+	case cmSub: case cmDec: return SourceEffectKind::AtomicSubtract;
+	case cmAnd: return SourceEffectKind::AtomicAnd;
+	case cmOr: return SourceEffectKind::AtomicOr;
+	case cmXor: return SourceEffectKind::AtomicXor;
+	default: return SourceEffectKind::Load;
+	}
+}
+
 void LiftBuilder::Arithmetic(IntelCommandType opcode)
 {
 	const auto &destination = instruction_->operands[0];
 	const auto &operand = instruction_->operands[1];
 	const uint16_t width = destination.width;
 	RequireLift(IntegerWidth(width), "Unsupported arithmetic operand width");
-	RequireLift(!(instruction_->options & roLockPrefix), "LOCK arithmetic has no corresponding atomic contract");
+	const bool locked = (instruction_->options & roLockPrefix) != 0;
 	const bool write = opcode != cmCmp && opcode != cmTest;
 	const bool memory = (destination.native_kind & otMemory) != 0;
+	RequireLift(!locked || (memory && !(operand.native_kind & otMemory)), "LOCK arithmetic requires a single memory destination");
 	const auto address = memory ? Address(destination) : SourceValueId();
-	auto lhs = memory ? EmitMemory(SourceEffectKind::Load, width, address) : ReadOperand(destination);
+	SourceValueId lhs;
+	if (!locked)
+		lhs = memory ? EmitMemory(SourceEffectKind::Load, width, address) : ReadOperand(destination);
 	auto rhs = operand.native_kind ? ReadOperand(operand, width) : Constant(width, 1);
+	if (locked)
+		lhs = EmitMemory(LockedArithmeticEffect(opcode), width, address, {rhs});
 	auto carry = Constant(1, 0);
 	SourceArithmetic formula = SourceArithmetic::Add;
 	SourceOp operation = SourceOp::Add;
@@ -1067,7 +1100,7 @@ void LiftBuilder::Arithmetic(IntelCommandType opcode)
 	else
 		result = Value(operation, width, {lhs, rhs, carry});
 	SetArithmeticFlags(formula, lhs, rhs, result, carry, opcode == cmInc || opcode == cmDec);
-	if (write)
+	if (write && !locked)
 		WriteOperand(destination, result, address);
 }
 
@@ -1454,7 +1487,8 @@ void LiftBuilder::LiftInstruction()
 	}
 	RequireLift(instruction_->prefix != cmRep && instruction_->prefix != cmRepe && instruction_->prefix != cmRepne,
 		"Repeated instructions require an explicit partial-commit model");
-	RequireLift(!(instruction_->options & roLockPrefix) || opcode == cmXchg || opcode == cmXadd || opcode == cmCmpxchg,
+	RequireLift(!(instruction_->options & roLockPrefix) || opcode == cmXchg || opcode == cmXadd || opcode == cmCmpxchg ||
+		LockedArithmeticEffect(opcode) != SourceEffectKind::Load,
 		"LOCK opcode has no matching atomic contract");
 	switch (opcode) {
 	case cmNop:

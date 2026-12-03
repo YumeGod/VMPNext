@@ -216,22 +216,22 @@ public:
 		if (!contract.writes_memory)
 			return reply;
 		const auto &first = request.arguments.at(0);
+		const auto atomic_operation = SourceAtomicBinaryOp(effect.kind);
+		if (atomic_operation != SourceOp::Undefined) {
+			SourceValue arithmetic;
+			arithmetic.operation = atomic_operation;
+			arithmetic.bits = width;
+			SourceRuntimeBits result;
+			if (!EvaluateSourceValue(arithmetic, {reply.results.front(), first}, 0, 0, result))
+				throw std::runtime_error("Invalid locked arithmetic fixture operands");
+			Store(address, result);
+			return reply;
+		}
 		switch (effect.kind) {
 		case SourceEffectKind::Store:
 		case SourceEffectKind::AtomicExchange:
 			Store(address, first);
 			break;
-		case SourceEffectKind::AtomicAdd: {
-			const auto &old = reply.results.front();
-			SourceValue arithmetic;
-			arithmetic.operation = SourceOp::Add;
-			arithmetic.bits = width;
-			SourceRuntimeBits result;
-			if (!EvaluateSourceValue(arithmetic, {old, first}, 0, 0, result))
-				throw std::runtime_error("Invalid atomic add fixture operands");
-			Store(address, result);
-			break;
-		}
 		case SourceEffectKind::AtomicCompareExchange: {
 			const auto &old = reply.results.front();
 			if (old.defined_mask != Mask(width) || first.defined_mask != Mask(width))

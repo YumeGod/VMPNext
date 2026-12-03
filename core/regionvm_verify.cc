@@ -419,8 +419,9 @@ void Verification::CheckEffect(const SourceEffect &effect, const SourceBlock &bl
 	Require(effect.input_token == token, "source-effect-order", "The effect input token is not its predecessor's normal token");
 	CheckDominates(token, effect.point, SourceValueKind::EffectToken);
 	const bool memory = contract.reads_memory || contract.writes_memory;
-	const bool atomic = effect.kind == SourceEffectKind::AtomicExchange || effect.kind == SourceEffectKind::AtomicAdd ||
-		effect.kind == SourceEffectKind::AtomicCompareExchange;
+	const bool compare_exchange = effect.kind == SourceEffectKind::AtomicCompareExchange;
+	const bool atomic = effect.kind == SourceEffectKind::AtomicExchange || compare_exchange ||
+		SourceAtomicBinaryOp(effect.kind) != SourceOp::Undefined;
 	if (effect.kind == SourceEffectKind::UnboundCall) {
 		CheckState(effect.call_state);
 		for (const auto reg : effect.call_state.registers)
@@ -441,9 +442,10 @@ void Verification::CheckEffect(const SourceEffect &effect, const SourceBlock &bl
 	Require(!memory || (ScalarWidth(contract.width) && effect.address.valid() && contract.fault == SourceFaultKind::Memory &&
 		contract.requires_write_access == (contract.writes_memory || IsMemoryShiftLoad(effect, block))),
 		"source-effect-contract", "A memory effect has incompatible access, fault or width information");
-	Require(!atomic || (contract.reads_memory && contract.writes_memory && contract.requires_write_access &&
-		contract.conditional_byte_replacement == (effect.kind == SourceEffectKind::AtomicCompareExchange) &&
-		contract.order == SourceMemoryOrder::Locked), "source-atomic-contract", "An atomic effect lost its required memory access or order");
+	Require((contract.order == SourceMemoryOrder::Locked) == atomic && (!atomic || (contract.reads_memory && contract.writes_memory &&
+		contract.requires_write_access && contract.conditional_byte_replacement == compare_exchange && block.effects.size() == 1 &&
+		effect.arguments.size() == (compare_exchange ? 2u : 1u))),
+		"source-atomic-contract", "A locked instruction requires exactly one ordered read-modify-write effect");
 	Require(contract.may_fault == (contract.fault != SourceFaultKind::None), "source-fault-contract",
 		"A source effect declares inconsistent fault capability");
 	if (effect.address.valid())
@@ -491,6 +493,7 @@ void Verification::CheckEffect(const SourceEffect &effect, const SourceBlock &bl
 			"source-effect-outcome", "Normal and unresolved effects have incompatible continuations");
 		if (!pending)
 			Require(edge.from.position == effect.point.position, "source-effect-position", "Effect and normal continuation disagree on the source position");
+		Require(!atomic || outcome.results.size() == 1, "source-atomic-contract", "A locked effect must return its one old memory value");
 		for (const auto id : outcome.results) {
 			const auto &returned = ir.values.at(id.index);
 			Require(returned.point.block == block.id && returned.kind == SourceValueKind::Bits &&
