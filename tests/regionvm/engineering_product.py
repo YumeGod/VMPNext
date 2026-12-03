@@ -18,6 +18,7 @@ from make_business_projects import NEGATIVE_CALL_EVIDENCE
 from replay_business_product import replay_published
 from replay_product import identity, run_case
 from run_business_console import MODES, verdict
+from engineering_arithmetic import inspect_arithmetic_selection, summarize_arithmetic_selections
 
 
 REQUIRED_NATIVE_WITNESSES = {
@@ -40,6 +41,23 @@ def selectors(project):
     return [(region.attrib["Id"], ", ".join(f"{name}={member.attrib[name]}"
                                            for name in ("MapAddress", "RVA", "Index") if name in member.attrib))
             for region in protection.findall("./Regions/Region") for member in region.findall("Member")]
+
+
+def registered_business_case(row, declared):
+    registration = row["id"]
+    if registration in MODES and not row.get("expected_rejection"):
+        business_case = registration
+    else:
+        variants = {f"c07-record-stream-{variant}": reason for variant, reason in NEGATIVE_CALL_EVIDENCE.items()}
+        if registration not in variants or row.get("expected_rejection") != variants[registration]:
+            raise ValueError("The registry does not identify a known business project or rejection variant")
+        business_case = "c07-record-stream"
+    if "business_case" in row and row["business_case"] != business_case:
+        raise ValueError("The registered business case disagrees with the project identifier")
+    expected = [(business_case, f"MapAddress={member}") for member in row["members"]]
+    if not declared or Counter(declared) != Counter(expected):
+        raise ValueError("Business project does not match its registered region and member selectors")
+    return business_case
 
 
 def request_coverage(row, output, declared):
@@ -90,9 +108,7 @@ def ordinary_case(output, console, manifest, row, timeout, project_entry=False, 
     image = confined(fixture, row["artifact"])
     project = project_override or confined(fixture, row["project"])
     declared = selectors(project)
-    expected = [(row["business_case"], f"MapAddress={member}") for member in row["members"]]
-    if not declared or Counter(declared) != Counter(expected):
-        raise ValueError("Business project does not match its registered member selectors")
+    row = {**row, "business_case": registered_business_case(row, declared)}
     native = read_json(manifest)
     native_image = native["inputs"][row["format"]]
     if identity(confined(fixture, native_image["file"])) != native_image or native_image["sha256"] != row["artifact_sha256"]:
@@ -136,6 +152,16 @@ def ordinary_case(output, console, manifest, row, timeout, project_entry=False, 
         return {**request, "status": "blocked", "reason": "fresh-native-execution-evidence-unavailable"}
     if any(item.get("fault_source_mapping") == "unverified" for item in samples):
         return {**request, "status": "blocked", "reason": "native-fault-source-mapping-unverified"}
+    if mode == "circuit":
+        try:
+            request["arithmetic_selection"] = inspect_arithmetic_selection(
+                confined(output, request["report_dir"]), output / request["name"] / product["file"],
+                request, manifest, [item["id"] for item in expected_samples], output.parent,
+            )
+        except (OSError, KeyError) as exc:
+            request["arithmetic_evidence"] = {"status": "blocked", "detail": str(exc)}
+        except (TypeError, ValueError) as exc:
+            request["arithmetic_evidence"] = {"status": "fail", "detail": str(exc)}
     return {**request, "status": "pass", "reason": None}
 
 
@@ -285,6 +311,19 @@ def mechanism_coverage(rows, native):
         # not observe machine PC/addresses on the path through these mechanisms.
         witness_checks = [{"id": requirement, "status": "blocked", "reason": "not-observed-in-business-replay"}
                           for requirement in REQUIRED_NATIVE_WITNESSES[name]]
+        arithmetic = None
+        if name == "multiple-output-circuit":
+            arithmetic = summarize_arithmetic_selections(published)
+            witness_checks[0]["reason"] = "neither-carry-family-has-a-hash-linked-machine-execution-trace"
+            invalid = [row["name"] for row in published if row.get("arithmetic_evidence", {}).get("status") == "fail"]
+            conflict = arithmetic["conflicting_run_ids"] or arithmetic["conflicting_product_pe_sha256"]
+            paired = any(group["two_families_selected"] for group in arithmetic["same_source_window_groups"])
+            carry_status = "fail" if invalid or conflict else "pass" if paired else "blocked"
+            witness_checks.insert(0, {
+                "id": "two-selected-circuit-families-same-source-window", "status": carry_status, "invalid_requests": invalid,
+                "observed_families": arithmetic["observed_carry_families"], "missing_families": arithmetic["missing_carry_families"],
+                "reason": None if carry_status == "pass" else "unpaired-or-invalid-source-window-selection",
+            })
         checked = combined_status(
             "pass" if agrees else "fail" if agrees is False else "blocked",
             *(row["status"] for row in rows if row["name"] in required and row["status"] == "fail"),
@@ -295,7 +334,8 @@ def mechanism_coverage(rows, native):
                        "fresh_manifest_registration_matches": agrees,
                        "loaded_requests": successful, "missing_publication_or_load": sorted(required - set(successful)),
                        "native_samples": native_samples, "native_witness_checks": witness_checks,
-                       "missing_native_witnesses": [row["id"] for row in witness_checks if row["status"] != "pass"]})
+                       "missing_native_witnesses": [row["id"] for row in witness_checks if row["status"] != "pass"],
+                       "arithmetic_selection": arithmetic})
     return result
 
 

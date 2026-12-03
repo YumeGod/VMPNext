@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 from engineering_evidence import artifact, verified_artifact, write_json
-from engineering_product import mechanism_coverage, request_coverage
+from engineering_product import mechanism_coverage, registered_business_case, request_coverage
 from run import run_id, status, suite_records
 
 
@@ -87,6 +87,66 @@ class EngineeringEvidenceTest(unittest.TestCase):
         disagreement = {"required_product_mechanisms": {"multiple-output-circuit": {"native_cases": ["wrong-sample"]}}}
         result = {record["kind"]: record for record in mechanism_coverage(rows, disagreement)}
         self.assertEqual(result["multiple-output-circuit"]["status"], "fail")
+
+    def test_circuit_families_consume_only_observed_publications(self):
+        def observed(kind, family, *, source="original", window="window-a", run=None, product=None):
+            return {
+                "name": f"{kind}-multiple-output-circuit", "format": kind, "outcome": "published",
+                "status": "pass", "native_execution_status": "pass",
+                "arithmetic_selection": {
+                    "format": kind, "run_id": run or kind, "product_pe_sha256": product or kind,
+                    "input_pe_sha256": source, "region_id": "multiple-output-circuit",
+                    "selected_candidate": 6, "carry_family": family, "local_circuit": "shannon",
+                    "window_graph_sha256": window, "selected_native_sha256": family,
+                    "source_arithmetic_windows": [{"source_window_sha256": window}],
+                },
+            }
+
+        def circuit(requests):
+            return next(item for item in mechanism_coverage(requests, {}) if item["kind"] == "multiple-output-circuit")
+
+        original = observed("exe", "ripple")
+        same_family = circuit([original, observed("dll", "ripple"), original])["arithmetic_selection"]
+        self.assertEqual(same_family["selection_count"], 2)
+        self.assertEqual(same_family["observed_carry_families"], ["ripple"])
+        self.assertEqual(same_family["missing_carry_families"], ["grouped"])
+        same_pe = circuit([original, observed("exe", "ripple", run="replay")])["arithmetic_selection"]
+        group = same_pe["same_source_window_groups"][0]
+        self.assertEqual(group["selected_products_by_family"], {"ripple": ["exe"]})
+        self.assertFalse(group["two_families_selected"])
+        both = circuit([original, observed("exe", "grouped", run="second", product="second")])
+        self.assertEqual(both["native_witness_checks"][0]["status"], "pass")
+        self.assertEqual(both["native_witness_checks"][1]["status"], "blocked")
+        self.assertEqual(both["status"], "blocked")
+
+        for alternate in (observed("exe", "grouped", run="second", product="second", window="window-b"),
+                          observed("exe", "grouped", run="second", product="second", source="other-original"),
+                          observed("dll", "grouped")):
+            result = circuit([original, alternate])
+            self.assertEqual(result["arithmetic_selection"]["observed_carry_families"], ["grouped", "ripple"])
+            self.assertEqual(result["native_witness_checks"][0]["status"], "blocked")
+        conflict = circuit([original, observed("dll", "grouped", product="exe")])
+        self.assertEqual(conflict["arithmetic_selection"]["conflicting_product_pe_sha256"], ["exe"])
+        self.assertEqual(conflict["native_witness_checks"][0]["status"], "fail")
+        conflict = circuit([original, observed("dll", "grouped", run="exe")])
+        self.assertEqual(conflict["arithmetic_selection"]["conflicting_run_ids"], ["exe"])
+        self.assertEqual(conflict["arithmetic_selection"]["selection_count"], 0)
+        self.assertEqual(conflict["native_witness_checks"][0]["status"], "fail")
+
+    def test_historical_business_project_must_match_its_xml_declarations(self):
+        circuit = {"id": "multiple-output-circuit", "members": ["FixtureCircuit"]}
+        declared = [("multiple-output-circuit", "MapAddress=FixtureCircuit")]
+        self.assertEqual(registered_business_case(circuit, declared), "multiple-output-circuit")
+        with self.assertRaises(ValueError):
+            registered_business_case({**circuit, "business_case": "pure-window-two-arms"}, declared)
+        with self.assertRaises(ValueError):
+            registered_business_case(circuit, [("other-region", "MapAddress=FixtureCircuit")])
+        negative = {"id": "c07-record-stream-missing-callback-evidence", "members": ["FixtureProcessBatch"],
+                    "expected_rejection": "unverified-effect-claim"}
+        batch = [("c07-record-stream", "MapAddress=FixtureProcessBatch")]
+        self.assertEqual(registered_business_case(negative, batch), "c07-record-stream")
+        with self.assertRaises(ValueError):
+            registered_business_case({**negative, "expected_rejection": "wrong-reason"}, batch)
 
 
 if __name__ == "__main__":

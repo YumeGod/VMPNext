@@ -18,7 +18,8 @@ from engineering_product import product_requests
 REPOSITORY = Path(__file__).resolve().parents[2]
 SPEC = "docs/regionvm/IMPLEMENTATION_SPEC.md"
 IMPLEMENTATION = ("build.ps1", "tests/run_tests.py", "tests/regionvm/run.py",
-                  "tests/regionvm/engineering_evidence.py", "tests/regionvm/engineering_product.py")
+                  "tests/regionvm/engineering_evidence.py", "tests/regionvm/engineering_product.py",
+                  "tests/regionvm/engineering_arithmetic.py")
 TARGETS = {
     "VMProtectCon": "VMProtectCon.exe", "unit-tests": "unit-tests.exe",
     "win_runtime.Tests": "win_runtime.Tests.exe",
