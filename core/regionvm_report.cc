@@ -228,10 +228,14 @@ std::string CoverageJson(const BuildResult &result, const std::string &id)
 	const size_t frozen = std::count_if(result.members.begin(), result.members.end(), [](const ReportMember &member) { return member.frozen; });
 	const auto quantity = [&result](size_t count) { return result.declarations_captured ? std::to_string(count) : "null"; };
 	const std::string verified = result.staged_image_verified ? quantity(result.members.size()) : "null";
+	const BuildSeed &seed = result.build_seed;
+	const bool seed_available = seed.mode != BuildSeedMode::Unavailable;
 	std::string json = "{\n  \"schema_version\": 1,\n  \"scope\": \"build\",\n  \"schema_kind\": \"regionvm-build-request-coverage\",\n  \"run_id\": " + JsonString(id) +
 		",\n  \"requested_profile\": " + (result.requested && result.declarations_captured ? "\"max\"" : "null") +
 		",\n  \"actual_profile\": " + (result.max_profile_verified ? "\"max\"" : "null") +
-		",\n  \"build_seed\": null,\n  \"product_pe_sha256\": " + StringValue(result.status == "published" ? result.output_sha256 : std::string()) +
+		",\n  \"build_seed\": " + (seed_available ? JsonString(Hex(seed.value.data(), seed.value.size())) : "null") +
+		",\n  \"build_seed_mode\": " + (seed_available ? JsonString(seed.mode == BuildSeedMode::Fixed ? "fixed" : "random") : "null") +
+		",\n  \"product_pe_sha256\": " + StringValue(result.status == "published" ? result.output_sha256 : std::string()) +
 		",\n  \"verified_staged_pe_sha256\": " + StringValue(result.staged_image_verified ? result.output_sha256 : std::string()) +
 		",\n  \"requested_regions\": " + quantity(result.requested_regions) +
 		",\n  \"denominator\": {\"requested\": " + quantity(result.members.size()) +

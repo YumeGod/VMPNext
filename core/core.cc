@@ -1904,6 +1904,7 @@ bool Core::Compile()
 	report.input_sha256.clear();
 	report.configuration_sha256.clear();
 	report.script_sha256.clear();
+	report.build_seed = regionvm::BuildSeed();
 	report.output_sha256.clear();
 	report.observed_hooks.clear();
 	report.source_analysis.reset();
@@ -2019,7 +2020,8 @@ bool Core::CompileProject()
 	
 	output_file_ = NULL;
 	output_architecture_ = NULL;
-	regionvm::BuildContext regionvm_build(*regionvm_config_, *regionvm_selection_, os::ExtractFilePath(project_file_name_.c_str()));
+	regionvm::BuildContext regionvm_build(*regionvm_config_, *regionvm_selection_, os::ExtractFilePath(project_file_name_.c_str()),
+		regionvm_result_->build_seed);
 	if (is_regionvm) {
 		if (!input_file_ || input_file_->count() != 1) {
 			Notify(mtError, NULL, "[unsupported-regionvm-input] RegionVM requires a native user-mode AMD64 PE32+ input");

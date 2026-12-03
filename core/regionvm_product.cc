@@ -428,6 +428,8 @@ bool WriteRegionImage(IArchitecture &architecture, const CompileOptions &options
 	std::array<uint8_t, 32> seed = build.project.seed;
 	if (build.project.random_seed && BCryptGenRandom(nullptr, seed.data(), static_cast<ULONG>(seed.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
 		return project_xml::Fail(build.error, SourceLocation(), "regionvm-seed-generation", "Cannot generate the protected layout seed");
+	build.build_seed.value = seed;
+	build.build_seed.mode = build.project.random_seed ? BuildSeedMode::Random : BuildSeedMode::Fixed;
 	build.stage = "native-region";
 	auto frozen = std::make_shared<std::vector<FrozenNativeRegion>>(regions.size());
 	auto artifact = std::make_shared<RegionPeArtifact>();

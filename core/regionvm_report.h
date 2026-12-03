@@ -1,6 +1,7 @@
 #ifndef REGIONVM_REPORT_H
 #define REGIONVM_REPORT_H
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -61,6 +62,13 @@ struct ReportMember {
 	VerifiedMemberLocation native;
 };
 
+enum class BuildSeedMode : uint8_t { Unavailable, Random, Fixed };
+
+struct BuildSeed {
+	std::array<uint8_t, 32> value = {};
+	BuildSeedMode mode = BuildSeedMode::Unavailable;
+};
+
 struct BuildResult {
 	bool requested = false;
 	bool declarations_captured = false;
@@ -76,6 +84,7 @@ struct BuildResult {
 	std::string input_sha256;
 	std::string configuration_sha256;
 	std::string script_sha256;
+	BuildSeed build_seed;
 	std::string output_sha256;
 	std::vector<ReportMember> members;
 	std::vector<std::string> observed_hooks;

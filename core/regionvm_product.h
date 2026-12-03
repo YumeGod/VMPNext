@@ -35,12 +35,14 @@ private:
 };
 
 struct BuildContext {
-	BuildContext(const ProjectConfig &project_config, const SelectionPlan &plan, const std::string &directory)
-		: project(project_config), selection(plan), project_directory(directory) {}
+	BuildContext(const ProjectConfig &project_config, const SelectionPlan &plan, const std::string &directory,
+		BuildSeed &reported_seed)
+		: project(project_config), selection(plan), project_directory(directory), build_seed(reported_seed) {}
 
 	const ProjectConfig &project;
 	const SelectionPlan &selection;
 	const std::string project_directory;
+	BuildSeed &build_seed;
 	std::vector<EffectiveMemberSelection> frozen_members;
 	IArchitecture *source_architecture = nullptr;
 	StagedOutputView *staged_view = nullptr;

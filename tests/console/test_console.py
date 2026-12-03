@@ -322,6 +322,8 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(evidence["status"], "unsupported")
             self.assertEqual(evidence["reason"], "unsupported-regionvm-code-section")
             self.assertEqual(evidence["stage"], "policy")
+            self.assertIsNone(coverage["build_seed"])
+            self.assertIsNone(coverage["build_seed_mode"])
             self.assertTrue(evidence["effective_policy"]["flags"] & 0x100)
             self.assertEqual(evidence["effective_policy"]["code_section_name"], ".text")
             self.assertIsNone(evidence["publication_file"])

@@ -260,6 +260,8 @@ TEST(RegionVMReportTest, UsesLocalAppDataForTheDefaultRoot)
 	EXPECT_TRUE(IsPrivateRunDirectory(result.directory));
 	std::string coverage;
 	ASSERT_TRUE(ReadText(result.directory, "coverage.json", coverage));
+	EXPECT_NE(std::string::npos, coverage.find("\"build_seed\": null"));
+	EXPECT_NE(std::string::npos, coverage.find("\"build_seed_mode\": null"));
 	EXPECT_NE(std::string::npos, coverage.find("\"requested_profile\": null"));
 	EXPECT_NE(std::string::npos, coverage.find("\"requested_regions\": null"));
 	EXPECT_NE(std::string::npos, coverage.find("\"requested\": null, \"parsed\": null, \"resolved\": null, \"frozen\": null"));
@@ -272,6 +274,37 @@ TEST(RegionVMReportTest, UsesLocalAppDataForTheDefaultRoot)
 	EXPECT_NE(std::string::npos, coverage.find("\"requested_profile\": \"max\""));
 	EXPECT_NE(std::string::npos, coverage.find("\"requested_regions\": 0"));
 	EXPECT_NE(std::string::npos, coverage.find("\"requested\": 0, \"parsed\": 0, \"resolved\": 0, \"frozen\": 0"));
+}
+
+TEST(RegionVMReportTest, RecordsAnAcquiredSeedOnlyInPrivateBuildCoverage)
+{
+	ScratchDirectory scratch;
+	std::string error;
+	for (const auto mode : { BuildSeedMode::Fixed, BuildSeedMode::Random }) {
+		BuildResult result;
+		result.requested = true;
+		result.stage = "native-region";
+		result.status = "failed";
+		result.build_seed.mode = mode;
+		const bool random = mode == BuildSeedMode::Random;
+		if (random) {
+			result.build_seed.value.front() = 0x8e;
+			result.build_seed.value.back() = 0xf1;
+		}
+		const std::string expected = random ? "8e" + std::string(60, '0') + "f1" : std::string(64, '0');
+		ASSERT_TRUE(WriteBuildResult(result, scratch.root(), error)) << error;
+		scratch.AddRun(result);
+		EXPECT_TRUE(IsPrivateRunDirectory(result.directory));
+		std::string coverage;
+		ASSERT_TRUE(ReadText(result.directory, "coverage.json", coverage));
+		EXPECT_NE(std::string::npos, coverage.find("\"build_seed\": \"" + expected + "\""));
+		const std::string expected_mode = random ? "random" : "fixed";
+		EXPECT_NE(std::string::npos, coverage.find("\"build_seed_mode\": \"" + expected_mode + "\""));
+		std::string evidence;
+		ASSERT_TRUE(ReadText(result.directory, "evidence.json", evidence));
+		EXPECT_EQ(std::string::npos, evidence.find(expected));
+		EXPECT_EQ(std::string::npos, evidence.find("\"build_seed_mode\""));
+	}
 }
 
 TEST(RegionVMReportTest, PublicationReceiptRequiresTheObservedCommit)
