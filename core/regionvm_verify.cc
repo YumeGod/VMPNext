@@ -116,10 +116,10 @@ void Verification::CheckValue(const SourceValue &value, SourceValueId id) const
 		typed = count == 2 && same_width(0) && width(1) >= (value.bits == 64 ? 6 : 5);
 		break;
 	case SourceOp::RotateLeft: case SourceOp::RotateRight:
-		typed = count == 2 && same_width(0) && (value.bits == 32 || value.bits == 64) && width(1) >= (value.bits == 64 ? 6 : 5);
+		typed = count == 2 && same_width(0) && ScalarWidth(value.bits) && width(1) >= (value.bits == 64 ? 6 : 5);
 		break;
 	case SourceOp::RotateFlag:
-		typed = count == 3 && value.bits == 1 && (width(0) == 32 || width(0) == 64) && width(2) == 1 &&
+		typed = count == 3 && value.bits == 1 && ScalarWidth(width(0)) && width(2) == 1 &&
 			width(1) >= (width(0) == 64 ? 6 : 5) &&
 			((value.immediate >> 8) == static_cast<uint64_t>(SourceOp::RotateLeft) ||
 			 (value.immediate >> 8) == static_cast<uint64_t>(SourceOp::RotateRight)) &&

@@ -82,6 +82,40 @@ TEST(RegionVMSourceIRTest, MaskedShiftsPreserveFlagsAtZeroAndMarkUndefinedAtWide
 	EXPECT_EQ(0u, flag.defined_mask);
 }
 
+TEST(RegionVMSourceIRTest, NarrowRotatesDistinguishValueWrapFromTheArchitecturalFlagCount)
+{
+	for (const uint16_t width : {8, 16}) {
+		const uint64_t mask = (uint64_t(1) << width) - 1;
+		const uint64_t high = uint64_t(1) << (width - 1);
+		const SourceRuntimeBits value(width, high | 1, mask);
+		for (const auto operation : {SourceOp::RotateLeft, SourceOp::RotateRight}) {
+			const auto flag = [&](SourceFlag kind, const SourceRuntimeBits &result, const SourceRuntimeBits &count) {
+				const auto immediate = (static_cast<uint64_t>(operation) << 8) | static_cast<uint64_t>(kind);
+				return Evaluate(SourceOp::RotateFlag, 1, immediate, {result, count, {1, 0, 1}});
+			};
+			const uint64_t once = operation == SourceOp::RotateLeft ? 3 : high | (high >> 1);
+			for (const uint64_t count : {0ull, 1ull, uint64_t(width), uint64_t(width) + 1, 32ull, 33ull}) {
+				const auto result = Evaluate(operation, width, 0, {value, {8, count, 0xff}});
+				EXPECT_EQ((count & 1) ? once : value.value, result.value);
+				EXPECT_EQ(mask, result.defined_mask);
+				const auto carry = flag(SourceFlag::Carry, result, {8, count, 0xff});
+				const auto overflow = flag(SourceFlag::Overflow, result, {8, count, 0xff});
+				EXPECT_EQ(uint64_t((count & 31) != 0), carry.value);
+				EXPECT_EQ(1u, carry.defined_mask);
+				EXPECT_EQ(uint64_t((count & 31) <= 1), overflow.defined_mask);
+				if ((count & 31) <= 1)
+					EXPECT_EQ(uint64_t((count & 31) == 1 && operation == SourceOp::RotateLeft), overflow.value);
+			}
+			const SourceRuntimeBits partial_count(8, width, width - 1);
+			const auto stable_data = Evaluate(operation, width, 0, {value, partial_count});
+			EXPECT_EQ(value.value, stable_data.value);
+			EXPECT_EQ(mask, stable_data.defined_mask);
+			EXPECT_EQ(0u, flag(SourceFlag::Carry, stable_data, partial_count).defined_mask);
+			EXPECT_EQ(0u, flag(SourceFlag::Overflow, stable_data, partial_count).defined_mask);
+		}
+	}
+}
+
 TEST(RegionVMSourceIRTest, UnsignedDivideChecksZeroAndOverflowBeforeComputingResults)
 {
 	const std::vector<SourceRuntimeBits> valid{{64, 0, ~0ull}, {64, 1, ~0ull}, {64, 3, ~0ull}};

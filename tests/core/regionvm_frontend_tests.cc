@@ -1,10 +1,15 @@
+#include "../../runtime/common.h"
+#include "../../runtime/crypto.h"
 #include "../../core/objects.h"
 #include "../../core/osutils.h"
 #include "../../core/streams.h"
 #include "../../core/files.h"
 #include "../../core/pefile.h"
+#include "../../core/processors.h"
+#include "../../core/intel.h"
 #include "../../core/regionvm_frontend.h"
 #include "../../core/regionvm_selection.h"
+#include "../../core/regionvm_source_ir.h"
 
 #include <algorithm>
 
@@ -87,6 +92,64 @@ TEST(RegionVMFrontendTest, PreservesBothRvasWhenEntryLandsInsideAnInstruction)
 	EXPECT_EQ("entry-not-instruction-boundary", diagnostic->reason);
 	EXPECT_TRUE(diagnostic->has_conflicting_rva);
 	EXPECT_EQ(0x10a0u, diagnostic->conflicting_rva);
+}
+
+TEST(RegionVMFrontendTest, DecodesAndLiftsBothOriginalHighByteRotateEncodings)
+{
+	PEFile image;
+	ASSERT_EQ(osSuccess, image.Open("test-binaries/seh-x64", foRead));
+	auto &architecture = *image.arch_pe();
+	constexpr uint32_t entry = 0x10a0;
+	constexpr size_t offset = 0x4a0;
+	SelectionPlan plan;
+	plan.members.push_back(MemberAt(architecture, entry));
+	plan.members.back().region_id = "high-byte-rotate";
+	SourceImageSnapshot snapshot;
+	ProjectError error;
+	ASSERT_TRUE(CaptureSourceImage(architecture, snapshot, error)) << error.reason;
+	for (const uint8_t modrm : {0xc4, 0xcc}) {
+		const std::array<uint8_t, 4> bytes{0xd2, modrm, 0xc3, 0x90};
+		std::copy(bytes.begin(), bytes.end(), snapshot.bytes.begin() + offset);
+		SourceAnalysis source;
+		ASSERT_TRUE(AnalyzeSourceImage(architecture, snapshot, plan, std::vector<EffectiveMemberSelection>(1), source, error)) << error.reason;
+		const auto &rotate = source.instructions.at(entry);
+		EXPECT_EQ((std::vector<uint8_t>{0xd2, modrm}), rotate.bytes);
+		EXPECT_EQ(otHiPartRegistr, rotate.operands[0].native_kind);
+		EXPECT_EQ(regEAX, rotate.operands[0].reg);
+		EXPECT_EQ(regECX, rotate.operands[1].reg);
+
+		RegionOwnershipPlan ownership;
+		ownership.accepted = true;
+		OwnedSourceInstruction owner;
+		owner.region_id = plan.members.front().region_id;
+		owner.member_rvas = {entry};
+		ownership.instructions.emplace(entry, owner);
+		ownership.instructions.emplace(entry + 2, owner);
+		RegionEntry public_entry;
+		public_entry.rva = entry;
+		public_entry.region_id = owner.region_id;
+		ownership.public_entries.push_back(public_entry);
+		for (const auto &edge : source.edges) {
+			if (edge.from_rva != entry && edge.from_rva != entry + 2)
+				continue;
+			RegionControlEdge owned;
+			owned.kind = edge.has_target ? RegionEdgeKind::PrivateControl : RegionEdgeKind::Return;
+			owned.source = edge;
+			owned.source_region = owned.target_region = owner.region_id;
+			ownership.edges.push_back(owned);
+		}
+		std::vector<SourceRegionIR> lifted;
+		ASSERT_TRUE(LiftSourceRegions(source, ownership, lifted, error)) << error.reason << ' ' << error.detail;
+		const auto &region = lifted.front();
+		const auto &block = region.blocks.front();
+		const auto &insert = region.values.at(block.output.registers[regEAX].index);
+		ASSERT_EQ(SourceOp::Insert, insert.operation);
+		EXPECT_EQ(8u, insert.immediate);
+		EXPECT_EQ(block.input.registers[regEAX], insert.operands.at(0));
+		const auto &result = region.values.at(insert.operands.at(1).index);
+		EXPECT_EQ(modrm == 0xc4 ? SourceOp::RotateLeft : SourceOp::RotateRight, result.operation);
+		EXPECT_EQ(8u, result.bits);
+	}
 }
 
 TEST(RegionVMFrontendTest, RejectsTruncatedSnapshotAndUnsupportedImage)

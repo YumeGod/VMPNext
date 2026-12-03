@@ -420,6 +420,8 @@ BitState WindowCompiler::Shift(const SourceValue &node, const std::vector<BitSta
 	Bit count_defined = one;
 	for (size_t index = 0; index < count_width; ++index) {
 		const size_t distance = size_t(1) << index;
+		if (rotate && distance >= width)
+			break;
 		const Bit choose = count.value.at(index);
 		count_defined = circuit_.And(count_defined, count.defined.at(index));
 		BitState next;

@@ -17,6 +17,11 @@
 namespace regionvm {
 namespace {
 
+bool IntegerWidth(uint16_t width)
+{
+	return width == 8 || width == 16 || width == 32 || width == 64;
+}
+
 uint64_t Mask(unsigned width)
 {
 	return width >= 64 ? ~uint64_t(0) : (uint64_t(1) << width) - 1;
@@ -98,11 +103,13 @@ SourceRuntimeBits Rotate(SourceOp operation, const SourceRuntimeBits &a, const S
 
 bool RotateFlag(const SourceValue &node, const std::vector<SourceRuntimeBits> &args, uint64_t choice, SourceRuntimeBits &result)
 {
-	if (node.bits != 1 || args.size() != 3 || args[2].bits != 1 || (args[0].bits != 32 && args[0].bits != 64))
+	if (node.bits != 1 || args.size() != 3 || args[2].bits != 1 || !IntegerWidth(args[0].bits))
 		return false;
 	const unsigned width = args[0].bits;
-	const unsigned count = static_cast<unsigned>(args[1].value & (width - 1));
-	const bool known = (args[1].defined_mask & (width - 1)) == width - 1;
+	// The value rotates modulo its width. CF and OF use the architectural count mask before that reduction.
+	const uint64_t count_mask = Mask(width == 64 ? 6 : 5);
+	const unsigned count = static_cast<unsigned>(args[1].value & count_mask);
+	const bool known = (args[1].defined_mask & count_mask) == count_mask;
 	const bool left = static_cast<SourceOp>(node.immediate >> 8) == SourceOp::RotateLeft;
 	if (!count) {
 		result = {1, args[2].value & 1, known ? args[2].defined_mask & 1 : 0};
@@ -352,7 +359,7 @@ bool EvaluateSourceValue(const SourceValue &node, const std::vector<SourceRuntim
 		return true;
 	}
 	if (node.operation == SourceOp::RotateLeft || node.operation == SourceOp::RotateRight) {
-		if (args.size() != 2 || a.bits != node.bits || (node.bits != 32 && node.bits != 64))
+		if (args.size() != 2 || a.bits != node.bits || !IntegerWidth(node.bits))
 			return false;
 		result = Rotate(node.operation, a, b);
 		return true;
@@ -412,11 +419,6 @@ bool EvaluateSourceValue(const SourceValue &node, const std::vector<SourceRuntim
 namespace {
 
 constexpr size_t arithmetic_flag_count = static_cast<size_t>(SourceFlag::Direction);
-
-bool IntegerWidth(uint16_t width)
-{
-	return width == 8 || width == 16 || width == 32 || width == 64;
-}
 
 bool IsRepeatedMove(const SourceInstruction &instruction)
 {
@@ -938,20 +940,17 @@ void LiftBuilder::ShiftInstruction(IntelCommandType opcode)
 
 void LiftBuilder::RotateInstruction(IntelCommandType opcode)
 {
-	const auto &operand = instruction_->operands[0];
-	const uint16_t width = operand.width;
-	RequireLift((width == 32 || width == 64) && operand.native_kind == otRegistr,
-		"Rotate requires a 32-bit or 64-bit integer register destination");
-	const auto current = ReadOperand(operand);
+	const auto destination = RegisterOperand(instruction_->operands[0]);
+	const auto current = ReadRegister(destination);
 	const auto count = ReadOperand(instruction_->operands[1], 8);
 	const SourceOp operation = opcode == cmRol ? SourceOp::RotateLeft : SourceOp::RotateRight;
-	const auto rotated = Value(operation, width, {current, count});
+	const auto rotated = Value(operation, destination.width, {current, count});
 	for (const auto flag : {SourceFlag::Carry, SourceFlag::Overflow}) {
 		auto &state = state_.flags[static_cast<size_t>(flag)];
 		state = Value(SourceOp::RotateFlag, 1, {rotated, count, state},
 			(static_cast<uint64_t>(operation) << 8) | static_cast<uint64_t>(flag));
 	}
-	WriteRegister(RegisterOperand(operand), rotated);
+	WriteRegister(destination, rotated);
 }
 
 void LiftBuilder::Atomic(IntelCommandType opcode)
