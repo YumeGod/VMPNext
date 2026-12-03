@@ -486,6 +486,8 @@ static std::string FindAssociatedProject(const std::string &exe_file_name)
 
 static std::string ProjectErrorMessage(const std::string &file_name, const regionvm::ProjectError &error)
 {
+	if (error.reason == "backend-not-ready")
+		return "[backend-not-ready] " + error.detail + (error.selector.empty() ? "" : " [" + error.selector + "]");
 	std::string message = "[" + error.reason + "] " + language[lsProjectConfigurationError] + " " + file_name;
 	if (error.location.row > 0)
 		message += string_format("(%d,%d)", error.location.row, error.location.column);
@@ -504,6 +506,7 @@ void Core::SetRegionVMFailure(const std::string &reason, const std::string &deta
 		"unsupported" : "error";
 	regionvm_result_->reason = reason;
 	regionvm_result_->detail = detail;
+	regionvm_result_->diagnostic_source = {};
 }
 
 void Core::NotifyProjectError(const std::string &path, const regionvm::ProjectError &error)
@@ -512,6 +515,7 @@ void Core::NotifyProjectError(const std::string &path, const regionvm::ProjectEr
 	if (regionvm_result_->requested) {
 		SetRegionVMFailure(error.reason, error.detail);
 		regionvm_result_->diagnostic_selector = error.selector;
+		regionvm_result_->diagnostic_source = error.source;
 		if (!error.project_sha256.empty())
 			regionvm_result_->project_sha256 = error.project_sha256;
 	}
@@ -1917,6 +1921,7 @@ bool Core::RunRegionVMOperation(bool source_only)
 	report.reason.clear();
 	report.detail.clear();
 	report.diagnostic_selector.clear();
+	report.diagnostic_source = {};
 	report.run_id.clear();
 	report.directory.clear();
 	report.input_sha256.clear();
@@ -2282,12 +2287,8 @@ bool Core::CompileRegionVM(CompileOptions &options)
 			log_->set_arch_name("");
 		}
 		if (!completed) {
-			if (build.error.reason == "backend-not-ready") {
-				SetRegionVMFailure(build.error.reason, build.error.detail);
-				Notify(mtError, NULL, "[backend-not-ready] " + build.error.detail);
-			} else if (!build.error.reason.empty()) {
+			if (!build.error.reason.empty())
 				NotifyProjectError(project_file_name_, build.error);
-			}
 			return false;
 		}
 		return true;

@@ -15,11 +15,20 @@ struct SourceLocation {
 	int column = 0;
 };
 
+struct ProjectDiagnosticSource {
+	std::string region_id;
+	std::string effect;
+	uint32_t rva = 0;
+	uint16_t width = 0;
+	bool has_rva = false;
+};
+
 struct ProjectError {
 	SourceLocation location;
 	std::string reason;
 	std::string detail;
 	std::string selector;
+	ProjectDiagnosticSource source;
 	std::string project_sha256;
 	bool regionvm_request = false;
 };

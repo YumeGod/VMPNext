@@ -107,6 +107,7 @@ struct SourceEdge {
 };
 
 enum class SourceEffectKind { Load, Store, AtomicExchange, AtomicAdd, AtomicCompareExchange, Fence, IntegerDivide, UnboundCall };
+const char *SourceEffectName(SourceEffectKind kind);
 enum class SourceMemoryOrder { ProgramOrder, Locked, LoadFence, StoreFence, FullFence };
 enum class SourceOutcome { Normal, Fault, Unbound };
 enum class SourceFaultKind { None, Memory, DivideError, External };

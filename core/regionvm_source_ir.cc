@@ -312,6 +312,21 @@ uint64_t MultiplyHigh(uint64_t lhs, uint64_t rhs, unsigned width)
 
 } // namespace
 
+const char *SourceEffectName(SourceEffectKind kind)
+{
+	switch (kind) {
+	case SourceEffectKind::Load: return "load";
+	case SourceEffectKind::Store: return "store";
+	case SourceEffectKind::AtomicExchange: return "atomic-exchange";
+	case SourceEffectKind::AtomicAdd: return "atomic-add";
+	case SourceEffectKind::AtomicCompareExchange: return "atomic-compare-exchange";
+	case SourceEffectKind::Fence: return "fence";
+	case SourceEffectKind::IntegerDivide: return "integer-divide";
+	case SourceEffectKind::UnboundCall: return "unbound-call";
+	}
+	return "unknown";
+}
+
 bool EvaluateSourceValue(const SourceValue &node, const std::vector<SourceRuntimeBits> &args,
 	uint64_t dynamic_image_base, uint64_t undefined_choice, SourceRuntimeBits &result)
 {

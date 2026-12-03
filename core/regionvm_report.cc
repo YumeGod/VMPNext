@@ -121,7 +121,8 @@ bool ValidDigest(const std::string &value)
 
 bool ValidText(const BuildResult &result)
 {
-	for (const std::string *value : { &result.status, &result.stage, &result.reason, &result.detail, &result.diagnostic_selector }) {
+	for (const std::string *value : { &result.status, &result.stage, &result.reason, &result.detail, &result.diagnostic_selector,
+		&result.diagnostic_source.region_id, &result.diagnostic_source.effect }) {
 		if (!ValidUtf8(*value))
 			return false;
 	}
@@ -161,6 +162,14 @@ std::string StringValue(const std::string &value)
 	return value.empty() ? "null" : JsonString(value);
 }
 
+std::string DiagnosticSourceFields(const ProjectDiagnosticSource &source)
+{
+	return "\"region_id\": " + StringValue(source.region_id) +
+		", \"source_rva\": " + (source.has_rva ? std::to_string(source.rva) : "null") +
+		", \"source_effect\": " + StringValue(source.effect) +
+		", \"source_effect_width\": " + (source.width ? std::to_string(source.width) : "null");
+}
+
 const char *PackSectionModeName(PackSectionMode mode)
 {
 	switch (mode) {
@@ -198,6 +207,7 @@ std::string EvidenceJson(const BuildResult &result, const std::string &id)
 		",\n  \"reason\": " + StringValue(result.reason) +
 		",\n  \"detail\": " + StringValue(result.detail) +
 		",\n  \"diagnostic_selector\": " + StringValue(result.diagnostic_selector) +
+		",\n  \"diagnostic_source\": " + (result.diagnostic_source.region_id.empty() ? "null" : "{" + DiagnosticSourceFields(result.diagnostic_source) + "}") +
 		",\n  \"project_sha256\": " + StringValue(result.project_sha256) +
 		",\n  \"input_sha256\": " + StringValue(result.input_sha256) +
 		",\n  \"input_pe_sha256\": " + StringValue(result.input_sha256) +
@@ -263,8 +273,8 @@ std::string CoverageJson(const BuildResult &result, const std::string &id)
 		separator = ",";
 	}
 	if (!result.reason.empty()) {
-		json += std::string(separator) + "\n    {\"region_id\": null, \"input_selector\": " + StringValue(result.diagnostic_selector) +
-			", \"member\": null, \"source_rva\": null, \"stage\": " + StringValue(result.stage) +
+		json += std::string(separator) + "\n    {" + DiagnosticSourceFields(result.diagnostic_source) +
+			", \"input_selector\": " + StringValue(result.diagnostic_selector) + ", \"member\": null, \"stage\": " + StringValue(result.stage) +
 			", \"status\": " + StringValue(result.status) + ", \"reason\": " + JsonString(result.reason) +
 			", \"detail\": " + StringValue(result.detail) + "}";
 	}
@@ -515,21 +525,6 @@ void AppendSourceState(std::string &json, const SourceState &state)
 		});
 	}
 	json += '}';
-}
-
-const char *SourceEffectName(SourceEffectKind kind)
-{
-	switch (kind) {
-	case SourceEffectKind::Load: return "load";
-	case SourceEffectKind::Store: return "store";
-	case SourceEffectKind::AtomicExchange: return "atomic-exchange";
-	case SourceEffectKind::AtomicAdd: return "atomic-add";
-	case SourceEffectKind::AtomicCompareExchange: return "atomic-compare-exchange";
-	case SourceEffectKind::Fence: return "fence";
-	case SourceEffectKind::IntegerDivide: return "integer-divide";
-	case SourceEffectKind::UnboundCall: return "unbound-call";
-	}
-	return "unknown";
 }
 
 void AppendSourceEffect(std::string &json, const SourceEffect &effect)

@@ -1,6 +1,8 @@
 #ifndef REGIONVM_REPORT_H
 #define REGIONVM_REPORT_H
 
+#include "regionvm_project_xml.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -80,6 +82,7 @@ struct BuildResult {
 	std::string reason;
 	std::string detail;
 	std::string diagnostic_selector;
+	ProjectDiagnosticSource diagnostic_source;
 	std::string project_sha256;
 	std::string input_sha256;
 	std::string configuration_sha256;

@@ -255,6 +255,8 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 ## M1.2 成员分派与输出事务
 
+严格 Win64 编译保留 `backend-not-ready` 原因码，并在控制台和报告中指出第一个不支持的区域入口或源操作。主仓 Debug 的同步回调工程指向第二个入口 `0x1008`，结构体工程指向 `0x1062` 的 64 位读取。两次拒绝都保全旧输出。同一 Core 在拒绝后成功分析原工程时，先前的失败位置已清空。记录见 `tmp/regionvm/backend-source-diagnostic-dev-01/`。
+
 `core/regionvm_selection.*` 在平台和资格筛选前取得原始选择，用实际映像、成员 RVA、Procedure、SDK 类型和 LockToKey 来源进行核对。严格请求经 Core、PE 克隆、IFile 和架构进入独立分支，架构钩子后的状态再次接受校验。区域成员发生删除、同址替换、类型或必要策略冲突时拒绝编译。`core/regionvm_transaction.*` 在正式目标所在目录取得暂存文件，校验通过后使用同一文件对象发布。现阶段的真实严格请求到达 `backend-not-ready` 即终止。[选择测试](../../tests/core/regionvm_selection_tests.cc) · [事务测试](../../tests/core/regionvm_transaction_tests.cc)
 
 对同一函数用 MAP 和地址各写一个兼容 Procedure 的初次复核发现，交换两条声明的 XML 顺序会改变结果，且 `CompilationType="0junk"` 会进入分派。修正后，两个排列保留同样的选项和外部入口，冲突的目录或断点、含尾随文本的类型、选项或地址都能定位到原声明。7 项普通 CLI 用例全部符合预期，正式目标逐字节保全。原反例在 `tmp/regionvm/m12-raw-procedure-probe/`，修正后的记录在 `tmp/regionvm/m12-debug-final/procedure-cases/`。

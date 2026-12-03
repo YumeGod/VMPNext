@@ -252,16 +252,40 @@ bool SaveWithOriginalPePolicy(IArchitecture &original, const CompileOptions &opt
 			"The actual packer did not preserve the required pages and pack their remaining eligible source sections");
 	return true;
 }
-bool IsLeafWithNativeReturn(const SourceAnalysis &image, const SourceRegionIR &source)
+bool CheckLeafWithNativeReturn(const SourceAnalysis &image, const SourceRegionIR &source, ProjectError &error)
 {
-	if (source.entries.size() != 1 || source.effects.empty())
-		return false;
+	const auto unsupported = [&](const std::string &selector, const SourceInstruction *instruction = nullptr, const SourceEffect *effect = nullptr) {
+		ProjectDiagnosticSource location;
+		location.region_id = source.region_id;
+		std::string description = "Region=" + source.region_id + selector;
+		if (effect) {
+			location.effect = SourceEffectName(effect->kind);
+			location.width = effect->contract.width;
+			description += ", Effect=" + location.effect;
+			if (location.width)
+				description += ", Width=" + std::to_string(location.width) + " bits";
+		}
+		if (instruction) {
+			location.rva = instruction->rva;
+			location.has_rva = true;
+			description += ", RVA=" + project_xml::FormatRva(location.rva);
+		}
+		error.source = std::move(location);
+		return project_xml::Fail(error, SourceLocation(), "backend-not-ready", language[lsRegionVMBackendNotReady], description);
+	};
+	if (source.entries.empty())
+		return unsupported(", Entries=0");
+	if (source.entries.size() > 1) {
+		const auto entry = image.instructions.find(source.entries[1].rva);
+		return unsupported(", AdditionalEntry", entry == image.instructions.end() ? nullptr : &entry->second);
+	}
+	if (source.effects.empty())
+		return unsupported(", Effects=0");
 	for (const SourceEffect &effect : source.effects) {
-		if (effect.kind != SourceEffectKind::Load || effect.contract.width != 64)
-			return false;
 		const auto instruction = image.instructions.find(effect.origin.instruction_rva);
-		if (instruction == image.instructions.end() || instruction->second.bytes != std::vector<uint8_t>{0xc3})
-			return false;
+		if (effect.kind != SourceEffectKind::Load || effect.contract.width != 64 || instruction == image.instructions.end() ||
+			instruction->second.bytes != std::vector<uint8_t>{0xc3})
+			return unsupported("", instruction == image.instructions.end() ? nullptr : &instruction->second, &effect);
 	}
 	return true;
 }
@@ -414,11 +438,15 @@ bool WriteRegionImage(IArchitecture &architecture, const CompileOptions &options
 {
 	const SourceAnalysis &image = *build.source_analysis;
 	const auto &regions = *build.source_regions;
-	if (regions.empty() || !std::all_of(regions.begin(), regions.end(), [&](const SourceRegionIR &source) {
-		return IsLeafWithNativeReturn(image, source);
-	})) {
+	if (regions.empty()) {
 		build.stage = "backend";
 		return project_xml::Fail(build.error, SourceLocation(), "backend-not-ready", language[lsRegionVMBackendNotReady]);
+	}
+	for (const SourceRegionIR &source : regions) {
+		if (!CheckLeafWithNativeReturn(image, source, build.error)) {
+			build.stage = "backend";
+			return false;
+		}
 	}
 	if (!CheckNativePolicy(architecture, options, build))
 		return false;
