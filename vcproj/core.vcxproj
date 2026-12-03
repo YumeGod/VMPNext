@@ -53,7 +53,10 @@
     <ClCompile Include="..\core\processors.cc" />
     <ClCompile Include="..\core\regionvm_config.cc" />
     <ClCompile Include="..\core\regionvm_interfaces.cc" />
+    <ClCompile Include="..\core\regionvm_product.cc" />
     <ClCompile Include="..\core\regionvm_project_xml.cc" />
+    <ClCompile Include="..\core\regionvm_selection.cc" />
+    <ClCompile Include="..\core\regionvm_transaction.cc" />
     <ClCompile Include="..\core\script.cc" />
     <ClCompile Include="..\core\streams.cc" />
     <ClCompile Include="..\runtime\crypto.cc" />
@@ -82,7 +85,10 @@
     <ClInclude Include="..\core\processors.h" />
     <ClInclude Include="..\core\regionvm_config.h" />
     <ClInclude Include="..\core\regionvm_interfaces.h" />
+    <ClInclude Include="..\core\regionvm_product.h" />
     <ClInclude Include="..\core\regionvm_project_xml.h" />
+    <ClInclude Include="..\core\regionvm_selection.h" />
+    <ClInclude Include="..\core\regionvm_transaction.h" />
     <ClInclude Include="..\core\script.h" />
     <ClInclude Include="..\core\streams.h" />
     <ClInclude Include="..\core\objc.h" />

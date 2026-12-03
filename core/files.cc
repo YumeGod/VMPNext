@@ -13,6 +13,7 @@
 #include "lang.h"
 #include "core.h"
 #include "script.h"
+#include "regionvm_product.h"
 #include "../third-party/demangle/undname.h"
 #include "../third-party/demangle/demangle.h"
 #include "../third-party/demangle/unmangle.h"
@@ -3216,7 +3217,7 @@ bool BaseArchitecture::Compile(CompileOptions &options, IArchitecture *runtime)
 	}
 
 	IFunctionList *list = function_list();
-	if (!list)
+	if (!list && !options.regionvm_build)
 		return true;
 
 #ifdef CHECKED
@@ -3227,6 +3228,9 @@ bool BaseArchitecture::Compile(CompileOptions &options, IArchitecture *runtime)
 		return false;
 	}
 #endif
+
+	if (options.regionvm_build)
+		return regionvm::CompileRegionVMArchitecture(*this, options.script, *options.regionvm_build);
 
 	if (options.script)
 		options.script->DoBeforeCompilation();
@@ -3697,10 +3701,9 @@ IFile::IFile(ILog *log)
 	function_list_ = new FunctionBundleList();
 }
 
-IFile::IFile(const IFile &src, const char *file_name)
-	: ObjectList<IArchitecture>(src), stream_(NULL), log_(NULL), skip_change_notifications_(true)
+static std::unique_ptr<AbstractStream> OpenCloneStream(const IFile &src, const char *file_name)
 {
-	std::auto_ptr<FileStream> stream(new FileStream());
+	std::unique_ptr<FileStream> stream(new FileStream());
 	if (src.file_name().compare(file_name) == 0)
 	{
 		//read-only mode, not used yet (only tests)
@@ -3712,6 +3715,17 @@ IFile::IFile(const IFile &src, const char *file_name)
 		if (!stream->Open(file_name, fmCreate | fmOpenReadWrite | fmShareDenyWrite))
 			throw std::runtime_error(string_format(language[lsCreateFileError].c_str(), file_name));
 	}
+	return stream;
+}
+
+IFile::IFile(const IFile &src, const char *file_name)
+	: IFile(src, file_name, OpenCloneStream(src, file_name))
+{
+}
+
+IFile::IFile(const IFile &src, const char *file_name, std::unique_ptr<AbstractStream> stream)
+	: ObjectList<IArchitecture>(src), stream_(NULL), log_(NULL), skip_change_notifications_(true)
+{
 	folder_list_ = src.folder_list()->Clone(this);
 	map_function_list_ = new MapFunctionBundleList(this);
 	function_list_ = new FunctionBundleList();
@@ -3970,6 +3984,10 @@ uint64_t IFile::Resize(uint64_t size)
 
 bool IFile::Compile(CompileOptions &options)
 {
+	if (options.regionvm_build && (count() != 1 || !item(0)->visible())) {
+		return regionvm::project_xml::Fail(options.regionvm_build->error, regionvm::SourceLocation(),
+			"unsupported-regionvm-input", "The staged image must have one visible native architecture");
+	}
 	bool need_show_arch = (visible_count() > 1);
 	IFile *runtime = this->runtime();
 	for (size_t i = 0; i < count(); i++) {
@@ -3988,7 +4006,7 @@ bool IFile::Compile(CompileOptions &options)
 	if (options.architecture)
 		*options.architecture = NULL;
 
-	if (options.watermark)
+	if (options.watermark && !options.regionvm_build)
 		options.watermark->inc_use_count();
 
 	return true;
@@ -4012,11 +4030,22 @@ uint64_t IFile::CopyFrom(IFile &source, uint64_t count)
 
 void IFile::Notify(MessageType type, IObject *sender, const std::string &message) const
 {
+	if (type == mtDeleted && regionvm_selection_checkpoint_) {
+		if (const IFunction *function = dynamic_cast<const IFunction *>(sender))
+			regionvm::RecordSelectionRemoval(*regionvm_selection_checkpoint_, *function);
+	}
 	if (log_) {
 		if (skip_change_notifications_ && (type == mtAdded || type == mtChanged || type == mtDeleted))
 			return;
 		log_->Notify(type, sender, message);
 	}
+}
+
+regionvm::SelectionCheckpoint *IFile::SetRegionVMSelectionCheckpoint(regionvm::SelectionCheckpoint *checkpoint)
+{
+	regionvm::SelectionCheckpoint *previous = regionvm_selection_checkpoint_;
+	regionvm_selection_checkpoint_ = checkpoint;
+	return previous;
 }
 
 void IFile::StartProgress(const std::string &caption, unsigned long long max) const

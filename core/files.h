@@ -6,6 +6,7 @@
 #define FILES_H
 
 #include "../runtime/common.h"
+#include <memory>
 
 std::string NameToString(const char name[], size_t name_size);
 std::string DisplayString(const std::string &str);
@@ -57,6 +58,10 @@ class WatermarkManager;
 class LicensingManager;
 class FileManager;
 class Script;
+namespace regionvm {
+struct BuildContext;
+struct SelectionCheckpoint;
+}
 class IFile;
 class IArchitecture;
 class IFunctionList;
@@ -1177,8 +1182,9 @@ struct CompileOptions {
 	std::string hwid;
 	LicensingManager *licensing_manager;
 	FileManager *file_manager;
+	regionvm::BuildContext *regionvm_build;
 	CompileOptions() : flags(0), vm_flags(0), sdk_flags(0), vm_count(1), watermark(NULL), script(NULL), architecture(NULL),
-		licensing_manager(NULL), file_manager(NULL) {}
+		licensing_manager(NULL), file_manager(NULL), regionvm_build(NULL) {}
 };
 
 class Folder : public ObjectList<Folder>
@@ -1364,7 +1370,9 @@ public:
 	FunctionBundleList *function_list() const { return function_list_; }
 	virtual uint32_t disable_options() const { return 0; }
 	AbstractStream *stream() const { return stream_; }
+	regionvm::SelectionCheckpoint *SetRegionVMSelectionCheckpoint(regionvm::SelectionCheckpoint *checkpoint);
 protected:
+	IFile(const IFile &src, const char *file_name, std::unique_ptr<AbstractStream> stream);
 	AbstractStream *stream_;
 	void CloseStream();
 	virtual OpenStatus ReadHeader(uint32_t /*open_mode*/) { return osSuccess; }
@@ -1372,6 +1380,7 @@ private:
 	std::string file_name_, file_name_tmp_;
 	ILog *log_;
 	bool skip_change_notifications_;
+	regionvm::SelectionCheckpoint *regionvm_selection_checkpoint_ = NULL;
 	FolderList *folder_list_;
 	MapFunctionBundleList *map_function_list_;
 	FunctionBundleList *function_list_;

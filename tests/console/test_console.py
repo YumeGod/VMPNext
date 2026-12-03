@@ -19,8 +19,10 @@ class ConsoleTests(unittest.TestCase):
             [str(executable), *args], cwd=self.cwd, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, timeout=60,
         )
-        self.assertEqual(result.returncode, expected, result.stdout)
-        return result.stdout
+        output = b"\n".join(line for line in result.stdout.splitlines()
+                            if b"Personal License" not in line and b"Company License" not in line)
+        self.assertEqual(result.returncode, expected, output)
+        return output
 
     def test_usage(self):
         output = self.run_console(expected=1)
@@ -79,20 +81,80 @@ class ConsoleTests(unittest.TestCase):
         )
         output_path = self.cwd / "protected.exe"
         sentinel = b"previously published output\x00\xff"
+        reason = b"[backend-not-ready]" if sys.platform == "win32" else b"[unsupported-regionvm-host]"
         output_path.write_bytes(sentinel)
         old_mtime = output_path.stat().st_mtime_ns
         for args in ((project_path.name, output_path.name),
                      (input_path.name, output_path.name, "-pf", project_path.name)):
             with self.subTest(args=args):
                 output = self.run_console(*args, expected=1)
-                self.assertIn(b"[backend-not-ready]", output)
+                self.assertIn(reason, output)
                 self.assertNotIn(b"Compiled", output)
                 self.assertEqual(output_path.read_bytes(), sentinel)
                 self.assertEqual(output_path.stat().st_mtime_ns, old_mtime)
         output_path.unlink()
         output = self.run_console(project_path.name, output_path.name, expected=1)
-        self.assertIn(b"[backend-not-ready]", output)
+        self.assertIn(reason, output)
         self.assertFalse(output_path.exists())
+
+    @unittest.skipUnless(sys.platform == "win32", "RegionVM staged publishing requires Windows")
+    def test_regionvm_hook_observes_selection_and_discarded_stage(self):
+        fixtures = Path(__file__).resolve().parents[1] / "fixtures"
+        shutil.copyfile(fixtures / "seh-x64", self.cwd / "app.exe")
+        project = self.cwd / "order.vmp"
+        output_path = self.cwd / "protected.exe"
+        sentinel = b"existing protected program"
+        output_path.write_bytes(sentinel)
+        cases = (
+            ("", b"[backend-not-ready]"),
+            ("member:setNeedCompile(false)", b"[region-selection-conflict]"),
+            ("member:destroy()", b"[region-selection-conflict]"),
+            ("member:destroy()\nassert(functions:addByAddress(0x140001000))", b"[region-selection-conflict]"),
+            ('error("staged hook failed")', b"staged hook failed"),
+        )
+        for mutation, reason in cases:
+            with self.subTest(mutation=mutation):
+                project.write_text(
+                    '<Document><Protection InputFileName="app.exe" VMBackend="regionvm">'
+                    '<Regions><Region Id="order"><Member RVA="0x1000"/></Region></Regions>'
+                    '</Protection><Script><![CDATA[\n'
+                    'function OnBeforeCompilation()\n'
+                    '  local core = vmprotect.core()\n'
+                    '  assert(core:outputFileName():match("%.tmp$"))\n'
+                    '  assert(core:outputFile())\n'
+                    '  local functions = core:outputArchitecture():functions()\n'
+                    '  local member = assert(functions:itemByAddress(0x140001000))\n'
+                    '  assert(member:needCompile())\n'
+                    '  print("observed staged RegionVM member")\n' + mutation + '\nend\n'
+                    ']]></Script></Document>', encoding="utf-8",
+                )
+                output = self.run_console(project.name, output_path.name, expected=1)
+                self.assertIn(b"observed staged RegionVM member", output)
+                self.assertIn(reason, output)
+                self.assertEqual(output_path.read_bytes(), sentinel)
+                self.assertEqual(list(self.cwd.glob(".~regionvm-*")), [])
+
+    def test_regionvm_rejects_before_creating_stage_for_selection_conflicts(self):
+        fixtures = Path(__file__).resolve().parents[1] / "fixtures"
+        shutil.copyfile(fixtures / "seh-x64", self.cwd / "app.exe")
+        shutil.copyfile(fixtures / "seh-x86", self.cwd / "other.exe")
+        project = self.cwd / "order.vmp"
+        region = '<Regions><Region Id="order"><Member RVA="0x1000"/></Region></Regions>'
+        cases = (
+            ("app.exe", "", b"[empty-region-selection]"),
+            ("other.exe", region, b"[unsupported-regionvm-input]"),
+            ("app.exe", '<Procedures><Procedure Address="0x140001000" CompilationType="1"/>'
+             '<Procedure Address="0x140001000" CompilationType="0"/></Procedures>' + region,
+             b"[region-selection-conflict]"),
+        )
+        for source, children, reason in cases:
+            with self.subTest(source=source, reason=reason):
+                project.write_text('<Document><Protection InputFileName="' + source + '" VMBackend="regionvm">'
+                                   + children + '</Protection></Document>', encoding="utf-8")
+                output = self.run_console(project.name, "new.exe", expected=1)
+                self.assertIn(reason, output)
+                self.assertFalse((self.cwd / "new.exe").exists())
+                self.assertEqual(list(self.cwd.glob(".~regionvm-*")), [])
 
     def test_malformed_regionvm_sidecar_fails_before_legacy_compilation(self):
         fixtures = Path(__file__).resolve().parents[1] / "fixtures"

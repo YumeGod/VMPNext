@@ -903,6 +903,7 @@ public:
 	virtual ~PEFile();
 	virtual std::string format_name() const;
 	virtual PEFile *Clone(const char *file_name) const;
+	PEFile *Clone(const char *file_name, std::unique_ptr<AbstractStream> stream) const;
 	virtual bool Compile(CompileOptions &options);
 	virtual std::string version() const;
 	virtual bool is_executable() const;
@@ -915,6 +916,8 @@ protected:
 	bool WriteHeader();
 	virtual IFile *runtime() const { return runtime_; };
 private:
+	PEFile(const PEFile &src, const char *file_name, std::unique_ptr<AbstractStream> stream);
+	void CloneArchitectures(const PEFile &src);
 	PEFile *runtime_;
 
 	// no copy ctr or assignment op

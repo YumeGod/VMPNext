@@ -3598,6 +3598,17 @@ PEFile::PEFile(ILog *log)
 PEFile::PEFile(const PEFile &src, const char *file_name)
 	: IFile(src, file_name), runtime_(NULL)
 {
+	CloneArchitectures(src);
+}
+
+PEFile::PEFile(const PEFile &src, const char *file_name, std::unique_ptr<AbstractStream> stream)
+	: IFile(src, file_name, std::move(stream)), runtime_(NULL)
+{
+	CloneArchitectures(src);
+}
+
+void PEFile::CloneArchitectures(const PEFile &src)
+{
 	for (size_t i = 0; i < src.count(); i++)
 		AddObject(src.item(i)->Clone(this));
 }
@@ -3632,6 +3643,11 @@ PEFile *PEFile::Clone(const char *file_name) const
 {
 	PEFile *file = new PEFile(*this, file_name);
 	return file;
+}
+
+PEFile *PEFile::Clone(const char *file_name, std::unique_ptr<AbstractStream> stream) const
+{
+	return new PEFile(*this, file_name, std::move(stream));
 }
 
 bool PEFile::Compile(CompileOptions &options)

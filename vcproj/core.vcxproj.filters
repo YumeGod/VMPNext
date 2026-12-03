@@ -36,7 +36,16 @@
     <ClCompile Include="..\core\regionvm_interfaces.cc">
       <Filter>src</Filter>
     </ClCompile>
+    <ClCompile Include="..\core\regionvm_product.cc">
+      <Filter>src</Filter>
+    </ClCompile>
     <ClCompile Include="..\core\regionvm_project_xml.cc">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\core\regionvm_selection.cc">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\core\regionvm_transaction.cc">
       <Filter>src</Filter>
     </ClCompile>
     <ClCompile Include="..\core\streams.cc">
@@ -110,7 +119,16 @@
     <ClInclude Include="..\core\regionvm_interfaces.h">
       <Filter>src</Filter>
     </ClInclude>
+    <ClInclude Include="..\core\regionvm_product.h">
+      <Filter>src</Filter>
+    </ClInclude>
     <ClInclude Include="..\core\regionvm_project_xml.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="..\core\regionvm_selection.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="..\core\regionvm_transaction.h">
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="..\core\objects.h">

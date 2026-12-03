@@ -13,6 +13,9 @@
 #include "lang.h"
 #include "core.h"
 #include "regionvm_config.h"
+#include "regionvm_selection.h"
+#include "regionvm_product.h"
+#include "regionvm_transaction.h"
 
 #ifdef __APPLE__
 #include <Security/SecKey.h>
@@ -430,7 +433,8 @@ std::string WatermarkManager::CreateValue() const
 
 Core::Core(ILog *log /*=NULL*/)
 	: IObject(), log_(log), input_file_(NULL), output_file_(NULL), watermark_(NULL), output_architecture_(NULL),
-	options_(0), vm_options_(0), regionvm_config_(new regionvm::ProjectConfig)
+	options_(0), vm_options_(0), regionvm_config_(new regionvm::ProjectConfig),
+	regionvm_selection_(new regionvm::SelectionPlan)
 {
 	licensing_manager_ = new LicensingManager(this);
 	file_manager_ = new FileManager(this);
@@ -538,6 +542,11 @@ bool Core::Open(const std::string &file_name, const std::string &user_project_fi
 		Notify(mtError, NULL, ProjectErrorMessage(project_file_name_, project_error));
 		return false;
 	}
+	const bool is_regionvm = config.backend == Backend::RegionVM;
+	SelectionRequest request;
+	if (is_regionvm)
+		request = CaptureSelectionRequest(config, document);
+	SelectionPlan selection;
 
 #ifdef __APPLE__
 	std::string new_file_name = os::GetMainExeFileName(exe_file_name.c_str());
@@ -557,6 +566,10 @@ bool Core::Open(const std::string &file_name, const std::string &user_project_fi
 			open_error.clear();
 			OpenStatus status = file[i]->Open(exe_file_name.c_str(), foRead | foCopyToTemp, &open_error);
 			if (status == osSuccess) {
+				if (is_regionvm) {
+					input_file_ = file[i].release();
+					break;
+				}
 				IArchitecture *arch = file[i]->item(0);
 				ISection *code_segment = NULL;
 				for (size_t j = 0; j < arch->segment_list()->count(); j++) {
@@ -575,6 +588,12 @@ bool Core::Open(const std::string &file_name, const std::string &user_project_fi
 				input_file_ = file[i].release();
 				break;
 			} else {
+				if (is_regionvm && !request.regions.empty() &&
+					(status == osUnsupportedCPU || status == osUnsupportedSubsystem)) {
+					ResolveSelections(NULL, request, selection, project_error);
+					Notify(mtError, NULL, ProjectErrorMessage(project_file_name_, project_error));
+					return false;
+				}
 				switch (status) {
 				case osOpenError:
 					Notify(mtError, NULL, string_format(language[lsOpenFileError].c_str(), exe_file_name.c_str(), file[i]->format_name().c_str())); 
@@ -595,14 +614,27 @@ bool Core::Open(const std::string &file_name, const std::string &user_project_fi
 		}
 
 		if (!input_file_) {
+			if (is_regionvm && !request.regions.empty()) {
+				ResolveSelections(NULL, request, selection, project_error);
+				Notify(mtError, NULL, ProjectErrorMessage(project_file_name_, project_error));
+				return false;
+			}
 			Notify(mtError, NULL, string_format(language[lsFileHasUnknownFormat].c_str(), exe_file_name.c_str())); 
 			return false;
 		}
 
-		if (input_file_->visible_count() == 0)
+		if (!is_regionvm && input_file_->visible_count() == 0)
 			return false;
 	}
 
+	if (is_regionvm) {
+		if (request.regions.empty()) {
+			selection.procedures = std::move(request.procedures);
+		} else if (!ResolveSelections(input_file_, request, selection, project_error)) {
+			Notify(mtError, NULL, ProjectErrorMessage(project_file_name_, project_error));
+			return false;
+		}
+	}
 
 	// set default values
 	ProjectTemplate *default_template = template_manager_->item(0);
@@ -614,7 +646,12 @@ bool Core::Open(const std::string &file_name, const std::string &user_project_fi
 	}
 
 	if (project_format == ProjectFormat::Xml) {
-		LoadFromXML(project_file_name_.c_str(), document);
+		std::vector<Folder *> project_folders;
+		LoadFromXML(project_file_name_.c_str(), document, is_regionvm, is_regionvm ? &project_folders : nullptr);
+		if (is_regionvm && !selection.members.empty() && !MaterializeSelections(*input_file_, selection, project_error, project_folders)) {
+			Notify(mtError, NULL, ProjectErrorMessage(project_file_name_, project_error));
+			return false;
+		}
 	} else if (project_format == ProjectFormat::Ini) {
 		if (!LoadFromIni(project_file_name_.c_str())) {
 			Notify(mtError, NULL, "[project-read-failed] " + project_file_name_);
@@ -644,11 +681,13 @@ bool Core::Open(const std::string &file_name, const std::string &user_project_fi
 	licensing_manager_->Open(os::CombinePaths(project_path().c_str(), license_data_file_name_.c_str()));
 
 	*regionvm_config_ = std::move(config);
+	*regionvm_selection_ = std::move(selection);
 	close_failed.release();
 	return true;
 }
 
-void Core::LoadFromXML(const char *project_file_name, TiXmlDocument &document)
+void Core::LoadFromXML(const char *project_file_name, TiXmlDocument &document, bool regionvm,
+	std::vector<Folder *> *project_folders)
 {
 	TiXmlElement *root_node, *script_node, *protection_node, *procedures_node, *procedure_node, *objects_node, *object_node,
 		*messages_node, *message_node, *folders_node, *folder_node, *ext_command_node;
@@ -740,6 +779,8 @@ void Core::LoadFromXML(const char *project_file_name, TiXmlDocument &document)
 					folder_node = folder_node->NextSiblingElement(folder_node->Value());
 				}
 			}
+			if (project_folders)
+				*project_folders = folder_list;
 
 			procedures_node = protection_node->FirstChildElement("Procedures");
 			if (procedures_node) {
@@ -777,6 +818,8 @@ void Core::LoadFromXML(const char *project_file_name, TiXmlDocument &document)
 					for (i = 0; i < input_file_->count(); i++) {
 						arch = input_file_->item(i);
 						if (!arch->visible())
+							continue;
+						if (regionvm && !arch_name.empty() && arch->name() != arch_name)
 							continue;
 
 						struct AddressInfo {
@@ -1313,6 +1356,8 @@ bool Core::SaveProject(const std::string &source_project, const regionvm::Projec
 
 			for (i = 0; i < arch->function_list()->count(); i++) {
 				IFunction *function = arch->function_list()->item(i);
+				if (is_regionvm && regionvm::IsMemberOnlySelection(*regionvm_selection_, *arch, *function))
+					continue;
 				if (function->name().empty())
 					continue;
 
@@ -1361,6 +1406,8 @@ bool Core::SaveProject(const std::string &source_project, const regionvm::Projec
 
 			for (i = 0; i < arch->function_list()->count(); i++) {
 				IFunction *function = arch->function_list()->item(i);
+				if (is_regionvm && regionvm::IsMemberOnlySelection(*regionvm_selection_, *arch, *function))
+					continue;
 
 				size_t map_index = -1;
 				arch_name = arch->name();
@@ -1706,6 +1753,8 @@ bool Core::SaveProject(const std::string &source_project, const regionvm::Projec
 void Core::Close()
 {
 	*regionvm_config_ = regionvm::ProjectConfig();
+	*regionvm_selection_ = regionvm::SelectionPlan();
+	regionvm_staged_path_.clear();
 	project_file_name_.clear();
 	output_file_ = NULL;
 	output_architecture_ = NULL;
@@ -1729,34 +1778,51 @@ std::string Core::absolute_output_file_name() const
 	return os::CombinePaths(project_path().c_str(), os::ExpandEnvironmentVariables(output_file_name_.c_str()).c_str());
 }
 
+std::string Core::script_output_file_name() const
+{
+	return regionvm_staged_path_.empty() ? absolute_output_file_name() : regionvm_staged_path_;
+}
+
 bool Core::Compile()
 {
-	if (regionvm_config_->backend == regionvm::Backend::RegionVM) {
-		if (regionvm_config_->regions.empty())
-			Notify(mtError, NULL, "[empty-region-selection] " + language[lsRegionVMEmptySelection]);
-		else
-			Notify(mtError, NULL, "[backend-not-ready] " + language[lsRegionVMBackendNotReady]);
+	const bool is_regionvm = regionvm_config_->backend == regionvm::Backend::RegionVM;
+	if (is_regionvm && regionvm_selection_->members.empty()) {
+		Notify(mtError, NULL, "[empty-region-selection] " + language[lsRegionVMEmptySelection]);
 		return false;
 	}
 
-	uint32_t rand_seed = os::GetTickCount();
+	if (!is_regionvm) {
+		uint32_t rand_seed = os::GetTickCount();
 #ifdef CHECKED
-	std::cout << "------------------- Core::Compile " << __LINE__ << " -------------------" << std::endl;
-	std::cout << "rand_seed: " << rand_seed << std::endl;
-	std::cout << "---------------------------------------------------------" << std::endl;
+		std::cout << "------------------- Core::Compile " << __LINE__ << " -------------------" << std::endl;
+		std::cout << "rand_seed: " << rand_seed << std::endl;
+		std::cout << "---------------------------------------------------------" << std::endl;
 #endif
 
-	rand_seed = 0;
+		rand_seed = 0;
 #ifndef VMP_GNU
-	OutputDebugStringA(string_format("rand_seed:%d\n", rand_seed).c_str());
+		OutputDebugStringA(string_format("rand_seed:%d\n", rand_seed).c_str());
 #endif
 
-	srand(rand_seed);
+		srand(rand_seed);
+	}
 	
 	output_file_ = NULL;
 	output_architecture_ = NULL;
-	if (!script_->Compile())
+	regionvm::BuildContext regionvm_build(*regionvm_selection_);
+	if (is_regionvm) {
+		if (!input_file_ || input_file_->count() != 1) {
+			Notify(mtError, NULL, "[unsupported-regionvm-input] RegionVM requires a native user-mode AMD64 PE32+ input");
+			return false;
+		}
+		if (!regionvm::RunProjectScript(*input_file_->item(0), *script_, regionvm_build)) {
+			if (!regionvm_build.error.reason.empty())
+				Notify(mtError, NULL, ProjectErrorMessage(project_file_name_, regionvm_build.error));
+			return false;
+		}
+	} else if (!script_->Compile()) {
 		return false;
+	}
 
 	Watermark *watermark = NULL;
 	if (!watermark_name_.empty()) {
@@ -1810,6 +1876,11 @@ bool Core::Compile()
 	if (file_manager_->need_compile() && file_manager_->count())
 		options.file_manager = file_manager_;
 
+	if (is_regionvm) {
+		options.regionvm_build = &regionvm_build;
+		return CompileRegionVM(options);
+	}
+
 	if (log_)
 		log_->StartProgress(string_format("%s...", language[lsCompiling].c_str()), 1);
 
@@ -1841,6 +1912,110 @@ bool Core::Compile()
 			options.script->DoAfterCompilation();
 	}
 	return res;
+}
+
+#ifdef _WIN32
+namespace {
+
+class StagedOutputStream : public FileStream {
+public:
+	~StagedOutputStream() override
+	{
+		// A failed build discards pending writes before FileStream's destructor runs.
+		cache_mode_ = cmNone;
+		if (h_ != INVALID_HANDLE_VALUE)
+			os::FileClose(h_);
+		h_ = INVALID_HANDLE_VALUE;
+	}
+
+	void Adopt(HANDLE file) { h_ = file; }
+
+	void Close() override
+	{
+		if (h_ == INVALID_HANDLE_VALUE)
+			return;
+		Flush();
+		HANDLE file = h_;
+		h_ = INVALID_HANDLE_VALUE;
+		if (!os::FileClose(file))
+			throw std::runtime_error("Unable to close the staged RegionVM output");
+	}
+};
+
+} // namespace
+#endif
+
+bool Core::CompileRegionVM(CompileOptions &options)
+{
+#ifdef _WIN32
+	regionvm::RegionVMTransaction transaction;
+	std::string error;
+	if (!transaction.Begin(absolute_output_file_name(), error)) {
+		Notify(mtError, NULL, "[regionvm-staging-failed] " + error);
+		return false;
+	}
+
+	std::unique_ptr<StagedOutputStream> stream(new StagedOutputStream());
+	HANDLE writer = transaction.DuplicateWriter(error);
+	if (writer == INVALID_HANDLE_VALUE) {
+		Notify(mtError, NULL, "[regionvm-staging-failed] " + error);
+		return false;
+	}
+	stream->Adopt(writer);
+	StagedOutputStream *staged_writer = stream.get();
+	const PEFile *input = static_cast<const PEFile *>(input_file_);
+	std::unique_ptr<PEFile> stage(input->Clone(transaction.staged_path().c_str(), std::move(stream)));
+	std::unique_ptr<Core, void (*)(Core *)> clear_stage(this, [](Core *core) {
+		core->output_architecture_ = NULL;
+		core->output_file_ = NULL;
+		core->regionvm_staged_path_.clear();
+	});
+	output_file_ = stage.get();
+	regionvm_staged_path_ = transaction.staged_path();
+	stage->set_log(log_);
+	if (log_)
+		log_->StartProgress(string_format("%s...", language[lsCompiling].c_str()), 1);
+
+	regionvm::BuildContext &build = *options.regionvm_build;
+	const bool compiled = stage->Compile(options);
+	if (log_) {
+		log_->EndProgress();
+		log_->set_arch_name("");
+	}
+	if (!compiled) {
+		if (build.error.reason == "backend-not-ready")
+			Notify(mtError, NULL, "[backend-not-ready] " + build.error.detail);
+		else if (!build.error.reason.empty())
+			Notify(mtError, NULL, ProjectErrorMessage(project_file_name_, build.error));
+		return false;
+	}
+	if (!build.verify_staged_image) {
+		Notify(mtError, NULL, "[backend-not-ready] " + language[lsRegionVMBackendNotReady]);
+		return false;
+	}
+
+	staged_writer->Close();
+	output_file_ = NULL;
+	output_architecture_ = NULL;
+	stage.reset();
+	if (!transaction.Seal(error)) {
+		Notify(mtError, NULL, "[regionvm-staging-failed] " + error);
+		return false;
+	}
+	if (options.script)
+		options.script->DoAfterCompilation();
+	if (!transaction.Publish(build.verify_staged_image, error)) {
+		Notify(mtError, NULL, "[regionvm-publish-failed] " + error);
+		return false;
+	}
+	if (options.watermark)
+		options.watermark->inc_use_count();
+	return true;
+#else
+	(void)options;
+	Notify(mtError, NULL, "[unsupported-regionvm-host] RegionVM output publication requires Windows");
+	return false;
+#endif
 }
 
 HANDLE Core::BeginCompileTransaction()

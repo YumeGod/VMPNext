@@ -59,8 +59,10 @@ struct LicenseDate {
 
 class Core;
 class TiXmlDocument;
+class Folder;
 namespace regionvm {
 struct ProjectConfig;
+struct SelectionPlan;
 }
 class BigNumber;
 class ProjectTemplate;
@@ -458,6 +460,7 @@ class Script;
 class ILog;
 class IFile;
 class IArchitecture;
+struct CompileOptions;
 
 class Core : public IObject
 {
@@ -498,6 +501,7 @@ public:
 	std::string project_path() const;
 	void Notify(MessageType type, IObject *sender, const std::string &message = "");
 	std::string absolute_output_file_name() const;
+	std::string script_output_file_name() const;
 	std::string project_file_name() const { return project_file_name_; }
 	WatermarkManager *watermark_manager() const { return watermark_manager_; }
 	ProjectTemplateManager *template_manager() const { return template_manager_; }
@@ -514,7 +518,9 @@ public:
 private:
 	HANDLE BeginCompileTransaction();
 	void EndCompileTransaction(HANDLE locked_file, bool commit);
-	void LoadFromXML(const char *project_file_name, TiXmlDocument &document);
+	bool CompileRegionVM(CompileOptions &options);
+	void LoadFromXML(const char *project_file_name, TiXmlDocument &document, bool regionvm,
+		std::vector<Folder *> *project_folders);
 	bool LoadFromIni(const char *project_file_name);
 	void LoadDefaultFunctions();
 	bool SaveProject(const std::string &source_project, const regionvm::ProjectConfig &config);
@@ -542,6 +548,8 @@ private:
 	LicensingManager *licensing_manager_;
 	FileManager *file_manager_;
 	std::unique_ptr<regionvm::ProjectConfig> regionvm_config_;
+	std::unique_ptr<regionvm::SelectionPlan> regionvm_selection_;
+	std::string regionvm_staged_path_;
 
 	// no copy ctr or assignment op
 	Core(const Core &);

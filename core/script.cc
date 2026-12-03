@@ -7968,7 +7968,7 @@ int CoreBinder::output_architecture(lua_State *state)
 int CoreBinder::output_file_name(lua_State *state)
 {
 	Core *object = reinterpret_cast<Core *>(check_object(state, 1, class_name()));
-	std::string text = object->absolute_output_file_name();
+	std::string text = object->script_output_file_name();
 	lua_pushlstring(state, text.c_str(), text.size());
 	return 1;
 }

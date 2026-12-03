@@ -1,4 +1,4 @@
-SOURCES := core_tests.cc files_tests.cc intel_tests.cc il_tests.cc macfile_tests.cc pefile_tests.cc elffile_tests.cc regionvm_config_tests.cc regionvm_interfaces_tests.cc test1.cc LzmaDecode.cc
+SOURCES := core_tests.cc files_tests.cc intel_tests.cc il_tests.cc macfile_tests.cc pefile_tests.cc elffile_tests.cc regionvm_config_tests.cc regionvm_interfaces_tests.cc regionvm_selection_tests.cc test1.cc LzmaDecode.cc
 vpath %.cc ../../third-party/lzma
 
 PROJECT       := unit.Tests

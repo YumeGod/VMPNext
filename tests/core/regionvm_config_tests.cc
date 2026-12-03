@@ -1,5 +1,6 @@
 #include "../../core/objects.h"
 #include "../../core/files.h"
+#include "../../core/processors.h"
 #include "../../core/core.h"
 #include "../../core/osutils.h"
 
@@ -39,7 +40,7 @@ std::string ReadProjectFile(const std::string &path)
 std::string ProjectXml(const std::string &attributes, const std::string &children)
 {
 	return "<Document Version=\"2\"><VendorData Id=\"root-extra\"/>"
-		"<Protection InputFileName=\"../win64-app-msvc-amd64\" VendorSetting=\"keep\" " + attributes + ">" + children +
+		"<Protection InputFileName=\"../seh-x64\" VendorSetting=\"keep\" " + attributes + ">" + children +
 		"</Protection><Script><![CDATA[-- embedded script]]></Script></Document>";
 }
 
@@ -47,6 +48,41 @@ const char *member = "<Regions><Region Id=\"order\"><Member RVA=\"0x1000\"/></Re
 const char *project_directory = "test-binaries/regionvm-config";
 
 } // namespace
+
+TEST(RegionVMConfigTest, CoreMergesBoundProceduresIndependentlyOfXmlOrder)
+{
+	ASSERT_TRUE(os::PathCreate(project_directory));
+	const std::string source = std::string(project_directory) + "/procedure-order.vmp";
+	const std::string folders = "<Folders><Folder Name=\"outer\"/><Folder Name=\"selected\"/>"
+		"<Folder Name=\"nested\" Parent=\"0\"/></Folders>";
+	const std::string first = "<Procedure Address=\"0x1400010a0\" Options=\"8192\" Folder=\"1\" BreakOffset=\"13\">"
+		"<ExtOffset>13</ExtOffset></Procedure>";
+	const std::string second = "<Procedure Address=\"" + std::to_string(0x1400010a0ull) +
+		"\" Options=\"0\"><ExtOffset>4</ExtOffset><ExtOffset>13</ExtOffset></Procedure>";
+	const std::string unrelated = "<Procedure Address=\"0x140001000\" CompilationType=\"1junk\"/>";
+	const std::string regions = "<Regions><Region Id=\"order\"><Member RVA=\"0x10a0\"/></Region></Regions>";
+	for (const auto &ordered : {first + second, second + first}) {
+		WriteProjectFile(source, ProjectXml("VMBackend=\"regionvm\"",
+			folders + "<Procedures>" + ordered + unrelated + "</Procedures>" + regions));
+		ProjectLog log;
+		Core core(&log);
+		ASSERT_TRUE(core.Open(source)) << log.error;
+		const auto *functions = core.input_file()->item(0)->function_list();
+		const auto *selected = functions->GetFunctionByAddress(0x1400010a0ull);
+		ASSERT_NE(nullptr, selected);
+		EXPECT_EQ(coLockToKey, selected->compilation_options());
+		EXPECT_EQ(0x1400010adull, selected->break_address());
+		ASSERT_NE(nullptr, selected->folder());
+		EXPECT_EQ("selected", selected->folder()->name());
+		const auto *entries = selected->ext_command_list();
+		ASSERT_EQ(2u, entries->count());
+		EXPECT_EQ(0x1400010a4ull, entries->item(0)->address());
+		EXPECT_EQ(0x1400010adull, entries->item(1)->address());
+		const auto *legacy = functions->GetFunctionByAddress(0x140001000ull);
+		ASSERT_NE(nullptr, legacy);
+		EXPECT_EQ(ctMutation, legacy->compilation_type());
+	}
+}
 
 TEST(RegionVMConfigTest, CoreRoundTripAndSaveAs)
 {
@@ -64,13 +100,21 @@ TEST(RegionVMConfigTest, CoreRoundTripAndSaveAs)
 		"</CallDescriptor></RegionVMInterfaces>";
 	WriteProjectFile(source_evidence, "evidence path marker");
 	WriteProjectFile(source, ProjectXml("VMBackend=\"regionvm\" RegionVMSeed=\"" + seed + "\"",
-		"<Regions><Region Id=\"order\"><Member MapAddress=\"ComputeOrder\" Index=\"2\"/>"
-		"<Member RVA=\"0x00001A00\"/><CallSite RVA=\"0x2000\" Descriptor=\"helper\"/>"
+		"<Procedures><Procedure Address=\"0x1400010a0\" CompilationType=\"0\">"
+		"<ExtOffset>4</ExtOffset></Procedure></Procedures>"
+		"<Regions><Region Id=\"order\"><Member RVA=\"0x000010A0\"/>"
+		"<Member RVA=\"0x1000\"/><CallSite RVA=\"0x2000\" Descriptor=\"helper\"/>"
 		"</Region></Regions>" + interfaces));
 
 	ProjectLog log;
 	Core core(&log);
 	ASSERT_TRUE(core.Open(source)) << log.error;
+	const IArchitecture *architecture = core.input_file()->item(0);
+	ASSERT_NE(static_cast<IFunction *>(NULL), architecture->function_list()->GetFunctionByAddress(0x140001000ull));
+	const IFunction *explicit_member = architecture->function_list()->GetFunctionByAddress(0x1400010a0ull);
+	ASSERT_NE(static_cast<const IFunction *>(NULL), explicit_member);
+	ASSERT_EQ(1u, explicit_member->ext_command_list()->count());
+	EXPECT_EQ(0x1400010a4ull, explicit_member->ext_command_list()->item(0)->address());
 	core.LoadFromTemplate(*core.template_manager()->item(0));
 	TiXmlElement template_node("Template");
 	ProjectTemplate project_template(NULL, "Shared settings", false);
@@ -84,12 +128,14 @@ TEST(RegionVMConfigTest, CoreRoundTripAndSaveAs)
 	const std::string canonical = ReadProjectFile(source);
 	EXPECT_NE(canonical.find("RegionVMProfile=\"max\""), std::string::npos);
 	EXPECT_NE(canonical.find("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), std::string::npos);
-	EXPECT_NE(canonical.find("RVA=\"0x1a00\""), std::string::npos);
-	EXPECT_NE(canonical.find("MapAddress=\"ComputeOrder\" Index=\"2\""), std::string::npos);
+	EXPECT_NE(canonical.find("RVA=\"0x10a0\""), std::string::npos);
+	EXPECT_NE(canonical.find("RVA=\"0x1000\""), std::string::npos);
+	EXPECT_NE(canonical.find("Address=\"" + std::to_string(0x1400010a0ull) + "\""), std::string::npos);
+	EXPECT_EQ(canonical.find("Address=\"" + std::to_string(0x140001000ull) + "\""), std::string::npos);
 
 	EXPECT_FALSE(core.SaveAs(target_directory + "/missing/moved.vmp"));
 	EXPECT_EQ(source, core.project_file_name());
-	EXPECT_EQ("../win64-app-msvc-amd64", core.input_file_name());
+	EXPECT_EQ("../seh-x64", core.input_file_name());
 	ASSERT_TRUE(core.Save());
 	EXPECT_NE(ReadProjectFile(source).find("File=\"contract.json\""), std::string::npos);
 	ASSERT_TRUE(core.SaveAs(target));
@@ -111,7 +157,11 @@ TEST(RegionVMConfigTest, CoreRoundTripAndSaveAs)
 	EXPECT_EQ("evidence path marker", ReadProjectFile(os::CombinePaths(target_directory.c_str(), evidence->Attribute("File"))));
 	ASSERT_TRUE(core.Open(target)) << log.error;
 	EXPECT_FALSE(core.Compile());
+#ifdef _WIN32
 	EXPECT_NE(log.error.find("[backend-not-ready]"), std::string::npos);
+#else
+	EXPECT_NE(log.error.find("[unsupported-regionvm-host]"), std::string::npos);
+#endif
 	WriteProjectFile(target, "<Document><Protection VMBackend=\"regionvm\">");
 	const std::string unreadable_copy = target_directory + "/unreadable-copy.vmp";
 	EXPECT_FALSE(core.SaveAs(unreadable_copy));

@@ -9,9 +9,9 @@
 | M0.1 基线环境 | Completed | 最初 Release x64 基线提交 `daa98b7`。依用户更新另以 Debug x64、指定的本地 INI 和同一基线源代码复跑。两配置分别记账。 |
 | M0.2 旧产品基线 | Completed | Debug x64 同一原生 PE、四种公开业务、23 个用例。注册配置 N/V/U/M 均逐例验证；未注册拒绝、未知超时、未执行分别留档。六份旧后端 PE 的实际构造和普通 CLI 产物散列一致。 |
 | M0.3 独立协议 | Blocked | M0.2 基线提交 `b947275`。公开样本、实验臂、校准和统计规则已登记；尚无独立分析者清单、隐藏样本承诺、独立判分端和用于选主 B 的独立实测。[协议草案](VALIDATION_PROTOCOL.json) |
-| M1.1 项目配置往返 | Completed | Debug x64 已核验 Core 往返、模板、重复打开、接口表、错误输入及正常 CLI 三种入口。运行目录和适用范围见下文。 |
-| M1.2 请求锁定与分派 | In Progress | 选择来源、SDK 锁定和暂存事务正在集成。普通产品请求的独立复验待完成。 |
-| M1.3 CLI 与 Lua | Pending | 依赖 M1.2。多 Core 脚本身份、冻结边界和事务钩子待验证。 |
+| M1.1 项目配置往返 | Completed | 提交 `d72b81e`。Debug x64 已核验 Core 往返、模板、重复打开、接口表、错误输入及正常 CLI 三种入口。运行目录和适用范围见下文。 |
+| M1.2 请求锁定与分派 | Completed | Windows Debug 已实测来源合并、SDK 锁定、严格分派及暂存事务，三种 legacy 模式各通过 23 个业务用例。 |
+| M1.3 CLI 与 Lua | In Progress | 两个存活 Core 的 Lua 身份、嵌套异常、报告写入及冻结边界正在集成验证。 |
 | M2.1–M2.3 源语义 | Pending | 依赖 M1。所有权、提升、外调与回调绑定待验证。 |
 | M3.1–M3.2 语义验证 | Pending | 依赖 M2。原生差分、参考执行器和实例化证明待验证。 |
 | M4.1–M4.3 区域生成 | Pending | 依赖 M3。联合表示和四项机制均待实现及验证。 |
@@ -102,6 +102,16 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 主仓库最终执行上列 Debug Test 和 Console 命令，退出码均为 0，耗时分别为 97.330 秒和 0.827 秒。核心套件报告 74 项，运行时 23 项，CLI 10 项。既有 x86 语料及宿主限制同 M0.1。保留测试目录再次执行两组 RegionVM 专用 GTest，9/9，保存了 GTest XML、规范化项目和反例。首次主仓库集成时复制的源文件时间戳早于已有 `core.obj`，MSBuild 复用了旧对象，4 个配置测试失败。刷新输入后确认实际重新编译 `core.cc`。另在部署版发现包含未声明实体的严格工程误报 `backend-not-ready`，现已在解析配置时报告 `invalid-project-xml`。最终报告与日志在 `tmp/regionvm/m11-debug-final/`，两个修正前的运行在 `tmp/regionvm/m11-debug-main/` 和 `tmp/regionvm/m11-debug-main-fresh/`，实体反例在 `tmp/regionvm/m11-markup-probe/`。
 
 实际部署的 Debug CLI 为 22,049,792 字节，SHA-256 为 `e14af5c621d2cd6cd96fbab82f3f823b09ff5c995a6b79216218cb552cacba28`。沿用 M0 的误报输入，以项目位置参数、显式 `-pf` 及自动关联工程分别对新目标和已有可执行文件调用，共 6/6 次退出 1 并报告 `backend-not-ready`。新路径仍不存在，原目标的字节与最后写入时间均一致，随后实跑输出 `shipping 131` 并退出 0。逐次记录在 `tmp/regionvm/m11-debug-final-public/review.json`。该组数据用于项目配置与拒绝验收；RegionVM 区域实产物数仍为 0。各项产品能力待验范围见[能力矩阵](CAPABILITIES.json)。
+
+## M1.2 成员分派与输出事务
+
+`core/regionvm_selection.*` 在平台和资格筛选前取得原始选择，用实际映像、成员 RVA、Procedure、SDK 类型和 LockToKey 来源进行核对。严格请求经 Core、PE 克隆、IFile 和架构进入独立分支，架构钩子后的状态再次接受校验。区域成员发生删除、同址替换、类型或必要策略冲突时拒绝编译。`core/regionvm_transaction.*` 在正式目标所在目录取得暂存文件，校验通过后使用同一文件对象发布。现阶段的真实严格请求到达 `backend-not-ready` 即终止。[选择测试](../../tests/core/regionvm_selection_tests.cc) · [事务测试](../../tests/core/regionvm_transaction_tests.cc)
+
+对同一函数用 MAP 和地址各写一个兼容 Procedure 的初次复核发现，交换两条声明的 XML 顺序会改变结果，且 `CompilationType="0junk"` 会进入分派。修正后，两个排列保留同样的选项和外部入口，冲突的目录或断点、含尾随文本的类型、选项或地址都能定位到原声明。7 项普通 CLI 用例全部符合预期，正式目标逐字节保全。原反例在 `tmp/regionvm/m12-raw-procedure-probe/`，修正后的记录在 `tmp/regionvm/m12-debug-final/procedure-cases/`。
+
+主仓库 Debug Test 和 Console 分别耗时 122.953 秒和 0.799 秒，均退出 0。Core 88 项、runtime 23 项、CLI 12 项，包括实际工程往返后的顺序无关性检查。单独保留的选择与事务 GTest 为 13/13。部署 CLI 为 22,562,304 字节，SHA-256 为 `091082045aa666c09dce28b13bb6303aa36c5f5bd0bca01afb37745be4c8a046`。同一 CLI 在 24 项严格入口检查中全部按预期拒绝，其中 23 个已有 PE 的哈希和写入时间不变，逐个仍能输出 `shipping 131`。另一个原先不存在的目标仍不存在。各次调用均未留下暂存文件。
+
+同一 Debug CLI 使用注册配置，从 M0 冻结的原生输入分别生成 Virtualization、Ultra、Mutation，各产物 23/23 项实跑通过。实物及资源数据在 `tmp/regionvm/m12-debug-final-legacy/`，工程证据和三份关联报告在 `tmp/regionvm/m12-debug-final/`。六项事务单测直接验证校验句柄、发布文件身份、替换前的旧文件、目标占用和换件拒绝。它们未运行 RegionVM 机器码；正常 RegionVM PE 的发布、全部写入故障与跨进程矩阵在 M5/M6 验收。独立保护强度仍为 `not_run`。
 
 ## 产品与强度结论
 
