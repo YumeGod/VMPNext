@@ -120,11 +120,11 @@ def decode_function(image, symbols):
 class Graph:
     def __init__(self, text):
         head, *rows = text.splitlines()
-        kind, self.input_sha, self.map_sha, base = head.split()
-        require(kind == "source-proof-v1", "Unknown source proof graph format")
+        graph_format, self.input_sha, self.map_sha, base = head.split()
+        require(graph_format in ("source-proof-v1", "source-proof-v2"), "Unknown source proof graph format")
         self.base = int(base)
         self.blocks, self.values, self.edges, self.exits, self.effects, self.outcomes, self.phis = ({} for _ in range(7))
-        self.entry, self.span = None, None
+        self.entries, self.spans = {}, {}
         for row in rows:
             tag, *parts = row.split()
             if tag == "block":
@@ -135,11 +135,11 @@ class Graph:
                 continue
             numbers = tuple(map(int, parts))
             if tag == "entry":
-                require(self.entry is None and len(numbers) == 20, "Unexpected recursive source entry")
-                self.entry = numbers
+                require(len(numbers) == 20 and numbers[0] not in self.entries, "Unexpected or repeated source entry")
+                self.entries[numbers[0]] = numbers
             elif tag == "range":
-                require(self.span is None and len(numbers) == 5, "Unexpected source proof range")
-                self.span = numbers
+                require(len(numbers) == 5 and numbers[0] not in self.spans, "Unexpected or repeated source proof range")
+                self.spans[numbers[0]] = numbers
             elif tag in ("value", "edge", "effect", "exit"):
                 group = {"value": self.values, "edge": self.edges, "effect": self.effects, "exit": self.exits}[tag]
                 require(numbers[0] not in group, f"Repeated {tag} ID")
@@ -155,7 +155,18 @@ class Graph:
             else:
                 raise ValueError(f"Unknown source proof record {tag}")
         self.by_rva = {block[0]: identifier for identifier, block in self.blocks.items()}
-        require(self.entry is not None and self.span is not None and len(self.by_rva) == len(self.blocks), "Incomplete source proof graph")
+        require(self.entries and self.spans and self.spans.keys() <= self.entries.keys() and
+                (len(self.entries) == 1) == (graph_format == "source-proof-v1") and
+                len(self.by_rva) == len(self.blocks), "Incomplete source proof graph")
+
+    @property
+    def entry(self):
+        require(len(self.entries) == 1, "The recursive proof requires one source entry")
+        return next(iter(self.entries.values()))
+
+    @property
+    def span(self):
+        return self.spans[self.entry[0]]
 
     def phi(self, identifier, edge, incoming):
         for dest, source in zip(self.blocks[identifier][3], incoming, strict=True):

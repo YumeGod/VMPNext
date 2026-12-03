@@ -315,21 +315,32 @@ void PrintProofState(const SourceState &state)
 
 // This is the checked source graph, including its phi bindings and memory
 // outcomes. The proof consumes these records separately from the native bytes.
-bool PrintSourceProofGraph(const SourceAnalysis &image, const SourceRegionIR &source)
+bool PrintSourceProofGraph(const SourceAnalysis &image, const SourceRegionIR &source, bool allow_checked_multiple_entries)
 {
-	if (source.entries.size() != 1)
+	const bool multiple = source.entries.size() > 1;
+	if (source.entries.empty() || (multiple && !allow_checked_multiple_entries) || image.input_sha256.empty() ||
+		image.map_sha256.empty())
 		return false;
-	const auto &entry = source.entries.front();
-	const auto span = std::find_if(image.function_ranges.begin(), image.function_ranges.end(),
-		[&entry](const SourceFunctionRange &row) { return row.begin_rva == entry.rva; });
-	if (span == image.function_ranges.end() || image.input_sha256.empty() || image.map_sha256.empty())
+	std::vector<const SourceFunctionRange *> entry_ranges;
+	for (const auto &entry : source.entries) {
+		const auto span = std::find_if(image.function_ranges.begin(), image.function_ranges.end(),
+			[&entry](const SourceFunctionRange &row) { return row.begin_rva == entry.rva; });
+		if (span != image.function_ranges.end())
+			entry_ranges.push_back(&*span);
+	}
+	if (entry_ranges.empty())
 		return false;
-	std::cout << "source-proof-v1 " << image.input_sha256 << ' ' << image.map_sha256 << ' ' << image.preferred_image_base << '\n';
-	std::cout << "range " << span->begin_rva << ' ' << span->end_rva << ' ' << span->record_rva << ' '
-		<< span->unwind_rva << ' ' << static_cast<unsigned>(span->unwind_flags) << '\n';
-	std::cout << "entry " << entry.rva << ' ' << entry.edge.index;
-	PrintProofState(entry.state);
-	std::cout << '\n';
+	std::cout << (multiple ? "source-proof-v2 " : "source-proof-v1 ") << image.input_sha256 << ' ' << image.map_sha256
+		<< ' ' << image.preferred_image_base << '\n';
+	for (const auto *span : entry_ranges) {
+		std::cout << "range " << span->begin_rva << ' ' << span->end_rva << ' ' << span->record_rva << ' '
+			<< span->unwind_rva << ' ' << static_cast<unsigned>(span->unwind_flags) << '\n';
+	}
+	for (const auto &entry : source.entries) {
+		std::cout << "entry " << entry.rva << ' ' << entry.edge.index;
+		PrintProofState(entry.state);
+		std::cout << '\n';
+	}
 	for (const auto &block : source.blocks) {
 		const auto &instruction = image.instructions.at(block.origin.instruction_rva);
 		std::cout << "block " << block.id.index << ' ' << instruction.rva << ' ' << instruction.file_offset << ' ' << std::hex;
@@ -441,7 +452,7 @@ int main(int argc, char **argv)
 		// The loop proof checks the guarded private return alternatives against
 		// original caller slots. Export them without treating them as proved.
 		if ((!describe_control_loop && verification.status != SourceVerificationStatus::VerifiedStructure) ||
-			!PrintSourceProofGraph(source, regions.front())) {
+			!PrintSourceProofGraph(source, regions.front(), describe_control_loop)) {
 			std::cerr << "The proof requires one checked source function with original range and identities\n";
 			return 3;
 		}

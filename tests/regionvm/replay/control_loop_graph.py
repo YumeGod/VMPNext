@@ -3,11 +3,12 @@
 from dataclasses import dataclass
 import re
 
-from recursion_graph import (CALL, DIRECT, ENTRY, EXIT, INVALID, NOT_TAKEN, RETURN, RAX, RSP, TAKEN, UNBOUND, ZF,
+from recursion_graph import (CALL, DIRECT, ENTRY, EXIT, INVALID, NOT_TAKEN, RETURN, RAX, RCX, RDX, RSP, TAKEN, UNBOUND, ZF,
                              PeBytes, add, bv, is_zero, op, require, sub, truth, unsigned_resize, zero32)
 
 
 OUTER, HELPER, WORKER = "FixtureControl", "FixtureControlHelper", "FixtureControlRecursive"
+ALTERNATE = "FixtureControlAlternate"
 LABELS = ("FixtureControlLoop", "FixtureControlDiamond", "FixtureControlMerge", "FixtureControlSwap",
           "FixtureControlBackedge", "FixtureControlCallA", "FixtureControlCallB", "FixtureControlRecursionCall")
 
@@ -61,7 +62,7 @@ def decode(pe, start, end):
     elif opcode in (0x83, 0xc1, 0xf6, 0xff):
         modrm = take()
         group = ((modrm >> 3) & 7, opcode)
-        forms = {(0, 0x83): "add-immediate", (5, 0x83): "sub-immediate", (0, 0xc1): "rol",
+        forms = {(0, 0x83): "add-immediate", (5, 0x83): "sub-immediate", (6, 0x83): "xor-immediate", (0, 0xc1): "rol",
                  (4, 0xc1): "shl", (0, 0xf6): "test-immediate", (1, 0xff): "dec"}
         require(modrm >> 6 == 3 and not (r or x) and group in forms and
                 (opcode != 0xf6 or rex or modrm % 8 < 4), f"Unsupported native integer form at {start:#x}")
@@ -76,9 +77,9 @@ def decode(pe, start, end):
         kind, register, operands = "mov-immediate", opcode - 0xb8 + b, (take(4),)
     elif 0x50 <= opcode <= 0x5f and not (r or x):
         kind, width, register = ("push" if opcode < 0x58 else "pop"), 64, opcode % 8 + b
-    elif opcode in (0x74, 0x75, 0xeb, 0xe8) and not rex:
-        kind = {0x74: "jz", 0x75: "jnz", 0xeb: "jmp", 0xe8: "call"}[opcode]
-        displacement = take(4 if opcode == 0xe8 else 1, signed=True)
+    elif opcode in (0x74, 0x75, 0xeb, 0xe8, 0xe9) and not rex:
+        kind = {0x74: "jz", 0x75: "jnz", 0xeb: "jmp", 0xe8: "call", 0xe9: "jmp"}[opcode]
+        displacement = take(4 if opcode in (0xe8, 0xe9) else 1, signed=True)
         operands = (cursor + displacement,)
     elif opcode == 0xc3 and not rex:
         kind = "ret"
@@ -87,27 +88,33 @@ def decode(pe, start, end):
     return Instruction(kind, pe.witness(start, cursor - start), width, register, operands)
 
 
-def decode_functions(image, symbols):
+def decode_functions(image, symbols, *, include_alternate=False):
     pe = PeBytes(image)
-    names = (OUTER, HELPER, WORKER, *LABELS)
+    functions = (OUTER, HELPER, WORKER, ALTERNATE) if include_alternate else (OUTER, HELPER, WORKER)
+    names = (*functions, *LABELS)
     entries = {}
     line = re.compile(r"^\s+[0-9a-f]+:[0-9a-f]+\s+(\w+)\s+([0-9a-f]{16})\s+(?:(f)\s+)?controls\.obj\s*$", re.I)
     for row in symbols.read_text(encoding="oem").splitlines():
         match = line.match(row)
         if match and match[1] in names:
             name = match[1]
-            require(name not in entries and bool(match[3]) == (name in (OUTER, HELPER, WORKER)),
+            require(name not in entries and bool(match[3]) == (name in functions),
                     f"Ambiguous or incorrectly typed original MAP entry {name}")
             entries[name] = int(match[2], 16) - pe.image_base
     require(entries.keys() == set(names), "Missing original control MAP labels")
-    spans = pe.unwind({entries[name] for name in (OUTER, HELPER, WORKER)})
+    spans = pe.unwind({entries[name] for name in functions})
     instructions, owners = {}, {}
-    for name in (OUTER, HELPER, WORKER):
+    for name in functions:
         start = entries[name]
-        span = spans[start]
-        end = span["end_rva"]
-        require(span["version"] == 1 and span["flags"] == 0 and
-                pe.section(start, end - start)["flags"] & 0x20000000, f"Unsupported original function range {name}")
+        if name == ALTERNATE:
+            require(start == spans[entries[OUTER]]["end_rva"] and start not in spans,
+                    "The original alternate entry is not the adjacent frameless MAP function")
+            end = entries[HELPER]
+        else:
+            span = spans[start]
+            end = span["end_rva"]
+            require(span["version"] == 1 and span["flags"] == 0, f"Unsupported original function range {name}")
+        require(start < end and pe.section(start, end - start)["flags"] & 0x20000000, f"Non-executable original range {name}")
         cursor = start
         while cursor < end:
             instruction = decode(pe, cursor, end)
@@ -115,7 +122,18 @@ def decode_functions(image, symbols):
             instructions[cursor] = instruction
             owners[cursor] = start
             cursor = instruction.next_rva
-        require(instruction.kind == "ret", f"Original range {name} has no terminal RET")
+        if name == ALTERNATE:
+            leaf = [item for item in instructions.values() if owners[item.rva] == start]
+            require([(item.kind, item.register, item.width) for item in leaf] ==
+                    [("xor-immediate", RCX, 32), ("xor-immediate", RDX, 32), ("jmp", -1, 32)] and
+                    leaf[-1].operands == (entries[OUTER],),
+                    "The original alternate entry must map two input registers and tail-jump to the shared entry")
+            if image.suffix.lower() == ".dll":
+                exports = pe.exports()
+                require(all(exports[name]["target_rva"] == entries[name] for name in (OUTER, ALTERNATE)),
+                        "Original DLL exports differ from the two MAP entries")
+        else:
+            require(instruction.kind == "ret", f"Original range {name} has no terminal RET")
     require(all(rva in instructions for rva in entries.values()), "MAP label misses its original instruction boundary")
     return pe.image_base, entries, spans, instructions, owners
 
@@ -176,19 +194,21 @@ def native_state(instruction, inputs, loaded):
 def bind(graph, base, input_sha, map_sha, entries, spans, instructions, owners):
     require((graph.input_sha, graph.map_sha, graph.base) == (input_sha, map_sha, base),
             "Control source graph is for different PE or MAP bytes")
-    entry_rva, entry_edge, *entry_state = graph.entry
-    span = spans[entry_rva]
-    require(entry_rva == entries[OUTER] and set(graph.by_rva) == instructions.keys() and
-            graph.span == (entry_rva, span["end_rva"], span["record"]["rva"], span["unwind_rva"], 0),
+    original_entry = entries[OUTER]
+    span = spans[original_entry]
+    public_entries = {entries[name] for name in (OUTER, ALTERNATE) if name in entries}
+    require(graph.entries.keys() == public_entries and set(graph.by_rva) == instructions.keys() and
+            graph.spans == {original_entry: (original_entry, span["end_rva"], span["record"]["rva"], span["unwind_rva"], 0)},
             "Control source instructions or function range disagree with native decoding")
-    require(graph.edges[entry_edge] == (INVALID, 0, graph.by_rva[entry_rva], INVALID, 0, ENTRY, INVALID, INVALID),
-            "Incorrect control-loop entry")
-    graph.phi(graph.by_rva[entry_rva], entry_edge, entry_state)
+    for entry_rva, entry_edge, *entry_state in graph.entries.values():
+        require(graph.edges[entry_edge] == (INVALID, 0, graph.by_rva[entry_rva], INVALID, 0, ENTRY, INVALID, INVALID),
+                f"Incorrect public control-loop entry at {entry_rva:#x}")
+        graph.phi(graph.by_rva[entry_rva], entry_edge, entry_state)
     continuations = {rva: [] for rva in spans}
     for instruction in instructions.values():
         if instruction.kind == "call":
             callee = instruction.operands[0]
-            require(callee != entry_rva and callee in spans, "Unexpected target of the original private CALL")
+            require(callee not in public_entries and callee in spans, "Unexpected target of the original private CALL")
             continuations[callee].append(instruction.next_rva)
 
     inputs, loaded = tuple(f"r{index}" for index in range(16)) + ("zf",), "loaded"
@@ -234,7 +254,7 @@ def bind(graph, base, input_sha, map_sha, entries, spans, instructions, owners):
         require(all((lhs is None) == (rhs is None) for lhs, rhs in pairs), "Original stack operation differs from its source")
         mismatch.extend((lhs, rhs) for lhs, rhs in pairs if lhs is not None)
     expected_effects = sum(item.kind in ("call", "ret", "push", "pop") for item in instructions.values())
-    require(sum(row[5] == ENTRY for row in graph.edges.values()) == 1 and len(graph.effects) == expected_effects,
+    require(sum(row[5] == ENTRY for row in graph.edges.values()) == len(public_entries) and len(graph.effects) == expected_effects,
             "Unexpected entry or memory effect")
     differences = [op("distinct", lhs, rhs) for lhs, rhs in mismatch if lhs != rhs]
     return (op("or", *differences) if differences else "false"), routing

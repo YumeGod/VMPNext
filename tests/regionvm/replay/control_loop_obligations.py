@@ -9,8 +9,8 @@ import re
 import subprocess
 import tempfile
 
-from control_loop_graph import HELPER, OUTER, WORKER, bind, decode_functions
-from recursion_graph import (CALL, DIRECT, EXIT, NOT_TAKEN, RETURN, RAX, RCX, RDX, RSP, TAKEN, ZF, Graph, add, bv,
+from control_loop_graph import ALTERNATE, HELPER, OUTER, WORKER, bind, decode_functions
+from recursion_graph import (CALL, DIRECT, ENTRY, EXIT, NOT_TAKEN, RETURN, RAX, RCX, RDX, RSP, TAKEN, ZF, Graph, add, bv,
                              decode_function, is_zero, low32, op, require, sub, zero32)
 from recursion_obligations import (U32, USER_LIMIT, address_window, bound_file, conjunction, declaration, definition, digest, formula,
                                    load64, store64)
@@ -31,10 +31,6 @@ def disjunction(*terms):
 
 def bit(name, digit):
     return op("=", op(f"(_ extract {digit} {digit})", name), "#b1")
-
-
-def same(*pairs):
-    return conjunction(*(op("=", left, right) for left, right in pairs))
 
 
 def absolute(offset):
@@ -196,7 +192,7 @@ def changed_source_input(graph, instructions, entries, change):
                 graph.values[row[5]][:2] == (7, 32) and graph.values[row[5]][5:] == (block[3][14],),
                 "The old-count mutation does not target an actual 32-bit decrement flag")
         index, wrong, consumer = 7, row[5], backedge
-    else:
+    elif change == "swap-value":
         rva = instructions[entries["FixtureControlSwap"]].next_rva
         item = instructions[rva]
         require((item.kind, item.register, item.operands) == ("mov", 12, (13,)), "Cannot identify the original exchange move")
@@ -207,6 +203,22 @@ def changed_source_input(graph, instructions, entries, change):
         row = graph.values[node]
         require(row[:3] == (7, 32, 0) and row[5:] == (block[3][13],), "The original exchange does not read the other value")
         index, wrong, consumer = 5, block[3][12], rva
+    else:
+        require(change == "alternate-b-source", "Unknown control-loop source mutation")
+        rva = instructions[entries[ALTERNATE]].next_rva
+        item = instructions[rva]
+        require((item.kind, item.register, item.width, item.operands) == ("xor-immediate", RDX, 32, (4,)),
+                "Cannot identify the alternate entry's original second input mapping")
+        block = graph.blocks[graph.by_rva[rva]]
+        extended = graph.values[block[4][RDX]]
+        require(extended[:2] == (9, 64), "The alternate mapping must zero-extend EDX")
+        result = graph.values[extended[5]]
+        require(result[:2] == (15, 32), "The alternate mapping must use the original 32-bit XOR")
+        node = result[5]
+        row = graph.values[node]
+        require(row[:3] == (7, 32, 0) and row[5:] == (block[3][RDX],),
+                "The alternate XOR does not read the second incoming register")
+        index, wrong, consumer = 5, block[3][RCX], rva
     original = row[index]
     require(original != wrong and graph.values[original][1] == graph.values[wrong][1], "The wrong SSA operand is ill typed")
     changed = copy(graph)
@@ -250,24 +262,36 @@ def make_checks(make, kind, graph, routing, instructions, entries, spans, recurs
         state[reg] = op("concat", op("(_ extract 63 32)", rf[reg]), name)
     state[RSP] = "stack"
     original = PathState(tuple(state), 0, {0: "caller_pc"})
-    initial_steps = Steps(graph, routing, instructions, growth)
-    initial_paths = initial_steps.run(start, original, cut, worker=worker_entry)
-
     def returned(path, high, low):
         regs = path.registers
         return [op("=", regs[RAX], op("concat", high, low)), op("=", regs[RSP], absolute(8)),
                 *(op("=", regs[index], rf[index]) for index in LIVE)]
 
-    def entered(path):
+    def entered(path, a, b):
         if path.terminal == "return":
-            return [is_zero("n", 32), *returned(path, "a", "b"), "true" if not path.calls else "false"]
+            return [is_zero("n", 32), *returned(path, a, b), "true" if not path.calls else "false"]
         return [op("not", is_zero("n", 32)), op("=", path.registers[RSP], absolute(loop_sp)),
-                *(op("=", path.registers[index], zero32(name)) for index, name in zip(LIVE, INPUTS, strict=True)),
+                *(op("=", path.registers[index], zero32(name)) for index, name in zip(LIVE, (a, b, "n", "mode"), strict=True)),
                 *(op("=", path.slots[offset], contents) for offset, contents in saves.items()),
-                op("=", path.slots[0], "caller_pc")]
+                op("=", path.slots[0], "caller_pc"), "true" if not path.calls else "false"]
 
+    initial_steps = Steps(graph, routing, instructions, growth)
+    initial_paths = initial_steps.run(start, original, cut, worker=worker_entry)
     yield make(f"{prefix}-02-entry-and-zero", SCOPE, "QF_BV", shared + tuple(initial_steps.declarations),
-               "true", path_failures(initial_paths, entered))
+               "true", path_failures(initial_paths, lambda path: entered(path, "a", "b")))
+
+    # Both public input-state Phis lead to this same body and header. The
+    # alternate equations feed the universally quantified step below.
+    mapped_a, mapped_b = op("bvxor", "a", bv(2, 32)), op("bvxor", "b", bv(4, 32))
+    for change, source in ((None, graph), ("alternate-b-source", mutations["alternate-b-source"][0])):
+        steps = Steps(source, routing, instructions, growth)
+        paths = steps.run(entries[ALTERNATE], original, cut, worker=worker_entry)
+        difference = path_failures(paths, lambda path: entered(path, mapped_a, mapped_b))
+        declarations = shared + tuple(steps.declarations)
+        if change:
+            yield make(f"{prefix}-mutation-{change}", SCOPE, "QF_BV", declarations, is_zero("n", 32), difference, "sat", INPUTS)
+        else:
+            yield make(f"{prefix}-08-alternate-entry-and-zero", SCOPE, "QF_BV", declarations, "true", difference)
 
     helper = Steps(graph, routing, instructions, growth)
     helper_paths = []
@@ -324,7 +348,7 @@ def make_checks(make, kind, graph, routing, instructions, entries, spans, recurs
                 op("=", count, zero32(expected_count)),
                 *returned(path, "next_a", "next_b")]
 
-    for change, source in ((None, graph), *((name, value[0]) for name, value in mutations.items())):
+    for change, source in ((None, graph), ("old-count", mutations["old-count"][0]), ("swap-value", mutations["swap-value"][0])):
         steps = Steps(source, routing, instructions, growth)
         paths = steps.run(cut, current, cut, worker=worker_entry, epilogues=(normal_epilogue, early_epilogue))
         declarations = shared + left_names + tuple(steps.declarations)
@@ -376,6 +400,23 @@ def make_checks(make, kind, graph, routing, instructions, entries, spans, recurs
                    conjunction(code_bounds, *preserves), op("not", claims))
 
 
+def verify_misrouted_jump(graph, base, image_sha, map_sha, entries, spans, instructions, owners, jump):
+    start = entries[OUTER]
+    wrong = instructions[start].next_rva
+    original = graph.edges[jump]
+    changed = copy(graph)
+    changed.edges = {**graph.edges, jump: original[:2] + (graph.by_rva[wrong],) + original[3:]}
+    source_rva = graph.blocks[original[0]][0]
+    expected = f"Source successors differ from the actual instruction at {source_rva:#x}"
+    try:
+        bind(changed, base, image_sha, map_sha, entries, spans, instructions, owners)
+    except ValueError as error:
+        require(str(error) == expected, "The misrouted alternate jump was rejected for an unrelated reason")
+        return {"result": "rejected", "edge_id": jump, "source_rva": source_rva, "original_target_rva": start,
+                "wrong_target_rva": wrong, "diagnostic": str(error)}
+    raise ValueError("Accepted the alternate jump past the actual shared prologue")
+
+
 def prepare(make, manifest, replay, output, recursion):
     native = json.loads(manifest.read_bytes())
     build_path = bound_file(manifest.parent, native["build"])
@@ -385,7 +426,7 @@ def prepare(make, manifest, replay, output, recursion):
         selected = build["artifacts"][kind]
         image = bound_file(manifest.parent, selected["input"])
         symbols = bound_file(manifest.parent, selected["map"])
-        base, entries, spans, instructions, owners = decode_functions(image, symbols)
+        base, entries, spans, instructions, owners = decode_functions(image, symbols, include_alternate=True)
         _, recursive_span, recursive = decode_function(image, symbols)
         require(recursive == recursion[kind] and recursive_span == spans[entries[WORKER]] and
                 all(item.site == instructions[item.rva].site for item in recursive.values()),
@@ -413,7 +454,7 @@ def prepare(make, manifest, replay, output, recursion):
             pe_copy = Path(folder) / image.name
             pe_copy.write_bytes(image.read_bytes())
             pe_copy.with_suffix(".map").write_bytes(symbols.read_bytes())
-            command = [str(replay), "--describe-control-loop-graph", str(pe_copy), OUTER, HELPER, WORKER]
+            command = [str(replay), "--describe-control-loop-graph", str(pe_copy), OUTER, ALTERNATE, HELPER, WORKER]
             result = subprocess.run(command, cwd=folder, capture_output=True, timeout=45)
         path = output / f"control-loop-{kind}.source-graph.txt"
         stderr = path.with_suffix(".stderr")
@@ -422,7 +463,8 @@ def prepare(make, manifest, replay, output, recursion):
         require(result.returncode == 0 and not result.stderr, f"No checked control-loop source graph: {stderr}")
         graph = Graph(result.stdout.decode("ascii"))
         difference, routing = bind(graph, base, digest(image), digest(symbols), entries, spans, instructions, owners)
-        mutations = {change: changed_source_input(graph, instructions, entries, change) for change in ("old-count", "swap-value")}
+        mutations = {change: changed_source_input(graph, instructions, entries, change)
+                     for change in ("old-count", "swap-value", "alternate-b-source")}
         checks.extend(make_checks(make, kind, graph, routing, instructions, entries, spans, recursive, difference, mutations))
         images[kind] = image
         cut = graph.by_rva[entries["FixtureControlLoop"]]
@@ -431,18 +473,43 @@ def prepare(make, manifest, replay, output, recursion):
         require(len(header_predecessors) == 2 and
                 any(item["from_rva"] == entries["FixtureControlBackedge"] and item["role"] == TAKEN
                     for item in header_predecessors), "Missing original backedge or entry Phi")
+        primary, alternate = (graph.by_rva[entries[name]] for name in (OUTER, ALTERNATE))
+        alternate_code = [item for item in instructions.values() if owners[item.rva] == entries[ALTERNATE]]
+        jump_rva = alternate_code[-1].rva
+        jump = routing[jump_rva][DIRECT, entries[OUTER]]
+        primary_edge, alternate_edge = (graph.entries[entries[name]][1] for name in (OUTER, ALTERNATE))
+        require({edge for edge, row in graph.edges.items() if row[2] == primary and row[4] == 0} == {primary_edge, jump} and
+                {edge for edge, row in graph.edges.items() if row[2] == alternate and row[4] == 0} == {alternate_edge},
+                "Missing distinct public and tail-jump Phi inputs")
+        public_input_edges = {
+            OUTER: [{"edge_id": primary_edge, "role": ENTRY}, {"edge_id": jump, "role": DIRECT, "from_rva": jump_rva}],
+            ALTERNATE: [{"edge_id": alternate_edge, "role": ENTRY}],
+        }
+        for name, block in ((OUTER, primary), (ALTERNATE, alternate)):
+            for incoming in public_input_edges[name]:
+                edge = incoming["edge_id"]
+                regs = graph.blocks[block][3]
+                incoming["phi_inputs"] = {str(index): {"phi": regs[index], "value": graph.phis[block, regs[index], edge]}
+                                          for index in (RCX, RDX, 8, 9, RSP)}
+        jump_test = verify_misrouted_jump(graph, base, digest(image), digest(symbols), entries, spans, instructions, owners, jump)
         bindings[kind] = {"pe": selected["input"], "map": selected["map"], "preferred_image_base": base,
                           "labels": entries, "function_ranges": {name: spans[entries[name]] for name in (OUTER, HELPER, WORKER)},
                           "instructions": [{**item.site, "operation": item.kind, "register": item.register, "width": item.width,
                                             "operands": item.operands} for item in instructions.values()],
                           "call_continuations": {f"{rva:#x}": instructions[rva].next_rva for rva in sorted(expected_calls)},
+                          "public_input_edges": public_input_edges,
+                          "alternate_leaf": {"begin_rva": entries[ALTERNATE], "end_rva": alternate_code[-1].next_rva,
+                                             "runtime_function_record": None, "jump_rva": jump_rva,
+                                             "jump_source_edge_id": jump, "target_rva": entries[OUTER]},
+                          "changed_jump_test": jump_test,
                           "header_input_edges": header_predecessors,
                           "header_phi_values": {str(index): graph.blocks[cut][3][index] for index in (*LIVE, RSP)},
                           "ssa_mutations": {change: result[1] for change, result in mutations.items()},
                           "blocks": len(graph.blocks), "edges": len(graph.edges), "phis": len(graph.phis),
                           "effects": len(graph.effects), "source_graph": path.name, "source_graph_sha256": digest(path),
                           "source_graph_stderr": stderr.name, "source_graph_argv": command, "source_graph_exit_code": result.returncode}
-    return checks, {"original_member": OUTER, "build_sha256": digest(build_path), "manifest_sha256": digest(manifest),
+    return checks, {"original_member": OUTER, "public_entries": [OUTER, ALTERNATE],
+                    "build_sha256": digest(build_path), "manifest_sha256": digest(manifest),
                     "replay_sha256": digest(replay), "bindings": bindings}, images
 
 
@@ -471,8 +538,9 @@ def record(output, identity, images, rows, recursion):
     passed = recursion["status"] == "pass" and all(row["result"] == row["expected"] for row in rows)
     counterexamples = []
     dll = ctypes.CDLL(str(images["dll"]))
-    exported = dll.FixtureControl
-    exported.argtypes, exported.restype = (ctypes.c_uint32,) * 4, ctypes.c_uint64
+    exports = {name: getattr(dll, name) for name in (OUTER, ALTERNATE)}
+    for procedure in exports.values():
+        procedure.argtypes, procedure.restype = (ctypes.c_uint32,) * 4, ctypes.c_uint64
     for row in rows:
         identifier = row["obligation"]
         if "-mutation-" not in identifier or row["result"] != "sat" or not row.get("witness_ref"):
@@ -481,20 +549,28 @@ def record(output, identity, images, rows, recursion):
         raw = (output / row["witness_ref"]).read_text(encoding="utf-8")
         model = {name: int(value[2:], 16 if value.startswith("#x") else 2)
                  for name, value in re.findall(r"\((\w+)\s+(#[xb][\da-f]+)\)", raw)}
-        require(model.keys() == set(INPUTS) and model["n"] == 1, "Missing bounded control-loop witness")
+        alternate = change == "alternate-b-source"
+        require(model.keys() == set(INPUTS) and model["n"] == (0 if alternate else 1), "Missing bounded control-loop witness")
         args = tuple(model[name] for name in INPUTS)
-        original = concrete_iteration(*args, None)
-        changed = concrete_iteration(*args, change)
-        if kind == "dll":
-            observed = exported(*args)
-            execution = {"export": "FixtureControl", "argv": args, "result": observed}
+        if alternate:
+            a, b, _, _ = args
+            a ^= 2
+            original = {"next": "zero-return", "packed": (a << 32) | (b ^ 4)}
+            changed = {"next": "zero-return", "packed": (a << 32) | (a ^ 4)}
         else:
-            command = [str(images["exe"]), "control", "0", *map(str, args)]
+            original = concrete_iteration(*args, None)
+            changed = concrete_iteration(*args, change)
+        if kind == "dll":
+            export = ALTERNATE if alternate else OUTER
+            observed = exports[export](*args)
+            execution = {"export": export, "argv": args, "result": observed}
+        else:
+            command = [str(images["exe"]), "control", "1" if alternate else "0", *map(str, args)]
             run = subprocess.run(command, cwd=images["exe"].parent, text=True, capture_output=True, timeout=15)
             require(run.returncode == 0 and not run.stderr, "Original CPU counterexample execution failed")
             observed = int(json.loads(run.stdout)["returned"], 16)
             execution = {"argv": command, "exit_code": run.returncode, "stdout": run.stdout, "result": observed}
-        require(original["packed"] == control_model((0, *args))[0] == observed and
+        require(original["packed"] == control_model((int(alternate), *args))[0] == observed and
                 (original["next"] != changed["next"] if change == "old-count" else original["packed"] != changed["packed"]),
                 "Control-loop counterexample did not concretely replay")
         mutation = identity["bindings"][kind]["ssa_mutations"][change]
@@ -502,6 +578,10 @@ def record(output, identity, images, rows, recursion):
                                 "original_step": original, "one_changed_step": changed,
                                 "original_native_execution": execution, "witness_ref": row["witness_ref"]})
     domain = {
+        "entries": "The primary entry uses the caller's original low 32-bit inputs. The actual alternate leaf "
+                   "zero-extends a XOR 2 and b XOR 4, then jumps into the same primary prologue without changing RSP. "
+                   "The checked primary Phi accepts its external call and that precise original alternate edge. "
+                   "Both inputs satisfy the same loop-header, progress, early-exit and packed-return obligations.",
         "induction": "Arbitrary defined unsigned 32-bit a, b, count and mode at the original header. "
                      "A normal edge back to that header strictly decreases the unsigned count. "
                      "Zero count has no body iteration or helper call. Mode bit 2 returns after the first completed iteration.",
@@ -512,12 +592,13 @@ def record(output, identity, images, rows, recursion):
                          "with depth 2 and its documented stack preconditions.",
         "resources": "Ordinary aligned Win64 entry, contiguous readable/writable stack and disjoint mapped code, "
                      "known caller and private return qwords, no memory faults or asynchronous modifications.",
-        "limits": "The result is a recurrence for the fixed original FixtureControl EXE/DLL and its two private helpers. "
+        "limits": "The result is a recurrence for the two fixed original FixtureControl public entries and their private helpers. "
                   "Other functions, unmodeled flags, faulting executions and protected products are outside this claim.",
-        "counterexamples": "Change only one source-model edge guard or exchange input per query. Run the same model input "
+        "counterexamples": "Change one source-model operand for the backedge, exchange, or alternate input per query. "
+                           "The binder also rejects moving the alternate edge past the true shared prologue. Run the same model input "
                            "through the unmodified working EXE/DLL and replay the original and changed iteration offline.",
     }
-    report = {**identity, "status": "pass" if passed and len(counterexamples) == 4 else "fail",
+    report = {**identity, "status": "pass" if passed and len(counterexamples) == 6 else "fail",
               "domain": domain, "recursion_input": recursion, "obligations": rows, "counterexamples": counterexamples}
     path = output / "control-loop-proof.json"
     path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
