@@ -228,16 +228,26 @@ bool IsReviewedCallback(const ProjectConfig &project, const std::string &id)
 
 bool CompilerSignatureMatches(const Win64CallShape &shape, const InterfaceSignature &signature, size_t fixed_count)
 {
-	return shape.variadic == signature.var_args && !shape.return_buffer_bytes && shape.returns == signature.returns &&
-		fixed_count == signature.arguments.size() && fixed_count <= shape.arguments.size() &&
-		(shape.variadic ? signature.fixed_count == fixed_count : shape.arguments.size() == fixed_count) &&
-		std::equal(signature.arguments.begin(), signature.arguments.end(), shape.arguments.begin(),
+	const size_t hidden_count = shape.return_buffer_bytes ? 1 : 0;
+	if (shape.variadic != signature.var_args || shape.return_buffer_bytes != signature.sret_bytes || shape.returns != signature.returns ||
+		shape.arguments.size() < hidden_count || fixed_count != signature.arguments.size())
+		return false;
+	if (hidden_count) {
+		const Win64Argument &hidden = shape.arguments.front();
+		if (!hidden.hidden_return_buffer || hidden.type != InterfaceType::Pointer || hidden.width != 64 ||
+			hidden.location != Win64ArgumentLocation::IntegerRegister || hidden.register_index != 0)
+			return false;
+	}
+	const size_t actual_count = shape.arguments.size() - hidden_count;
+	return fixed_count <= actual_count && (shape.variadic ? signature.fixed_count == fixed_count : actual_count == fixed_count) &&
+		std::equal(signature.arguments.begin(), signature.arguments.end(), shape.arguments.begin() + hidden_count,
 			[](const InterfaceArgument &expected, const Win64Argument &argument) { return expected.type == argument.type; });
 }
 
 bool CompilerSignatureMatches(const Win64CallShape &shape, const InterfaceSignature &signature)
 {
-	return !shape.variadic && CompilerSignatureMatches(shape, signature, shape.arguments.size());
+	return !shape.variadic && !shape.return_buffer_bytes && !signature.sret_bytes &&
+		CompilerSignatureMatches(shape, signature, shape.arguments.size());
 }
 
 bool CheckBusinessLedger(const ReviewedVersion &version, IArchitecture &image, const SourceAnalysis &source,
@@ -357,15 +367,46 @@ const InterfaceEvidenceMatch *FindCompilerSignature(const std::vector<InterfaceE
 }
 
 bool VerifyCompilerSignature(const InterfaceEvidenceMatch &evidence, const BoundCallSite &site, const BoundCallTarget &target,
-	const CallDescriptor &call, VerifiedInterfaceContract &contract, ProjectError &error)
+	const CallDescriptor &call, const std::vector<Win64CallFrame> &frames, VerifiedInterfaceContract &contract, ProjectError &error)
 {
 	const InterfaceSignature &actual = evidence.compiler_signature;
 	const Win64CallShape &declared = target.shape;
-	const size_t fixed_count = declared.variadic ? call.signature.fixed_count : declared.arguments.size();
+	const size_t fixed_count = declared.variadic ? call.signature.fixed_count : call.signature.arguments.size();
 	if (!CompilerSignatureMatches(declared, actual, fixed_count))
 		return Fail(error, call.location, "external-signature-mismatch", "Declared Win64 signature differs from the matched compiler type at the original export", call.id);
 
 	contract.id = "compiler-pdb/win64";
+	if (declared.return_buffer_bytes) {
+		if (declared.variadic || std::any_of(actual.arguments.begin(), actual.arguments.end(), [](const InterfaceArgument &argument) {
+			return argument.type == InterfaceType::Pointer || argument.type == InterfaceType::FunctionPointer;
+		}))
+			return Fail(error, call.location, "unsupported-call-shape", "Reviewed Win64 hidden returns require fixed scalar explicit arguments", call.id);
+		const auto &callee = evidence.sret;
+		const std::string callee_location = call.id + ", callee RVA=" + project_xml::FormatRva(callee.unproved_rva);
+		if (!callee.same_return_pointer)
+			return Fail(error, call.location, "unproved-sret-return-pointer", "The original callee does not prove that every normal return carries the hidden buffer in RAX", callee_location);
+		if (!callee.confined_buffer_effects)
+			return Fail(error, call.location, "unverified-effect-claim", "The original callee does not prove confined hidden-buffer writes, non-escape and Win64 return state", callee_location);
+		const auto matches_frame = [&](const Win64CallFrame &frame) {
+			return frame.call_rva == site.instruction_rva && frame.descriptor_id == call.id;
+		};
+		const auto first = std::find_if(frames.begin(), frames.end(), matches_frame);
+		if (first == frames.end() || first->arguments.empty() || !std::all_of(first, frames.end(), [&](const Win64CallFrame &frame) {
+			if (!matches_frame(frame))
+				return true;
+			if (frame.arguments.empty())
+				return false;
+			const auto &argument = frame.arguments.front();
+			return argument.origin == Win64ValueOrigin::SourceStackAddress && argument.machine_write_width == 64 && !argument.may_be_null &&
+				argument.source_stack_extent == declared.return_buffer_bytes &&
+				argument.source_stack_offset == first->arguments.front().source_stack_offset;
+		}))
+			return Fail(error, call.location, "unverified-effect-claim", "The hidden return buffer lacks one proved local caller stack window", call.id);
+		contract.id = "compiler-pdb/win64-sret";
+		contract.sret_bytes = declared.return_buffer_bytes;
+		contract.borrowed_stack = {{0, first->arguments.front().source_stack_offset, contract.sret_bytes}};
+		contract.reviewed_effects = true;
+	}
 	contract.version = 1;
 	contract.descriptor_id = call.id;
 	contract.call_rva = site.instruction_rva;
@@ -411,7 +452,7 @@ bool VerifyReviewedInterfaces(const ProjectConfig &project, IArchitecture &image
 			const InterfaceEvidenceMatch *compiler = FindCompilerSignature(matches, *call, site);
 			if (!compiler)
 				return Fail(error, call->location, "unverified-external-signature", "Original call binding and frame do not establish the callee signature and result contract", call->id);
-			if (!VerifyCompilerSignature(*compiler, site, target, *call, contract, error))
+			if (!VerifyCompilerSignature(*compiler, site, target, *call, frames, contract, error))
 				return false;
 			verified.push_back(std::move(contract));
 		}

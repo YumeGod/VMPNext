@@ -94,7 +94,8 @@ public:
 	SymbolSession() : lock_(dbghelp_mutex), prior_options_(SymGetOptions()) {}
 	~SymbolSession();
 	bool Load(HANDLE pdb, const std::wstring &path, DWORD span, const CodeViewIdentity &identity, std::string &error);
-	bool ReadSignature(uint32_t rva, InterfaceSignature &signature, std::vector<CompilerCallbackSignature> *callbacks) const;
+	bool ReadSignature(uint32_t rva, InterfaceSignature &signature, std::vector<CompilerCallbackSignature> *callbacks,
+		std::string &error) const;
 private:
 	bool Query(ULONG type, IMAGEHLP_SYMBOL_TYPE_INFO query, void *value) const
 	{
@@ -102,7 +103,10 @@ private:
 	}
 	bool PeelTypedef(ULONG &index, DWORD &tag) const;
 	bool ReadType(ULONG index, InterfaceType &type, ULONG *pointed_procedure = nullptr) const;
-	bool ReadProcedure(ULONG procedure, InterfaceSignature &signature, std::vector<CompilerCallbackSignature> *callbacks) const;
+	bool PlainStructureSize(ULONG type, DWORD64 &bytes) const;
+	bool ReadReturnType(ULONG type, InterfaceSignature &signature, std::string *error) const;
+	bool ReadProcedure(ULONG procedure, InterfaceSignature &signature, std::vector<CompilerCallbackSignature> *callbacks,
+		std::string *error = nullptr) const;
 	std::unique_lock<std::mutex> lock_;
 	DWORD prior_options_;
 	HANDLE session_ = nullptr;
@@ -150,7 +154,8 @@ bool SymbolSession::Load(HANDLE pdb, const std::wstring &path, DWORD span, const
 // DbgHelp exposes CodeView's SymTagEnum and BasicType values even when the
 // separate DIA SDK headers are not installed on the build machine.
 enum CodeViewTag : DWORD {
-	Function = 5, FunctionType = 13, PointerType = 14, BaseType = 16, Typedef = 17, FunctionArgument = 20
+	Function = 5, Data = 7, UserDefinedType = 11, FunctionType = 13, PointerType = 14,
+	BaseType = 16, Typedef = 17, FunctionArgument = 20
 };
 
 bool SymbolSession::PeelTypedef(ULONG &index, DWORD &tag) const
@@ -209,7 +214,63 @@ bool SymbolSession::ReadType(ULONG index, InterfaceType &type, ULONG *pointed_pr
 	}
 }
 
-bool SymbolSession::ReadSignature(uint32_t rva, InterfaceSignature &signature, std::vector<CompilerCallbackSignature> *callbacks) const
+bool SymbolSession::PlainStructureSize(ULONG type, DWORD64 &bytes) const
+{
+	constexpr DWORD udt_struct = 0;
+	constexpr DWORD data_member = 7;
+	DWORD kind = 0, fields = 0;
+	if (!Query(type, TI_GET_UDTKIND, &kind) || kind != udt_struct || !Query(type, TI_GET_LENGTH, &bytes) ||
+		!bytes || bytes > std::numeric_limits<uint32_t>::max() || !Query(type, TI_GET_CHILDRENCOUNT, &fields) ||
+		!fields || fields > bytes || fields > std::numeric_limits<uint16_t>::max())
+		return false;
+	std::vector<ULONG> storage(2 + fields);
+	auto *children = reinterpret_cast<TI_FINDCHILDREN_PARAMS *>(storage.data());
+	children->Count = fields;
+	if (!Query(type, TI_FINDCHILDREN, children))
+		return false;
+	uint64_t end = 0;
+	for (DWORD index = 0; index < fields; ++index) {
+		const ULONG field = children->ChildId[index];
+		DWORD tag = 0, offset = 0, field_type = 0, bit_position = 0;
+		DWORD64 width = 0;
+		InterfaceType scalar = InterfaceType::Void;
+		if (!Query(field, TI_GET_SYMTAG, &tag) || tag != Data || !Query(field, TI_GET_DATAKIND, &kind) || kind != data_member ||
+			Query(field, TI_GET_BITPOSITION, &bit_position) || !Query(field, TI_GET_OFFSET, &offset) || offset < end || offset > bytes ||
+			!Query(field, TI_GET_TYPEID, &field_type) || !ReadType(field_type, scalar) || scalar == InterfaceType::Void ||
+			scalar == InterfaceType::Pointer || scalar == InterfaceType::FunctionPointer ||
+			!Query(field_type, TI_GET_LENGTH, &width) || !width || width > bytes - offset)
+			return false;
+		end = offset + width;
+	}
+	return true;
+}
+
+bool SymbolSession::ReadReturnType(ULONG type, InterfaceSignature &signature, std::string *error) const
+{
+	if (ReadType(type, signature.returns))
+		return true;
+	DWORD tag = 0;
+	if (!PeelTypedef(type, tag) || tag != UserDefinedType)
+		return false;
+	DWORD64 bytes = 0;
+	if (!PlainStructureSize(type, bytes)) {
+		if (error)
+			*error = "Compiler PDB aggregate return is outside the supported plain C struct shapes";
+		return false;
+	}
+	if (bytes <= 8) {
+		if (error)
+			*error = (bytes & (bytes - 1)) ? "Small aggregate return is outside the supported hidden-buffer sizes" :
+				"Compiler PDB small struct is returned in a register, outside hidden-buffer support";
+		return false;
+	}
+	signature.returns = InterfaceType::Pointer;
+	signature.sret_bytes = static_cast<uint32_t>(bytes);
+	return true;
+}
+
+bool SymbolSession::ReadSignature(uint32_t rva, InterfaceSignature &signature, std::vector<CompilerCallbackSignature> *callbacks,
+	std::string &error) const
 {
 	alignas(SYMBOL_INFO) std::array<char, sizeof(SYMBOL_INFO) + MAX_SYM_NAME> storage{};
 	auto *symbol = reinterpret_cast<SYMBOL_INFO *>(storage.data());
@@ -218,17 +279,18 @@ bool SymbolSession::ReadSignature(uint32_t rva, InterfaceSignature &signature, s
 	DWORD64 displacement = 0;
 	if (!SymFromAddr(session_, base_ + rva, &displacement, symbol) || displacement || symbol->Tag != Function || !symbol->TypeIndex)
 		return false;
-	return ReadProcedure(symbol->TypeIndex, signature, callbacks);
+	return ReadProcedure(symbol->TypeIndex, signature, callbacks, &error);
 }
 
-bool SymbolSession::ReadProcedure(ULONG procedure, InterfaceSignature &signature, std::vector<CompilerCallbackSignature> *callbacks) const
+bool SymbolSession::ReadProcedure(ULONG procedure, InterfaceSignature &signature, std::vector<CompilerCallbackSignature> *callbacks,
+	std::string *error) const
 {
 	DWORD tag = 0, convention = 0, return_type = 0, number_of_parameters = 0, number_of_children = 0;
 	InterfaceSignature result;
 	std::vector<CompilerCallbackSignature> callback_types;
 	if (!Query(procedure, TI_GET_SYMTAG, &tag) || tag != FunctionType ||
 		!Query(procedure, TI_GET_CALLING_CONVENTION, &convention) || convention != 0 ||
-		!Query(procedure, TI_GET_TYPEID, &return_type) || !ReadType(return_type, result.returns) ||
+		!Query(procedure, TI_GET_TYPEID, &return_type) || !ReadReturnType(return_type, result, error) ||
 		!Query(procedure, TI_GET_COUNT, &number_of_parameters) || !Query(procedure, TI_GET_CHILDRENCOUNT, &number_of_children) ||
 		number_of_parameters != number_of_children || number_of_parameters > std::numeric_limits<uint16_t>::max())
 		return false;
@@ -309,8 +371,9 @@ bool ReadWin64PdbSignature(PEArchitecture &image, const std::string &path, const
 		return false;
 	}
 	// DbgHelp can resolve a function type even when the module's TypeInfo flag is clear.
-	if (!symbols.ReadSignature(entry_rva, signature, callbacks)) {
-		error = "Compiler PDB does not supply a supported Win64 signature at the actual entry RVA";
+	std::string type_error;
+	if (!symbols.ReadSignature(entry_rva, signature, callbacks, type_error)) {
+		error = type_error.empty() ? "Compiler PDB does not supply a supported Win64 signature at the actual entry RVA" : type_error;
 		return false;
 	}
 	return true;

@@ -109,18 +109,19 @@ constexpr uint32_t scalar_call_rva = entry_rva + 8;
 constexpr uint32_t scalar_continuation = scalar_call_rva + 5;
 constexpr uint32_t scalar_callee = 0x2000;
 
-LeafFixture ReviewedScalarCaller(IntelCommandType operation, uint8_t xmm_destination = 0, uint8_t xmm_source = 1)
+LeafFixture ReviewedScalarCaller(IntelCommandType operation, uint8_t xmm_destination = 0, uint8_t xmm_source = 1,
+	uint8_t frame_bytes = 40)
 {
 	SourceInstruction adjust;
 	adjust.rva = entry_rva;
 	adjust.opcode = cmSub;
-	adjust.bytes = {0x48, 0x83, 0xec, 0x28};
+	adjust.bytes = {0x48, 0x83, 0xec, frame_bytes};
 	adjust.operands[0].native_kind = otRegistr;
 	adjust.operands[0].reg = regESP;
 	adjust.operands[0].width = 64;
 	adjust.operands[1].native_kind = otValue;
 	adjust.operands[1].width = 64;
-	adjust.operands[1].value = 40;
+	adjust.operands[1].value = frame_bytes;
 	LeafFixture fixture(adjust);
 	fixture.source.instructions.erase(entry_rva + 4);
 	fixture.ownership.instructions.erase(entry_rva + 4);
@@ -212,12 +213,20 @@ struct ReviewedScalarEnvironment : SourceEnvironment {
 			reply.results.emplace_back(64, outside_return, ~uint64_t(0));
 		} else if (request.effect->kind == SourceEffectKind::UnboundCall) {
 			arguments = request.arguments;
-			reply.results.push_back(returned);
+			windows = request.borrowed_windows;
+			if (fault.exception_code) {
+				reply.outcome = SourceOutcome::Fault;
+				reply.fault = fault;
+			} else {
+				reply.results.push_back(returned);
+			}
 		}
 		return reply;
 	}
 	SourceRuntimeBits returned;
+	SourceExternalFault fault;
 	std::vector<SourceRuntimeBits> arguments;
+	std::vector<SourceCallWindow> windows;
 };
 
 TEST(RegionVMReferenceTest, ReviewedScalarCallReturnsOnlyDefinedBitsInXmm0)
@@ -341,6 +350,98 @@ TEST(RegionVMReferenceTest, ReviewedVariadicDoubleRequiresStaticAndDynamicRegist
 	const auto duplicate = binding.frames.front();
 	binding.frames.push_back(duplicate);
 	reject(input, SourceExecutionStatus::Unmodeled, "Duplicate caller frame proof");
+}
+
+TEST(RegionVMReferenceTest, ReviewedStructureCallBindsOriginalReturnWindowAndRax)
+{
+	constexpr uint8_t frame_bytes = 72;
+	constexpr uint32_t return_bytes = 24;
+	constexpr int64_t buffer_offset = -24;
+	constexpr uint64_t buffer = stack_pointer + 8 + buffer_offset;
+	constexpr uint64_t all = ~uint64_t(0);
+	auto fixture = ReviewedScalarCaller(cmMovss, 0, 1, frame_bytes);
+	auto &lea = fixture.source.instructions.at(entry_rva + 4);
+	lea.opcode = cmLea;
+	lea.bytes = {0x48, 0x8d, 0x4d, 0xe8};
+	lea.operands[0].native_kind = otRegistr;
+	lea.operands[0].reg = regECX;
+	lea.operands[0].width = 64;
+	lea.operands[1].native_kind = otMemory | otBaseRegistr | otValue;
+	lea.operands[1].base_reg = regEBP;
+	lea.operands[1].width = 64;
+	lea.operands[1].address_width = 64;
+	lea.operands[1].value = uint64_t(buffer_offset);
+	std::vector<SourceRegionIR> regions;
+	ProjectError error;
+	ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
+	ASSERT_EQ(1u, regions.size());
+	const auto &region = regions.front();
+	const auto effect = std::find_if(region.effects.begin(), region.effects.end(), [](const SourceEffect &candidate) {
+		return candidate.kind == SourceEffectKind::UnboundCall && candidate.origin.instruction_rva == scalar_call_rva;
+	});
+	ASSERT_NE(region.effects.end(), effect);
+	ReviewedScalarBinding binding(region, effect->id);
+	InterfaceSignature signature;
+	signature.returns = InterfaceType::Pointer;
+	signature.sret_bytes = return_bytes;
+	signature.arguments.resize(1);
+	signature.arguments.front().type = InterfaceType::I64;
+	auto &shape = binding.bindings.sites.front().targets.front().shape;
+	ASSERT_TRUE(NormalizeWin64Signature(signature, nullptr, shape, error)) << error.detail;
+	auto &proof = binding.contracts.front();
+	proof.id = "compiler-pdb/win64-sret";
+	proof.reviewed_effects = true;
+	proof.sret_bytes = return_bytes;
+	proof.borrowed_stack.push_back({0, buffer_offset, return_bytes});
+	auto &frame = binding.frames.front();
+	frame.stack_offset = -frame_bytes;
+	frame.arguments.resize(2);
+	auto &hidden = frame.arguments.front();
+	hidden.origin = Win64ValueOrigin::SourceStackAddress;
+	hidden.machine_write_width = 64;
+	hidden.source_stack_offset = buffer_offset;
+	hidden.source_stack_extent = return_bytes;
+	frame.arguments[1].machine_write_width = 64;
+	auto input = Input(0);
+	input.state.registers[regESP].value = stack_pointer + 8;
+	input.state.registers[regEBP].value = stack_pointer + 8;
+	input.state.registers[regEDX].value = uint64_t(-3);
+	binding.Bind(input);
+
+	ReviewedScalarEnvironment environment({64, buffer, all});
+	const auto result = ExecuteSourceRegion(region, input, environment);
+	ASSERT_EQ(SourceExecutionStatus::Returned, result.status) << result.detail;
+	ASSERT_EQ(2u, environment.arguments.size());
+	EXPECT_EQ(buffer, environment.arguments[0].value);
+	EXPECT_EQ(uint64_t(-3), environment.arguments[1].value);
+	ASSERT_EQ(1u, environment.windows.size());
+	EXPECT_EQ(0u, environment.windows.front().argument);
+	EXPECT_EQ(buffer, environment.windows.front().address);
+	EXPECT_EQ(return_bytes, environment.windows.front().bytes);
+	EXPECT_EQ(buffer, result.state.registers[regEAX].value);
+	EXPECT_EQ(all, result.state.registers[regEAX].defined_mask);
+
+	for (const SourceRuntimeBits returned : {SourceRuntimeBits{64, buffer + 8, all}, SourceRuntimeBits{64, buffer, all ^ 1}}) {
+		ReviewedScalarEnvironment bad_return(returned);
+		const auto refused = ExecuteSourceRegion(region, input, bad_return);
+		EXPECT_EQ(SourceExecutionStatus::InvalidEnvironment, refused.status);
+		EXPECT_NE(std::string::npos, refused.detail.find("RAX"));
+	}
+	ReviewedScalarEnvironment faulted({64, buffer, all});
+	faulted.fault = {0xc0000005, scalar_callee + 3, buffer + 8};
+	const auto failed = ExecuteSourceRegion(region, input, faulted);
+	EXPECT_EQ(SourceExecutionStatus::Fault, failed.status);
+	EXPECT_EQ(SourceFaultKind::External, failed.fault);
+	EXPECT_EQ(faulted.fault.exception_code, failed.external_fault.exception_code);
+	EXPECT_EQ(faulted.fault.address, failed.external_fault.address);
+
+	ReviewedScalarEnvironment blocked({64, buffer, all});
+	auto wrong_pointer = input;
+	wrong_pointer.state.registers[regEBP].value += 8;
+	EXPECT_EQ(SourceExecutionStatus::Unmodeled, ExecuteSourceRegion(region, wrong_pointer, blocked).status);
+	proof.reviewed_effects = false;
+	EXPECT_EQ(SourceExecutionStatus::Unmodeled, ExecuteSourceRegion(region, input, blocked).status);
+	EXPECT_TRUE(blocked.arguments.empty());
 }
 
 TEST(RegionVMReferenceTest, SignExtensionPreservesImplicitRegistersAndFlagDefinedness)

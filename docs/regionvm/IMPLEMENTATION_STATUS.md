@@ -297,6 +297,8 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 ## 源语义与外部调用
 
+普通 Win64 C 函数返回结构体时，前端能从匹配的 PDB 识别简单标量字段结构体，并从无调用、无循环的原函数核对隐藏返回缓冲。实际样例含三个 64 位字段。被调函数两条分支共有五处缓冲写入，在正常出口 `0x1040` 都把传入的首地址放回 RAX。调用方的 24 字节局部窗口从入口 RSP 减 40 开始。主仓回放使用原 DLL 的真实应答；两次调用都在同一窗口观察到三次后续字段读取，原程序和源回放分别返回 75、−20。此次使用带 PDB 的 MSVC `/O1` 原始 C 夹具和 Debug 控制台；另一个 `/Od` 被调版本的返回指针仍未获证。错误大小、普通指针与结构体混用、写出缓冲或无法证明局部窗口等请求被拒。正确项目完成源核对后仍报 `backend-not-ready`。主仓增量构建耗时 33.73 秒，CLI 为 27,211,776 字节。原始记录在 `tmp/regionvm/win64-aggregate-source-dev-01/source-binding/result.json`、`native-reference.log` 和 `source-reference.xml`。
+
 调用帧现在按字节保留局部栈中尚未证明宽度的 XMM 来源。旧实现在只读槽的一部分、覆盖另一半或两条分支仅有一条写入时，曾误认参数宽度已得到证明。主仓 Debug 中七个此类试次均被拒绝，两例覆盖全部读取字节的试次均获证。原始 DLL 中经分支和局部变量传参的调用也仍在 `0x106d` 完成调用帧核对。见 `tmp/regionvm/win64-scalar-source-dev-01/stack-source-bytes.xml` 和 `stack-source-bytes-real-join/result.json`。
 
 Debug 控制台现能从 MSVC 变参函数的实际 PDB 读出省略号和固定参数前缀。普通整数尾部的两个项目中，编译器分别认出两项固定参数加变参，以及四项固定参数。更换前缀数量、类型或变参模式均在签名匹配处失败。源码调用 `ConsumeVariadic(12, 2.5) + 1` 的原始 DLL 返回 74。在该 DLL 的实际调用点 `0x1016`，控制台核对了固定参数 `int`、调用点上的 `double` 和 XMM1 到 RDX 的实际复制，未认证外调副作用。源参考用这份真实签名和调用帧回放，以明确给定的外调应答 73 得到 74。严格请求仍在 XMM 后端能力检查退出 1，旧输出的内容和修改时间保持原样。该次主仓 Debug 增量构建耗时 35.08 秒，控制台为 27,098,624 字节。复跑结果分别见 `tmp/regionvm/win64-scalar-source-dev-01/varargs-signature-main-01/result.json`、`varargs-float-bound-main-01/result.json` 和 `varargs-main-reference.log`。

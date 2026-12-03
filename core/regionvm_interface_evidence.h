@@ -19,6 +19,14 @@ struct InterfaceEvidenceClaim {
 	uint32_t argument = uint32_t(-1);
 };
 
+struct SRetCalleeEvidence {
+	std::vector<uint32_t> return_rvas;
+	std::vector<uint32_t> buffer_write_rvas;
+	uint32_t unproved_rva = 0;
+	bool same_return_pointer = false;
+	bool confined_buffer_effects = false;
+};
+
 struct InterfaceEvidenceMatch {
 	std::string descriptor_id;
 	std::string manifest_sha256;
@@ -27,6 +35,7 @@ struct InterfaceEvidenceMatch {
 	bool has_compiler_signature = false;
 	InterfaceSignature compiler_signature;
 	std::vector<CompilerCallbackSignature> compiler_callbacks;
+	SRetCalleeEvidence sret;
 	std::string pdb_sha256;
 	std::vector<uint32_t> source_callsites;
 	std::vector<InterfaceEvidenceClaim> claims;

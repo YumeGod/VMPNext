@@ -247,9 +247,21 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 	const auto target = std::find_if(site->targets.begin(), site->targets.end(), [&](const BoundCallTarget &item) {
 		return item.descriptor_id == proof->descriptor_id && item.edge_target_rva == effect.binding_rva;
 	});
-	Require(target != site->targets.end() && !target->shape.return_buffer_bytes,
-		"The reviewed call shape is outside the supported source environment", unmodeled);
+	Require(target != site->targets.end(), "The reviewed call has no bound source target", unmodeled);
 	const bool variadic = target->shape.variadic;
+	const uint32_t sret_bytes = target->shape.return_buffer_bytes;
+	Require(sret_bytes == proof->sret_bytes, "The source return buffer does not match the reviewed size", unmodeled);
+	if (sret_bytes) {
+		Require(!variadic && proof->id == "compiler-pdb/win64-sret" && proof->reviewed_effects && !proof->synchronous_callback &&
+			target->shape.returns == InterfaceType::Pointer && target->shape.return_width == 64 && !target->shape.arguments.empty() &&
+			proof->borrowed_stack.size() == 1 && proof->borrowed_stack.front().argument == 0 &&
+			proof->borrowed_stack.front().bytes == sret_bytes,
+			"The structure return needs a reviewed Win64 return buffer and one matching stack window", unmodeled);
+		const auto &hidden = target->shape.arguments.front();
+		Require(hidden.hidden_return_buffer && hidden.type == InterfaceType::Pointer && hidden.width == 64 &&
+			hidden.location == Win64ArgumentLocation::IntegerRegister && hidden.register_index == 0,
+			"The original Win64 structure return does not use its hidden RCX pointer", unmodeled);
+	}
 	Require(!variadic || proof->reviewed_effects || (!proof->synchronous_callback && proof->borrowed_stack.empty()),
 		"The variadic source call has an unreviewed effect contract", unmodeled);
 	const auto xmm_return_width = ScalarXmmWidth(target->shape.returns);
@@ -262,9 +274,15 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 	};
 	const auto layout = std::find_if(layouts.begin(), layouts.end(), matches_layout);
 	Require(layout != layouts.end(), "The dynamic source frame does not correspond to the reviewed caller path", unmodeled);
-	Require(!variadic || (layout->arguments.size() == target->shape.arguments.size() &&
+	Require((!variadic && !sret_bytes) || (layout->arguments.size() == target->shape.arguments.size() &&
 		std::find_if(std::next(layout), layouts.end(), matches_layout) == layouts.end()),
-		"The variadic source call has no unique and complete caller-frame argument proof", unmodeled);
+		"The source call has no unique and complete caller-frame argument proof", unmodeled);
+	if (sret_bytes) {
+		const auto &witness = layout->arguments.front();
+		Require(witness.origin == Win64ValueOrigin::SourceStackAddress && witness.machine_write_width == 64 &&
+			witness.source_stack_extent == sret_bytes && witness.source_stack_offset == proof->borrowed_stack.front().original_stack_offset,
+			"The active caller frame does not prove the reviewed structure return buffer", unmodeled);
+	}
 	const auto caller = ReadState(effect.call_state);
 	const auto &caller_sp = caller.registers[4];
 	const auto &entry_sp = frames_.back().stack;
@@ -304,7 +322,8 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 	for (const auto &argument : target->shape.arguments) {
 		const bool xmm = argument.location == Win64ArgumentLocation::VectorRegister;
 		const bool mirrored = variadic && xmm;
-		Require(argument.width && argument.width <= 64 && !argument.hidden_return_buffer &&
+		Require(argument.width && argument.width <= 64 &&
+			argument.hidden_return_buffer == (sret_bytes && request.arguments.empty()) &&
 			argument.duplicate_to_integer_register == mirrored && (!mirrored || argument.type == InterfaceType::F64),
 			"The reviewed argument needs an unavailable source port", unmodeled);
 		if (variadic) {
@@ -361,6 +380,7 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 		request.borrowed_windows.push_back(window);
 	}
 
+	const uint64_t return_buffer = sret_bytes ? request.borrowed_windows.front().address : 0;
 	const auto reply = environment_.Perform(request);
 	Require(reply.outcome != SourceOutcome::Unbound, "The environment has no response for the reviewed call", unmodeled);
 	SourceTraceEffect trace;
@@ -394,6 +414,8 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 	const auto width = target->shape.return_width;
 	Require(width <= 64 && reply.results.size() == size_t(width != 0) && (!width || reply.results.front().bits == width),
 		"The reviewed call reply does not match its return width", SourceExecutionStatus::InvalidEnvironment);
+	Require(!sret_bytes || (reply.results.front().defined_mask == WidthMask(64) && reply.results.front().value == return_buffer),
+		"A normal structure return must put the fully defined original buffer address in RAX", SourceExecutionStatus::InvalidEnvironment);
 	SourceMachineState returned = caller;
 	const unsigned volatile_registers[] = {0, 1, 2, 8, 9, 10, 11};
 	for (unsigned reg : volatile_registers)

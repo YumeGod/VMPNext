@@ -174,7 +174,9 @@
         "tmp/regionvm/win64-scalar-source-dev-01/simple-c-pdb-main-01/result.json",
         "tmp/regionvm/win64-scalar-source-dev-01/varargs-signature-main-01/result.json",
         "tmp/regionvm/win64-scalar-source-dev-01/varargs-float-bound-main-01/result.json",
-        "tmp/regionvm/win64-scalar-source-dev-01/varargs-main-reference.log"
+        "tmp/regionvm/win64-scalar-source-dev-01/varargs-main-reference.log",
+        "tmp/regionvm/win64-aggregate-source-dev-01/source-binding/result.json",
+        "tmp/regionvm/win64-aggregate-source-dev-01/native-reference.log"
       ],
       "product_evidence": []
     },

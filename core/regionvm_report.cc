@@ -897,6 +897,7 @@ std::string CallBindingJson(const BuildResult &result, const std::string &id)
 				const InterfaceSignature &signature = match.compiler_signature;
 				text += "{\"return_type\":" + JsonString(InterfaceTypeName(signature.returns)) +
 					",\"variadic\":" + (signature.var_args ? "true" : "false") +
+					",\"return_buffer_bytes\":" + std::to_string(signature.sret_bytes) +
 					",\"fixed_count\":" + std::to_string(signature.var_args ? signature.fixed_count : signature.arguments.size()) + ",\"argument_types\":";
 				AppendArray(text, signature.arguments, [](std::string &entry, const InterfaceArgument &argument) {
 					entry += JsonString(InterfaceTypeName(argument.type));
@@ -904,6 +905,16 @@ std::string CallBindingJson(const BuildResult &result, const std::string &id)
 				text += '}';
 			} else {
 				text += "null";
+			}
+			if (match.compiler_signature.sret_bytes) {
+				text += std::string(",\"sret_callee\":{\"same_return_pointer\":") + (match.sret.same_return_pointer ? "true" : "false") +
+					",\"confined_buffer_effects\":" + (match.sret.confined_buffer_effects ? "true" : "false") +
+					",\"unproved_rva\":" + (match.sret.unproved_rva ? std::to_string(match.sret.unproved_rva) : "null") +
+					",\"return_rvas\":";
+				AppendRvas(text, match.sret.return_rvas);
+				text += ",\"buffer_write_rvas\":";
+				AppendRvas(text, match.sret.buffer_write_rvas);
+				text += '}';
 			}
 			const auto artifact = [](std::string &entry, const InterfaceArtifactDigest &digest) {
 				entry += "{\"kind\":" + SourceText(digest.kind) + ",\"sha256\":" + StringValue(digest.sha256) +
@@ -930,6 +941,7 @@ std::string CallBindingJson(const BuildResult &result, const std::string &id)
 				",\"callback_argument\":" + (contract.callback_argument != uint32_t(-1) ? std::to_string(contract.callback_argument) : "null") +
 				",\"callback_pdb_sha256\":" + StringValue(contract.callback_pdb_sha256) +
 				",\"source_region\":" + StringValue(contract.source_region) +
+				",\"return_buffer_bytes\":" + std::to_string(contract.sret_bytes) +
 				",\"source_effect\":" + (contract.source_effect != uint32_t(-1) ? std::to_string(contract.source_effect) : "null") +
 				",\"synchronous_callback\":" + (contract.synchronous_callback ? "true" : "false") +
 				",\"requires_single_stack_backing\":" + (!contract.borrowed_stack.empty() ? "true" : "false") + ",\"borrowed_stack\":";

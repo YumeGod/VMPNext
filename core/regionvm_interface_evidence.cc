@@ -2,6 +2,8 @@
 #include "regionvm_interface_evidence.h"
 #include "regionvm_pdb_signature.h"
 #include "regionvm_report.h"
+#include "regionvm_selection.h"
+#include "regionvm_verify.h"
 
 #include "../runtime/common.h"
 #include "../runtime/crypto.h"
@@ -317,6 +319,168 @@ std::vector<InterfaceArtifactDigest> MatchReferences(const Json &references, con
 	return result;
 }
 
+struct SRetValueOrigin {
+	SourceValueId entry;
+	uint64_t offset = 0;
+	bool depends_on_buffer = false;
+
+	bool Is(SourceValueId value, uint64_t displacement = 0) const { return entry == value && offset == displacement; }
+};
+
+bool TraceSRetValues(const SourceRegionIR &region, SourceValueId buffer, std::vector<SRetValueOrigin> &origins)
+{
+	std::vector<std::vector<SourceValueId>> inputs;
+	inputs.reserve(region.values.size());
+	for (const SourceValue &value : region.values)
+		inputs.push_back(value.operands);
+	for (const SourceBlock &block : region.blocks) {
+		for (const SourcePhi &phi : block.phis) {
+			for (const SourcePhiInput &incoming : phi.incoming)
+				inputs[phi.value.index].push_back(incoming.value);
+		}
+	}
+	std::vector<std::vector<size_t>> users(inputs.size());
+	std::vector<size_t> remaining(inputs.size());
+	std::vector<size_t> ready;
+	for (size_t index = 0; index < inputs.size(); ++index) {
+		remaining[index] = inputs[index].size();
+		if (!remaining[index])
+			ready.push_back(index);
+		for (const SourceValueId source : inputs[index])
+			users[source.index].push_back(index);
+	}
+	origins.resize(inputs.size());
+	for (size_t next = 0; next < ready.size(); ++next) {
+		const size_t index = ready[next];
+		const auto &node = region.values[index];
+		const auto &incoming = inputs[index];
+		auto &origin = origins[index];
+		origin.depends_on_buffer = index == buffer.index || std::any_of(incoming.begin(), incoming.end(), [&](SourceValueId id) {
+			return origins[id.index].depends_on_buffer;
+		});
+		if (node.operation == SourceOp::EntryValue) {
+			origin.entry = SourceValueId(static_cast<uint32_t>(index));
+		} else if (node.operation == SourceOp::Phi && !incoming.empty()) {
+			const auto &first = origins[incoming.front().index];
+			if (first.entry.valid() && std::all_of(incoming.begin(), incoming.end(), [&](SourceValueId id) {
+				return origins[id.index].Is(first.entry, first.offset);
+			})) {
+				origin.entry = first.entry;
+				origin.offset = first.offset;
+			}
+		} else if (node.bits == 64 && (node.operation == SourceOp::Add || node.operation == SourceOp::Subtract) &&
+			(incoming.size() == 2 || (incoming.size() == 3 && region.values[incoming[2].index].operation == SourceOp::Constant &&
+				region.values[incoming[2].index].immediate == 0))) {
+			const bool subtract = node.operation == SourceOp::Subtract;
+			const bool first_constant = region.values[incoming[0].index].operation == SourceOp::Constant;
+			const size_t literal = !subtract && first_constant ? 0 : 1;
+			const auto &displacement = region.values[incoming[literal].index];
+			const auto &base = origins[incoming[1 - literal].index];
+			if (base.entry.valid() && displacement.operation == SourceOp::Constant) {
+				origin.entry = base.entry;
+				origin.offset = subtract ? base.offset - displacement.immediate : base.offset + displacement.immediate;
+			}
+		}
+		for (size_t user : users[index]) {
+			if (!--remaining[user])
+				ready.push_back(user);
+		}
+	}
+	return ready.size() == inputs.size();
+}
+
+SRetCalleeEvidence InspectSRetCallee(PEArchitecture &image, const std::string &digest, uint32_t entry_rva, uint32_t bytes)
+{
+	SRetCalleeEvidence result;
+	result.unproved_rva = entry_rva;
+	SourceImageSnapshot snapshot;
+	ProjectError error;
+	if (!CaptureSourceImage(image, snapshot, error) || snapshot.input_sha256 != digest)
+		return result;
+	// Callee evidence binds the DLL and PDB, so an adjacent MAP supplies no roots.
+	snapshot.map_bytes.clear();
+	snapshot.map_sha256.clear();
+	SelectionPlan selection;
+	SelectedMember member;
+	member.rva = entry_rva;
+	member.address = image.image_base() + entry_rva;
+	member.region_id = "sret-callee";
+	selection.members.push_back(member);
+	SourceAnalysis source;
+	RegionOwnershipPlan ownership;
+	if (!AnalyzeSourceImage(image, snapshot, selection, std::vector<EffectiveMemberSelection>(1), source, error) ||
+		!BuildRegionOwnership(source, selection, ownership, error) || !ownership.cycles.empty() || ownership.public_entries.size() != 1)
+		return result;
+	for (const RegionControlEdge &edge : ownership.edges) {
+		if (edge.source_region == member.region_id && edge.kind != RegionEdgeKind::PrivateControl && edge.kind != RegionEdgeKind::Return) {
+			result.unproved_rva = edge.source.from_rva;
+			return result;
+		}
+	}
+	std::vector<SourceRegionIR> regions;
+	if (!LiftSourceRegions(source, ownership, regions, error) || regions.size() != 1)
+		return result;
+	const SourceRegionIR &region = regions.front();
+	if (VerifySourceStructure(region, ownership).status != SourceVerificationStatus::VerifiedStructure ||
+		region.entries.size() != 1 || region.entries.front().rva != entry_rva)
+		return result;
+	const SourceState &entry = region.entries.front().state;
+	const SourceValueId buffer = entry.registers[regECX];
+	std::vector<SRetValueOrigin> origins;
+	if (!TraceSRetValues(region, buffer, origins))
+		return result;
+	uint32_t unproved_return_state = 0;
+	for (const SourceExit &exit : region.exits) {
+		if (exit.kind == SourceExitKind::Fault)
+			continue;
+		result.unproved_rva = exit.origin.instruction_rva;
+		if (exit.kind != SourceExitKind::Return || !origins[exit.state.registers[regEAX].index].Is(buffer))
+			return result;
+		const auto direction = static_cast<size_t>(SourceFlag::Direction);
+		const SourceValueId final_direction = exit.state.flags[direction];
+		const SourceValue &direction_value = region.values[final_direction.index];
+		const bool direction_is_clear = origins[final_direction.index].Is(entry.flags[direction]) ||
+			(direction_value.operation == SourceOp::Constant && direction_value.immediate == 0);
+		bool return_state_matches = direction_is_clear && origins[exit.state.registers[regESP].index].Is(entry.registers[regESP], 8);
+		for (uint8_t reg : {regEBX, regEBP, regESI, regEDI, regR12, regR13, regR14, regR15})
+			return_state_matches &= origins[exit.state.registers[reg].index].Is(entry.registers[reg]);
+		if (!return_state_matches)
+			unproved_return_state = exit.origin.instruction_rva;
+		result.return_rvas.push_back(exit.origin.instruction_rva);
+	}
+	result.same_return_pointer = !result.return_rvas.empty();
+	if (!result.same_return_pointer)
+		return result;
+	if (unproved_return_state) {
+		result.unproved_rva = unproved_return_state;
+		return result;
+	}
+	for (const SourceEdge &edge : region.edges) {
+		if (edge.guard.valid() && origins[edge.guard.index].depends_on_buffer) {
+			result.unproved_rva = region.blocks[edge.from.block.index].origin.instruction_rva;
+			return result;
+		}
+	}
+	for (const SourceEffect &effect : region.effects) {
+		result.unproved_rva = effect.origin.instruction_rva;
+		if (!effect.address.valid())
+			return result;
+		const auto &address = origins[effect.address.index];
+		if (effect.kind == SourceEffectKind::Load && effect.contract.width == 64 &&
+			source.instructions.at(result.unproved_rva).opcode == cmRet && address.Is(entry.registers[regESP]))
+			continue;
+		if (effect.kind != SourceEffectKind::Store || effect.arguments.size() != 1 || address.entry != buffer ||
+			address.offset >= bytes || effect.contract.width / 8 > bytes - address.offset ||
+			origins[effect.arguments.front().index].depends_on_buffer)
+			return result;
+		result.buffer_write_rvas.push_back(effect.origin.instruction_rva);
+	}
+	result.confined_buffer_effects = !result.buffer_write_rvas.empty();
+	if (result.confined_buffer_effects)
+		result.unproved_rva = 0;
+	return result;
+}
+
 uint32_t MatchImportedExport(const Json &callee, const SourceImport &import, const std::string &directory, const std::string &digest,
 	InterfaceEvidenceMatch &match)
 {
@@ -363,6 +527,8 @@ uint32_t MatchImportedExport(const Json &callee, const SourceImport &import, con
 			throw InvalidEvidence(error.c_str());
 		match.has_compiler_signature = true;
 		match.pdb_sha256 = pdb->sha256;
+		if (match.compiler_signature.sret_bytes)
+			match.sret = InspectSRetCallee(*architecture, digest, expected_rva, match.compiler_signature.sret_bytes);
 	}
 	return expected_rva;
 }
