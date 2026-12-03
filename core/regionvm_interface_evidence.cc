@@ -865,14 +865,28 @@ bool ProveSynchronousWrapper(const SourceAnalysis &source, const SourceRegionIR 
 	const SourceValueId function = callback ? entry.registers[argument_registers[callback_argument]] : SourceValueId();
 	std::vector<ValueOrigin> values(region.values.size());
 	StackOrigins slots;
-	for (const auto &slot : shape.arguments) {
+	std::map<SourceValueId, uint32_t> borrow_entries;
+	for (uint32_t index = 0; index < shape.arguments.size(); ++index) {
+		const auto &slot = shape.arguments[index];
+		if (slot.type == InterfaceType::Pointer) {
+			if (slot.location != Win64ArgumentLocation::IntegerRegister)
+				return false;
+			borrow_entries.emplace(entry.registers[argument_registers[slot.register_index]], index);
+		}
 		if (slot.location == Win64ArgumentLocation::StackSlot)
 			WriteStackOrigin(slots, int64_t(slot.stack_offset) + 8, slot.width / 8, {});
 	}
 	for (SourceValueId reg : entry.registers) {
 		values[reg.index].entry = reg;
-		values[reg.index].depends_on_address = reg == function || reg == stack;
+		values[reg.index].depends_on_address = reg == function || reg == stack || borrow_entries.count(reg);
 	}
+	const auto find_borrow = [&](const ValueOrigin &value, SynchronousBorrowPointer &pointer) {
+		const auto argument = borrow_entries.find(value.entry);
+		if (argument == borrow_entries.end() || value.offset > UINT32_MAX)
+			return false;
+		pointer = {argument->second, static_cast<uint32_t>(value.offset)};
+		return true;
+	};
 	for (const auto &reg : entry.xmm) {
 		values[reg.low.index].entry = reg.low;
 		values[reg.high.index].entry = reg.high;
@@ -907,8 +921,16 @@ bool ProveSynchronousWrapper(const SourceAnalysis &source, const SourceRegionIR 
 				!values[push->address.index].Is(stack, rsp.offset - 8))
 				return false;
 			proof.call_arguments.resize(callback->arguments.size());
-			for (size_t index = 0; index < callback->arguments.size(); ++index) {
+			for (uint32_t index = 0; index < callback->arguments.size(); ++index) {
 				const auto &slot = callback->arguments[index];
+				if (slot.type == InterfaceType::Pointer) {
+					SynchronousBorrowPointer pointer;
+					if (slot.location != Win64ArgumentLocation::IntegerRegister ||
+						!find_borrow(values[effect.call_state.registers[argument_registers[slot.register_index]].index], pointer))
+						return false;
+					proof.callback_borrows.emplace(index, pointer);
+					continue;
+				}
 				if (slot.location == Win64ArgumentLocation::StackSlot) {
 					ValueOrigin argument;
 					auto &witness = proof.call_arguments[index];
@@ -951,13 +973,24 @@ bool ProveSynchronousWrapper(const SourceAnalysis &source, const SourceRegionIR 
 				proof.unwind_divides.insert(effect.id);
 				return true;
 			}
-			if (!effect.address.valid() || values[effect.address.index].entry != stack)
+			if (!effect.address.valid())
 				return false;
 			const auto width = effect.contract.width;
 			const uint16_t bytes = width / 8;
 			if (!bytes || width > 64 || width % 8)
 				return false;
-			const int64_t offset = SignedStackOffset(values[effect.address.index].offset);
+			const auto &address = values[effect.address.index];
+			if (address.entry != stack) {
+				if (instruction.opcode == cmRet || instruction.opcode == cmCall || instruction.opcode == cmPush)
+					return false;
+				SynchronousBorrowPointer pointer;
+				const bool read = effect.kind == SourceEffectKind::Load;
+				const bool write = effect.kind == SourceEffectKind::Store && effect.arguments.size() == 1 &&
+					!values[effect.arguments.front().index].depends_on_address;
+				return (read || write) && find_borrow(address, pointer) &&
+					proof.borrowed_accesses.emplace(effect.id, SynchronousBorrowAccess{pointer, bytes}).second;
+			}
+			const int64_t offset = SignedStackOffset(address.offset);
 			const bool owned = Win64OwnedStackRange(offset, bytes, frame_offset);
 			if (effect.kind == SourceEffectKind::Load) {
 				if (instruction.opcode == cmRet) {
@@ -1040,9 +1073,9 @@ SynchronousCalleeEvidence InspectSynchronousCallee(PEArchitecture &image, const 
 		callback.argument >= signature.arguments.size() || callback.signature.var_args || callback.signature.sret_bytes ||
 		!CallbackScalar(callback.signature.returns) ||
 		std::any_of(callback.signature.arguments.begin(), callback.signature.arguments.end(), [](const InterfaceArgument &arg) {
-			return !CallbackScalar(arg.type);
+			return arg.type != InterfaceType::Pointer && !CallbackScalar(arg.type);
 		}) || std::any_of(signature.arguments.begin(), signature.arguments.end(), [](const InterfaceArgument &arg) {
-			return arg.type != InterfaceType::FunctionPointer && !CallbackScalar(arg.type);
+			return arg.type != InterfaceType::FunctionPointer && arg.type != InterfaceType::Pointer && !CallbackScalar(arg.type);
 		}))
 		return {};
 	SourceImageSnapshot snapshot;
@@ -1242,7 +1275,7 @@ bool MatchDescriptorEvidence(const std::vector<EvidenceReference> &references, c
 
 } // namespace
 
-SynchronousBodyEvidence InspectScalarCallbackEntry(const SourceAnalysis &source, uint32_t entry_rva, const Win64CallShape &shape)
+SynchronousBodyEvidence InspectSynchronousCallbackEntry(const SourceAnalysis &source, uint32_t entry_rva, const Win64CallShape &shape)
 {
 	RegionOwnershipPlan ownership;
 	std::vector<SourceRegionIR> regions;
@@ -1254,7 +1287,7 @@ SynchronousBodyEvidence InspectScalarCallbackEntry(const SourceAnalysis &source,
 		!ProveSynchronousWrapper(source, regions.front(), shape, nullptr, 0, proof))
 		return {};
 	return {std::make_shared<SourceRegionIR>(std::move(regions.front())), std::move(proof.stack_offsets),
-		proof.fixed_frame_bytes, std::move(proof.unwind_divides)};
+		proof.fixed_frame_bytes, std::move(proof.unwind_divides), std::move(proof.borrowed_accesses)};
 }
 
 bool MatchInterfaceEvidence(const ProjectConfig &project, const std::string &project_directory,

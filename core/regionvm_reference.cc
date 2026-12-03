@@ -355,15 +355,32 @@ void CheckSynchronousUnwindFrame(const SourceExecutionInput &entry, const Source
 		"A reviewed callback unwind cannot verify the saved original return continuation", SourceExecutionStatus::Unmodeled);
 }
 
+const SourceCallWindow *FindSynchronousWindow(const std::vector<SourceCallWindow> &windows, uint32_t argument)
+{
+	const auto it = std::find_if(windows.begin(), windows.end(), [argument](const auto &window) { return window.argument == argument; });
+	return it == windows.end() ? nullptr : &*it;
+}
+
 class SynchronousStackEnvironment : public SourceEnvironment {
 public:
-	SynchronousStackEnvironment(SourceEnvironment &parent, const SynchronousBodyEvidence &body, uint64_t stack)
-		: parent_(parent), stack_(stack), body_(body) {}
+	SynchronousStackEnvironment(SourceEnvironment &parent, const SynchronousBodyEvidence &body, uint64_t stack,
+		const std::vector<SourceCallWindow> &windows)
+		: parent_(parent), stack_(stack), windows_(windows), body_(body) {}
 	SourceEffectReply Perform(const SourceEffectRequest &request) override
 	{
 		if (!request.reviewed_call && !request.has_address && request.effect->kind == SourceEffectKind::IntegerDivide &&
 			body_.unwind_divides.count(request.effect->id))
 			return parent_.Perform(request);
+		const auto borrowed = body_.borrowed_accesses.find(request.effect->id);
+		if (borrowed != body_.borrowed_accesses.end()) {
+			const auto &access = borrowed->second;
+			const auto *window = FindSynchronousWindow(windows_, access.pointer.argument);
+			Require(!request.reviewed_call && request.has_address && window &&
+				request.effect->contract.width == access.bytes * 8 && uint64_t(access.pointer.offset) + access.bytes <= window->bytes &&
+				request.address == CheckedAddress(window->address, access.pointer.offset, "Borrowed access address overflows"),
+				"A synchronous memory access differs from its proved borrow window", SourceExecutionStatus::Unmodeled);
+			return parent_.Perform(request);
+		}
 		const auto offset = body_.stack_offsets.find(request.effect->id);
 		Require(!request.reviewed_call && request.has_address && offset != body_.stack_offsets.end() &&
 			request.address == BorrowAddress(stack_, offset->second),
@@ -373,6 +390,7 @@ public:
 protected:
 	SourceEnvironment &parent_;
 	uint64_t stack_;
+	const std::vector<SourceCallWindow> &windows_;
 private:
 	const SynchronousBodyEvidence &body_;
 };
@@ -381,8 +399,8 @@ class SynchronousWrapperEnvironment : public SynchronousStackEnvironment {
 public:
 	SynchronousWrapperEnvironment(SourceEnvironment &parent, const SourceExecutionInput &input,
 		const VerifiedInterfaceContract &proof, const Win64CallShape &shape, uint64_t stack, uint64_t inner_return,
-		SourceCallbackTrace &trace, bool propagate_fault)
-		: SynchronousStackEnvironment(parent, proof.synchronous_callee, stack), input_(input), proof_(proof), shape_(shape),
+		const std::vector<SourceCallWindow> &windows, SourceCallbackTrace &trace, bool propagate_fault)
+		: SynchronousStackEnvironment(parent, proof.synchronous_callee, stack, windows), input_(input), proof_(proof), shape_(shape),
 		inner_return_(inner_return), trace_(trace), propagate_fault_(propagate_fault) {}
 	bool InspectCallStack(uint64_t address, uint16_t width, SourceRuntimeBits &value) const override
 	{
@@ -412,8 +430,20 @@ public:
 		Require(!trace_.entry_rva && request.effect->id.index == known.effect && request.callee_stack == child_stack &&
 			request.has_address && request.address == CheckedAddress(input_.image_base, proof_.callback_rva, "Callback address overflows"),
 			"The wrapper call differs from the proved synchronous callback", SourceExecutionStatus::Unmodeled);
+		for (const auto &borrow : known.callback_borrows) {
+			const auto &pointer = borrow.second;
+			const auto *window = FindSynchronousWindow(windows_, pointer.argument);
+			Require(window && pointer.offset < window->bytes && borrow.first < request.arguments.size(),
+				"The callback pointer has no proved live borrow window", SourceExecutionStatus::Unmodeled);
+			const uint64_t address = CheckedAddress(window->address, pointer.offset, "Callback borrow address overflows");
+			const auto &argument = request.arguments[borrow.first];
+			Require(argument.bits == 64 && argument.defined_mask == UINT64_MAX && argument.value == address,
+				"The callback pointer differs from its proved original borrow", SourceExecutionStatus::Unmodeled);
+			trace_.borrowed_windows.push_back({borrow.first, address, window->bytes - pointer.offset});
+		}
 		const auto child = SourceCallInput(input_, input_.image_base, proof_.callback_rva, shape_, request);
-		SynchronousStackEnvironment child_environment(parent_, proof_.synchronous_body, child_stack);
+		// The wrapper and callback both access the caller's live memory through the same environment.
+		SynchronousStackEnvironment child_environment(parent_, proof_.synchronous_body, child_stack, trace_.borrowed_windows);
 		trace_.body = std::make_shared<SourceExecutionResult>(ExecuteSourceRegion(*proof_.synchronous_body.source, child, child_environment));
 		trace_.entry_rva = proof_.callback_rva;
 		trace_.callee_call_rva = known.call_rva;
@@ -460,9 +490,8 @@ SourceEffectReply ReplaySynchronousWrapper(const SourceEffectRequest &request, c
 			bound.entry_rva == proof.callback_rva && bound.lifetime == CallbackLifetime::Call;
 	});
 	Require(callback != original_bindings.callbacks.end() && request.has_address && proof.source_target_is_iat &&
-		proof.synchronous_callback && proof.reviewed_effects && proof.synchronous_body.source &&
-		proof.borrowed_stack.empty() && !proof.callee_sha256.empty(),
-		"The source wrapper lacks its reviewed scalar callback binding", SourceExecutionStatus::Unmodeled);
+		proof.synchronous_callback && proof.reviewed_effects && proof.synchronous_body.source && !proof.callee_sha256.empty(),
+		"The source wrapper lacks its reviewed synchronous callback binding", SourceExecutionStatus::Unmodeled);
 	const uint64_t slot = CheckedAddress(input.image_base, proof.iat_rva, "Callback wrapper IAT address overflows");
 	SourceImportMapping mapping;
 	Require(environment.InspectImportMapping(slot, mapping) && mapping.image_base && mapping.image_sha256 == proof.callee_sha256 &&
@@ -502,7 +531,7 @@ SourceEffectReply ReplaySynchronousWrapper(const SourceEffectRequest &request, c
 	wrapper.call_frames = &frames;
 	const bool propagate_fault = proof.synchronous_exception && request.effect->contract.fault == SourceFaultKind::External;
 	SynchronousWrapperEnvironment child_environment(environment, input, proof, callback->shape,
-		request.callee_stack, inner_return, trace, propagate_fault);
+		request.callee_stack, inner_return, request.borrowed_windows, trace, propagate_fault);
 	trace.wrapper = std::make_shared<SourceExecutionResult>(ExecuteSourceRegion(*known.source, wrapper, child_environment));
 	SourceEffectReply reply;
 	if (propagate_fault && trace.wrapper->status == SourceExecutionStatus::Fault && trace.wrapper->fault == SourceFaultKind::External) {
@@ -709,6 +738,7 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 			attempted.address = request.address;
 			attempted.reviewed_contract = proof->id;
 			attempted.caller_stack = request.caller_stack;
+			attempted.borrowed_windows = std::move(request.borrowed_windows);
 			attempted.arguments = std::move(request.arguments);
 			attempted.callback = std::move(callback_trace);
 			result_.effects.push_back(std::move(attempted));

@@ -366,17 +366,26 @@ const InterfaceEvidenceMatch *FindCompilerSignature(const std::vector<InterfaceE
 	return evidence == matches.end() ? nullptr : &*evidence;
 }
 
+bool CoversSynchronousBorrows(const SynchronousBodyEvidence &body, const std::vector<uint32_t> &extents)
+{
+	return std::all_of(body.borrowed_accesses.begin(), body.borrowed_accesses.end(), [&](const auto &record) {
+		const auto &access = record.second;
+		const auto &pointer = access.pointer;
+		return pointer.argument < extents.size() && uint64_t(pointer.offset) + access.bytes <= extents[pointer.argument];
+	});
+}
+
 bool VerifySynchronousCallback(const ProjectConfig &project, IArchitecture &image, const SourceAnalysis &source, const RegionOwnershipPlan &ownership,
 	const BoundCallSite &site, const BoundCallTarget &target, const CallDescriptor &call, const InterfaceBindingPlan &bindings,
 	const std::vector<Win64CallFrame> &frames, const std::vector<InterfaceEvidenceMatch> &matches, VerifiedInterfaceContract &contract)
 {
 	const auto *callee = FindCompilerSignature(matches, call, site);
 	if (!callee || !callee->synchronous.source || callee->compiler_callbacks.size() != 1 || site.targets.size() != 1 ||
-		target.transport != CallTransport::ImportSlot || HasUnprovedNarrowing(call) || !callee->claims.empty() ||
+		target.transport != CallTransport::ImportSlot || HasUnprovedNarrowing(call) ||
 		!CompilerSignatureMatches(target.shape, callee->compiler_signature) ||
 		std::any_of(call.signature.arguments.begin(), call.signature.arguments.end(), [](const InterfaceArgument &arg) {
-			return arg.bytes || arg.alignment || arg.relocatable_sync_borrow || arg.access != MemoryAccess::Unknown ||
-				arg.escape == EffectPossibility::Never;
+			return arg.type != InterfaceType::Pointer && (arg.bytes || arg.alignment || arg.relocatable_sync_borrow ||
+				arg.access != MemoryAccess::Unknown || arg.escape == EffectPossibility::Never);
 		}))
 		return false;
 	const auto &compiler_callback = callee->compiler_callbacks.front();
@@ -393,18 +402,39 @@ bool VerifySynchronousCallback(const ProjectConfig &project, IArchitecture &imag
 	const auto owner = ownership.instructions.find(callback->entry_rva);
 	if (owner == ownership.instructions.end() || owner->second.region_id != callback->region_id)
 		return false;
+	std::vector<ReviewedBorrowWindow> windows;
+	std::vector<uint32_t> extents(call.signature.arguments.size());
+	int64_t call_stack_offset = 0;
 	bool observed = false;
 	for (const auto &frame : frames) {
 		if (frame.descriptor_id != call.id || frame.call_rva != site.instruction_rva)
 			continue;
-		if (position >= frame.arguments.size())
+		if (frame.arguments.size() != call.signature.arguments.size() || position >= frame.arguments.size() ||
+			(observed && !windows.empty() && frame.stack_offset != call_stack_offset))
 			return false;
 		const auto &actual = frame.arguments[position];
 		if (actual.origin != Win64ValueOrigin::PublicCodeAddress || actual.callback_entry_rva != callback->entry_rva || actual.may_be_null)
 			return false;
+		size_t window = 0;
+		for (uint32_t index = 0; index < call.signature.arguments.size(); ++index) {
+			const auto &arg = call.signature.arguments[index];
+			if (arg.type != InterfaceType::Pointer)
+				continue;
+			const auto &witness = frame.arguments[index];
+			if (!arg.bytes || witness.may_be_null || !IsBorrowArgument(arg, witness, *callee, index, arg.bytes))
+				return false;
+			if (!observed) {
+				windows.push_back({index, witness.source_stack_offset, arg.bytes});
+				extents[index] = arg.bytes;
+			} else if (windows[window].original_stack_offset != witness.source_stack_offset) {
+				return false;
+			}
+			++window;
+		}
+		call_stack_offset = frame.stack_offset;
 		observed = true;
 	}
-	if (!observed)
+	if (!observed || callee->claims.size() != 3 * windows.size() || !CoversSynchronousBorrows(callee->synchronous, extents))
 		return false;
 	const auto manifest = std::find_if(matches.begin(), matches.end(), [&](const InterfaceEvidenceMatch &record) {
 		return record.descriptor_id == id && record.callee_sha256 == callee->callee_sha256 && record.callee_rva == callee->callee_rva &&
@@ -427,8 +457,15 @@ bool VerifySynchronousCallback(const ProjectConfig &project, IArchitecture &imag
 	if (!caller || !pdb || !ReadWin64PdbSignature(*caller, pdb->resolved_path, pdb->sha256, callback->entry_rva, callback_type, failure) ||
 		!CompilerSignatureMatches(callback->shape, callback_type))
 		return false;
-	auto body = InspectScalarCallbackEntry(source, callback->entry_rva, callback->shape);
-	if (!body.source)
+	auto body = InspectSynchronousCallbackEntry(source, callback->entry_rva, callback->shape);
+	std::vector<uint32_t> callback_extents(callback->shape.arguments.size());
+	for (const auto &record : callee->synchronous.callback_borrows) {
+		const auto &pointer = record.second;
+		if (record.first >= callback_extents.size() || pointer.argument >= extents.size() || pointer.offset >= extents[pointer.argument])
+			return false;
+		callback_extents[record.first] = extents[pointer.argument] - pointer.offset;
+	}
+	if (!body.source || !CoversSynchronousBorrows(body, callback_extents))
 		return false;
 	contract.id = "compiler-pdb/win64-synchronous-callback";
 	contract.version = 1;
@@ -448,9 +485,10 @@ bool VerifySynchronousCallback(const ProjectConfig &project, IArchitecture &imag
 	contract.synchronous_callee = callee->synchronous;
 	contract.synchronous_body = std::move(body);
 	contract.synchronous_callback = true;
-	contract.synchronous_exception = contract.synchronous_callee.fixed_frame_bytes && contract.synchronous_body.fixed_frame_bytes &&
+	contract.synchronous_exception = windows.empty() && contract.synchronous_callee.fixed_frame_bytes && contract.synchronous_body.fixed_frame_bytes &&
 		!contract.synchronous_body.unwind_divides.empty();
 	contract.reviewed_effects = true;
+	contract.borrowed_stack = std::move(windows);
 	return true;
 }
 

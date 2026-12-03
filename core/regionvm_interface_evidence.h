@@ -39,11 +39,22 @@ struct SRetCalleeEvidence {
 	bool confined_buffer_effects = false;
 };
 
+struct SynchronousBorrowPointer {
+	uint32_t argument = 0;
+	uint32_t offset = 0;
+};
+
+struct SynchronousBorrowAccess {
+	SynchronousBorrowPointer pointer;
+	uint16_t bytes = 0;
+};
+
 struct SynchronousBodyEvidence {
 	std::shared_ptr<const SourceRegionIR> source;
 	std::map<SourceEffectId, int64_t> stack_offsets;
 	uint32_t fixed_frame_bytes = 0;
 	std::set<SourceEffectId> unwind_divides;
+	std::map<SourceEffectId, SynchronousBorrowAccess> borrowed_accesses;
 };
 
 struct SynchronousCalleeEvidence : SynchronousBodyEvidence {
@@ -54,6 +65,7 @@ struct SynchronousCalleeEvidence : SynchronousBodyEvidence {
 	uint32_t exception_rva = 0;
 	int64_t stack_offset = 0;
 	std::vector<Win64ArgumentWitness> call_arguments;
+	std::map<uint32_t, SynchronousBorrowPointer> callback_borrows;
 };
 
 struct InterfaceEvidenceMatch {
@@ -73,7 +85,7 @@ struct InterfaceEvidenceMatch {
 	std::vector<InterfaceArtifactDigest> fixture_references;
 };
 
-SynchronousBodyEvidence InspectScalarCallbackEntry(const SourceAnalysis &source, uint32_t entry_rva, const Win64CallShape &shape);
+SynchronousBodyEvidence InspectSynchronousCallbackEntry(const SourceAnalysis &source, uint32_t entry_rva, const Win64CallShape &shape);
 
 bool MatchInterfaceEvidence(const ProjectConfig &project, const std::string &project_directory,
 	const SourceAnalysis &source, const InterfaceBindingPlan &bindings, const std::vector<Win64CallFrame> &frames,

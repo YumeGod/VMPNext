@@ -153,7 +153,7 @@ C02 的普通业务 EXE、DLL 和各自的 MAP 在加入递归测试前后逐字
 | M1.2 请求锁定与分派 | Completed | 提交 `672ad83`。Windows Debug 已实测来源合并、SDK 锁定、严格分派及暂存事务，三种 legacy 模式各通过 23 个业务用例。 |
 | M1.3 CLI 与 Lua | Completed | 提交 `0a63eb6`。两个存活 Core 交替执行及嵌套异常、真实 CLI 暂存视图、最终钩子交接与构建报告均已按本阶段验证。正常生成的 RegionVM PE 仍由 M5 验收。 |
 | M2.1 入口与所有权 | Completed | 真实 Debug CLI 已核对 EXE 和 DLL。9 个 DLL 工程的 257 项断言通过。运费及库存两份工程另核对 35 和 65 条所选指令。 |
-| M2.2–M2.3 源语义 | In Progress | 已核对测试 DLL 的整数位宽与标志、内存效果、故障前已提交的字节、原子操作，以及带同步回调和重叠指针的 Win64 调用。完整指令集、调用约定和异常处理仍待验收。 |
+| M2.2–M2.3 源语义 | In Progress | 已核对整数位宽与标志、访存及故障、锁定的原子操作，以及固定和可变参数的调用绑定。普通双 DLL 的同步回调已经通过重叠指针写回调用者的原栈对象。规格所列指令形式和调用约定的统一回归待验收。 |
 | M3.1–M3.2 语义验证 | In Progress | 原 EXE 和 DLL 中的递归、计数循环的两个公开入口均在有效栈条件下完成归纳，包含两处私有调用续点、提前退出及各入口的参数变换。其他调用和效果合同、候选全区域等价仍待验收。 |
 | M4.1–M4.3 区域生成 | Pending | 依赖 M3 全部语义门禁。两种进位电路已有同一源窗口的实际 EXE、DLL 及公开运行结果。各个算术结果的最终使用路径、两种全区域结构、双臂和私有扫描的完整成品证据仍待取得。 |
 | M5.1–M5.2 PE 与公开入口 | Pending | 依赖 M4。固定算术样本已通过发布回执及成品公开入口复跑。所有要求的入口、最终权限、展开和其余业务场景待验证。 |
@@ -312,6 +312,8 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 首次 DLL 验证中有三项不符，前端把 MAP 尾部符号处的对齐填充当成函数入口。修正入口来源和共享尾块的成员记录后，用原工程复跑。正式运行与原始数据保存在 `tmp/regionvm/m2-ownership-debug-main/`，其中 `first-attempt.json` 保留首轮失败。业务样本复验位于 `tmp/regionvm/m2-ownership-debug-main-business/`。
 
 ## 源语义与外部调用
+
+C03-E 的双 DLL 工程通过 PDB、原调用点和实际栈窗口绑定 `p` 与 `p+2`。包装函数先在 `0x1018` 向 `p` 写入 `0x11223344`，回调进入后在自己的 `0x1014` 向 `p+2` 写入 `0x6677`。包装函数和外层调用者随后都从原对象读到字节 `44 33 77 66`。主仓 Debug 的源回放和 Windows 原 DLL 均返回 `0x6677334466773344`。第二个窗口缩至 1 字节时，接口检查拒绝这次 2 字节写入。普通严格编译在后端以 `backend-not-ready` 退出 1，保留旧 DLL。见 `tmp/regionvm/win64-call-development-02/c03-main.json`、`c03-main.stdout`、`c03-native.json`、`c03-strict/result.json` 及 `c03-metrics.json`。
 
 普通 C 计数器和位标记经 MSVC 优化后会使用带 `LOCK` 的加法、自增、自减以及按位与、或、异或。源模型现在把这些指令各记为一次原子读改写。主仓 Debug 在同一原 DLL 上核对了七个正常输入和两个访问受限的输入。32 位运算保留相邻的高四字节，64 位按位或也与原程序一致。后两例在同一原指令处发生写访问故障，保留原内存及标志。严格 CLI 进入后端后以 `backend-not-ready` 退出 1，保全旧 DLL。另有普通 C++ 原件将原子减法编译为取负后执行锁定加法，直接编码的 `LOCK SUB` 尚无单独的 Win64 原生对照。成品和多线程争用均待统一工程验收。主仓数据见 `tmp/regionvm/win64-call-development-02/atomic-fixture/result.json`、`atomic-fixture/strict.json` 和 `atomic-metrics.json`。
 

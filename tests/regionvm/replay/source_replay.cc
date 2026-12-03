@@ -453,6 +453,20 @@ void PrintReplayValues(const std::vector<SourceRuntimeBits> &values)
 	std::cout << ']';
 }
 
+void PrintReplayBorrowWindows(const std::vector<SourceCallWindow> &windows)
+{
+	if (windows.empty())
+		return;
+	const char *separator = "";
+	std::cout << ",\"borrowed_windows\":[";
+	for (const auto &window : windows) {
+		std::cout << separator << "{\"argument\":" << window.argument << ",\"address\":\"0x" << std::hex << window.address
+			<< "\",\"bytes\":" << std::dec << window.bytes << '}';
+		separator = ",";
+	}
+	std::cout << ']';
+}
+
 void PrintCallbackReplayEffects(const std::vector<SourceTraceEffect> &effects)
 {
 	const char *separator = "";
@@ -470,12 +484,14 @@ void PrintCallbackReplayEffects(const std::vector<SourceTraceEffect> &effects)
 		PrintReplayValues(effect.arguments);
 		std::cout << ",\"results\":";
 		PrintReplayValues(effect.results);
+		PrintReplayBorrowWindows(effect.borrowed_windows);
 		const auto &callback = effect.callback;
 		if (callback.wrapper && callback.body) {
 			std::cout << ",\"callback\":{\"entry_rva\":" << callback.entry_rva
 				<< ",\"wrapper_call_rva\":" << callback.callee_call_rva
 				<< ",\"wrapper_continuation_rva\":" << callback.callee_continuation_rva << ",\"arguments\":";
 			PrintReplayValues(callback.arguments);
+			PrintReplayBorrowWindows(callback.borrowed_windows);
 			std::cout << ",\"result\":";
 			if (callback.body->status == SourceExecutionStatus::Returned)
 				PrintReplayValue(callback.result);
