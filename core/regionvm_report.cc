@@ -815,7 +815,12 @@ void AppendCallFrame(std::string &json, const Win64CallFrame &frame)
 			",\"object_offset_from_entry_rsp\":" + (stack ? std::to_string(argument.source_stack_offset) : "null") +
 			",\"object_offset_from_call_rsp\":" + (stack ? std::to_string(argument.source_stack_offset - frame.stack_offset) : "null") +
 			",\"object_extent\":" + (stack ? std::to_string(argument.source_stack_extent) : "null") +
-			",\"callback_entry_rva\":" + (argument.origin == Win64ValueOrigin::PublicCodeAddress ? std::to_string(argument.callback_entry_rva) : "null") + "}";
+			",\"callback_entry_rva\":" + (argument.origin == Win64ValueOrigin::PublicCodeAddress ? std::to_string(argument.callback_entry_rva) : "null");
+		if (argument.integer_duplicate_proved) {
+			text += ",\"integer_duplicate_proved\":true,\"integer_duplicate_definition_rva\":" +
+				(argument.integer_duplicate_definition_rva ? std::to_string(argument.integer_duplicate_definition_rva) : "null");
+		}
+		text += '}';
 	});
 	json += ",\"original_stack_aliases\":[";
 	const char *separator = "";

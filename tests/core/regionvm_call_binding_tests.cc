@@ -549,6 +549,112 @@ TEST(RegionVMCallBindingTest, ProvesFixedScalarXmmWritesAndRejectsUnprovedShapes
 	EXPECT_EQ("unproved-varargs-float-duplicate", fixture.error.reason);
 }
 
+TEST(RegionVMCallBindingTest, RequiresLiveVariadicXmmCopyOnEveryPath)
+{
+	FrameFixture fixture;
+	fixture.source.instructions.clear();
+	fixture.source.edges.clear();
+	fixture.ownership.instructions.clear();
+	fixture.ownership.edges.clear();
+	const SourceOperand none;
+	SourceOperand xmm;
+	xmm.native_kind = otXMMRegistr;
+	xmm.width = 128;
+	xmm.reg = 1;
+	SourceOperand data;
+	data.native_kind = otMemory | otValue;
+	data.width = 64;
+	data.address_width = 64;
+	data.value = 0x180002010;
+	data.has_absolute_address = true;
+	const SourceOperand rdx = Register(regEDX, 64);
+	fixture.Original(0x1100, {0x48, 0x83, 0xec, 0x28}, cmSub, Register(regESP, 64), Immediate(0x28));
+	fixture.Original(0x1104, {0xb9, 0x0c, 0, 0, 0}, cmMov, Register(regECX, 32), Immediate(12));
+	fixture.Original(0x1109, {0xf2, 0x0f, 0x10, 0x0d, 0xff, 0x0e, 0, 0}, cmMovsd, xmm, data);
+	fixture.Original(0x1111, {0x74, 0x0d}, cmJmpWithFlag, none, none);
+	fixture.Original(0x1113, {0x66, 0x48, 0x0f, 0x7e, 0xca}, cmMovd, rdx, xmm);
+	fixture.Original(0x1118, {0xeb, 0x1c}, cmJmp, none, none);
+	fixture.Original(0x1120, {0x66, 0x48, 0x0f, 0x7e, 0xca}, cmMovd, rdx, xmm);
+	fixture.Original(0x1125, {0x90}, cmNop, none, none);
+	fixture.Original(0x1136, {0xff, 0x15, 0xc4, 0x1e, 0, 0}, cmCall, none, none);
+	fixture.Original(0x113c, {0xc3}, cmRet, none, none);
+	fixture.Control(0x1100, 0x1104, SourceEdgeKind::Fallthrough, RegionEdgeKind::PrivateControl);
+	fixture.Control(0x1104, 0x1109, SourceEdgeKind::Fallthrough, RegionEdgeKind::PrivateControl);
+	fixture.Control(0x1109, 0x1111, SourceEdgeKind::Fallthrough, RegionEdgeKind::PrivateControl);
+	fixture.Control(0x1111, 0x1113, SourceEdgeKind::BranchNotTaken, RegionEdgeKind::PrivateControl);
+	fixture.Control(0x1111, 0x1120, SourceEdgeKind::BranchTaken, RegionEdgeKind::PrivateControl);
+	fixture.Control(0x1113, 0x1118, SourceEdgeKind::Fallthrough, RegionEdgeKind::PrivateControl);
+	fixture.Control(0x1118, 0x1136, SourceEdgeKind::DirectJump, RegionEdgeKind::PrivateControl);
+	fixture.Control(0x1120, 0x1125, SourceEdgeKind::Fallthrough, RegionEdgeKind::PrivateControl);
+	fixture.Control(0x1125, 0x1136, SourceEdgeKind::Fallthrough, RegionEdgeKind::PrivateControl);
+	fixture.Control(0x1136, 0x3000, SourceEdgeKind::ImportCall, RegionEdgeKind::ExternalCall);
+	fixture.Control(0x1136, 0x113c, SourceEdgeKind::CallContinuation, RegionEdgeKind::PrivateControl);
+	auto &call = fixture.project.interfaces.calls.front();
+	call.signature.var_args = true;
+	call.signature.fixed_count = 1;
+	call.signature.arguments = {Argument(InterfaceType::I32)};
+	CallSite site;
+	site.rva = 0x1136;
+	site.descriptor = call.id;
+	site.arguments = {Argument(InterfaceType::I32), Argument(InterfaceType::F64)};
+	fixture.project.regions.front().call_sites.push_back(std::move(site));
+
+	ASSERT_TRUE(fixture.Prove()) << fixture.error.reason << ' ' << fixture.error.detail;
+	ASSERT_EQ(1u, fixture.frames.size());
+	ASSERT_EQ((std::vector<uint32_t>{0x1136}), fixture.frames.front().merge_rvas);
+	ASSERT_EQ(2u, fixture.frames.front().arguments.size());
+	EXPECT_TRUE(fixture.frames.front().arguments[1].integer_duplicate_proved);
+	EXPECT_EQ(0u, fixture.frames.front().arguments[1].integer_duplicate_definition_rva);
+
+	// Reloading even the same memory address does not preserve a live copy.
+	fixture.Original(0x1125, {0xf2, 0x0f, 0x10, 0x0d, 0xe3, 0x0e, 0, 0}, cmMovsd, xmm, data);
+	EXPECT_FALSE(fixture.Prove());
+	EXPECT_EQ("unproved-varargs-float-duplicate", fixture.error.reason);
+
+	// An independent 64-bit write cannot take the place of the earlier copy.
+	fixture.Original(0x1125, {0x48, 0xba, 0, 0, 0, 0, 0, 0, 4, 0x40}, cmMov, rdx, Immediate(0x4004000000000000));
+	EXPECT_FALSE(fixture.Prove());
+	EXPECT_EQ("unproved-varargs-float-duplicate", fixture.error.reason);
+}
+
+TEST(RegionVMCallBindingTest, RejectsUnknownXmmWidthThroughStackAndIntegerCopies)
+{
+	FrameFixture fixture;
+	SourceOperand xmm;
+	xmm.native_kind = otXMMRegistr;
+	xmm.width = 128;
+	xmm.reg = 1;
+	SourceOperand stack = StackAddress(0);
+	stack.width = 64;
+	const SourceOperand rdx = Register(regEDX, 64);
+	fixture.Original(0x1104, {0xf2, 0x0f, 0x11, 0x0c, 0x24}, cmMovsd, stack, xmm);
+	fixture.Original(0x1109, {0xf2, 0x0f, 0x10, 0x0c, 0x24}, cmMovsd, xmm, stack);
+	fixture.Original(0x110e, {0x66, 0x48, 0x0f, 0x7e, 0xca}, cmMovd, rdx, xmm);
+	auto &call = fixture.project.interfaces.calls.front();
+	call.signature.var_args = true;
+	call.signature.fixed_count = 1;
+	call.signature.arguments = {Argument(InterfaceType::I32)};
+	CallSite site;
+	site.rva = 0x1114;
+	site.descriptor = call.id;
+	site.arguments = {Argument(InterfaceType::I32), Argument(InterfaceType::F64)};
+	fixture.project.regions.front().call_sites.push_back(std::move(site));
+
+	EXPECT_FALSE(fixture.Prove());
+	EXPECT_EQ("unproved-call-argument-width", fixture.error.reason);
+
+	const SourceOperand rax = Register(regEAX, 64);
+	fixture.Original(0x1104, {0x66, 0x48, 0x0f, 0x7e, 0xc8}, cmMovd, rax, xmm);
+	fixture.Original(0x1109, {0x48, 0x89, 0xc2}, cmMov, rdx, rax);
+	fixture.Original(0x110e, {0x90}, cmNop, SourceOperand(), SourceOperand());
+	call.signature.var_args = false;
+	call.signature.fixed_count = 0;
+	call.signature.arguments = {Argument(InterfaceType::I32), Argument(InterfaceType::I64)};
+	fixture.project.regions.front().call_sites.clear();
+	EXPECT_FALSE(fixture.Prove());
+	EXPECT_EQ("unproved-call-argument-width", fixture.error.reason);
+}
+
 TEST(RegionVMCallBindingTest, MergesOriginalBranchesWithNullableCallerAddress)
 {
 	JoinedFrameFixture fixture;

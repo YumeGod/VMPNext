@@ -35,6 +35,7 @@ struct Value {
 	uint8_t incoming_register = no_register;
 	bool may_be_null = false;
 	bool local_dependency = false;
+	bool xmm_width_unproved = false;
 	bool bounded_offset = false;
 	uint64_t offset_limit = 0;
 };
@@ -57,6 +58,7 @@ bool SameValue(const Value &left, const Value &right)
 	return left.origin == right.origin && left.stack_offset == right.stack_offset && left.code_rva == right.code_rva &&
 		left.definition_rva == right.definition_rva && left.width == right.width && left.incoming_register == right.incoming_register &&
 		left.may_be_null == right.may_be_null && left.local_dependency == right.local_dependency &&
+		left.xmm_width_unproved == right.xmm_width_unproved &&
 		left.bounded_offset == right.bounded_offset && left.offset_limit == right.offset_limit;
 }
 
@@ -66,6 +68,7 @@ Value MergeValue(const Value &left, const Value &right)
 		return left;
 	Value result;
 	result.local_dependency = left.local_dependency || right.local_dependency;
+	result.xmm_width_unproved = left.xmm_width_unproved || right.xmm_width_unproved;
 	if (left.width != right.width)
 		return result;
 	result.width = left.width;
@@ -121,6 +124,7 @@ public:
 	explicit FrameState(uint16_t caller_objects = 0);
 	bool Observe(const SourceInstruction &instruction, const std::map<uint32_t, uint32_t> &code_addresses, bool leaf = false);
 	Value Argument(const Win64Argument &where) const;
+	const Value *IntegerDuplicate(const Win64Argument &where) const;
 	bool Merge(const FrameState &incoming, bool &changed);
 	void ApplyCall(uint32_t outgoing_bytes, bool frame_escaped);
 	ObservedStackUse StackObservation(const SourceInstruction &instruction, bool memory_access) const;
@@ -133,7 +137,10 @@ private:
 	bool CallerMemory(const SourceOperand &operand) const;
 	Value Read(const SourceOperand &operand) const;
 	bool Move(const SourceInstruction &instruction, bool leaf);
-	bool MoveScalarXmm(const SourceInstruction &instruction);
+	bool MoveScalarXmm(const SourceInstruction &instruction, bool leaf);
+	bool MoveXmmQwordToGpr(const SourceInstruction &instruction);
+	void SetRegister(uint8_t reg, const Value &value, uint8_t xmm_copies = 0);
+	void SetXmm(uint8_t reg, const Value &value, uint8_t copied_from = no_register);
 	bool MoveStack(int64_t offset);
 	bool Scalar(const SourceInstruction &instruction);
 	void Store(int64_t stack_offset, const Value &value);
@@ -144,6 +151,8 @@ private:
 	bool incoming_stack_modified_ = false;
 	std::array<Value, 16> registers_{};
 	std::array<Value, 6> volatile_xmm_{};
+	// Each GPR records which current XMM low qwords are proved to be its copies.
+	std::array<uint8_t, 16> xmm_copies_{};
 	std::map<int64_t, Value> stack_slots_;
 };
 
@@ -153,6 +162,21 @@ FrameState::FrameState(uint16_t caller_objects) : caller_objects_(caller_objects
 		registers_[index].origin = Win64ValueOrigin::IncomingRegister;
 		registers_[index].incoming_register = static_cast<uint8_t>(index);
 	}
+}
+
+void FrameState::SetRegister(uint8_t reg, const Value &value, uint8_t xmm_copies)
+{
+	registers_[reg] = value;
+	xmm_copies_[reg] = xmm_copies;
+}
+
+void FrameState::SetXmm(uint8_t reg, const Value &value, uint8_t copied_from)
+{
+	const uint8_t bit = uint8_t(1) << reg;
+	const uint8_t original = copied_from == no_register ? 0 : uint8_t(1) << copied_from;
+	for (auto &copies : xmm_copies_)
+		copies = (copies & original) ? copies | bit : copies & ~bit;
+	volatile_xmm_[reg] = value;
 }
 
 bool FrameState::StackAddress(const SourceOperand &operand, int64_t &offset) const
@@ -212,6 +236,7 @@ Value FrameState::Read(const SourceOperand &operand) const
 	if (operand.native_kind == otHiPartRegistr && operand.reg < registers_.size()) {
 		Value fragment;
 		fragment.local_dependency = registers_[operand.reg].local_dependency;
+		fragment.xmm_width_unproved = registers_[operand.reg].xmm_width_unproved;
 		return fragment;
 	}
 	if (operand.native_kind == otValue && !operand.has_relocation) {
@@ -289,17 +314,19 @@ bool FrameState::Scalar(const SourceInstruction &instruction)
 	value.definition_rva = instruction.rva;
 	value.width = static_cast<uint8_t>(destination.width);
 	value.local_dependency = prior.local_dependency || input.local_dependency;
+	value.xmm_width_unproved = prior.xmm_width_unproved || input.xmm_width_unproved;
 	const bool clears = destination.width >= 32 && instruction.opcode == cmXor &&
 		source.native_kind == otRegistr && source.reg == destination.reg;
 	if (clears) {
 		value.origin = Win64ValueOrigin::NullAddress;
 		value.local_dependency = false;
+		value.xmm_width_unproved = false;
 		value.bounded_offset = true;
 	} else if (destination.width == 32 && !value.local_dependency) {
 		value.bounded_offset = true;
 		value.offset_limit = UINT32_MAX;
 	}
-	registers_[destination.reg] = value;
+	SetRegister(destination.reg, value);
 	return true;
 }
 
@@ -313,11 +340,14 @@ bool FrameState::Move(const SourceInstruction &instruction, bool leaf)
 	const bool pointer_value = value.origin != Win64ValueOrigin::RegisterValue && value.origin != Win64ValueOrigin::NullAddress;
 	if (pointer_value && (destination.width != 64 || source.width != 64)) {
 		const bool local = value.local_dependency;
+		const bool xmm_width_unproved = value.xmm_width_unproved;
 		value = {};
 		value.local_dependency = local;
+		value.xmm_width_unproved = xmm_width_unproved;
 	}
 	if (destination.width < 32 && destination.native_kind == otRegistr && destination.reg < registers_.size()) {
 		value.local_dependency = value.local_dependency || registers_[destination.reg].local_dependency;
+		value.xmm_width_unproved = value.xmm_width_unproved || registers_[destination.reg].xmm_width_unproved;
 		value.origin = Win64ValueOrigin::RegisterValue;
 		value.bounded_offset = false;
 		value.offset_limit = 0;
@@ -335,7 +365,9 @@ bool FrameState::Move(const SourceInstruction &instruction, bool leaf)
 	if (destination.native_kind == otRegistr && destination.reg < registers_.size()) {
 		if (destination.reg == regESP)
 			return value.origin == Win64ValueOrigin::SourceStackAddress && MoveStack(value.stack_offset);
-		registers_[destination.reg] = value;
+		const bool full_register_copy = instruction.opcode == cmMov && destination.width == 64 &&
+			source.native_kind == otRegistr && source.width == 64 && source.reg < registers_.size();
+		SetRegister(destination.reg, value, full_register_copy ? xmm_copies_[source.reg] : 0);
 		return true;
 	}
 	int64_t offset = 0;
@@ -352,26 +384,67 @@ bool FrameState::Move(const SourceInstruction &instruction, bool leaf)
 	return true;
 }
 
-bool FrameState::MoveScalarXmm(const SourceInstruction &instruction)
+bool FrameState::MoveScalarXmm(const SourceInstruction &instruction, bool leaf)
 {
 	const SourceOperand &destination = instruction.operands[0];
 	const SourceOperand &source = instruction.operands[1];
-	if (destination.native_kind != otXMMRegistr || destination.reg >= volatile_xmm_.size())
+	if (instruction.options & roVexPrefix)
 		return false;
 	const uint8_t width = instruction.opcode == cmMovss ? 32 : 64;
-	Value value;
-	if (source.native_kind == otXMMRegistr) {
-		if (source.reg < volatile_xmm_.size() && volatile_xmm_[source.reg].width == width)
-			value.width = width;
-	} else {
-		if (source.native_kind != (otMemory | otValue) || !source.has_absolute_address ||
-			source.has_relocation || source.address_width != 64 || source.width != width)
+	int64_t stack_offset = 0;
+	if (destination.native_kind & otMemory) {
+		if (destination.width != width || source.native_kind != otXMMRegistr || source.reg >= volatile_xmm_.size() ||
+			!StackAddress(destination, stack_offset) || stack_offset < stack_ ||
+			Overlaps(stack_offset, width / 8, 0, 8) || (leaf && stack_offset + width / 8 > 40))
 			return false;
+		Value value = volatile_xmm_[source.reg];
+		// A store establishes the byte range, but cannot prove the source width.
+		value.xmm_width_unproved |= value.width != width;
 		value.width = width;
+		value.definition_rva = instruction.rva;
+		Store(stack_offset, value);
+		return true;
+	}
+	if (destination.native_kind != otXMMRegistr || destination.reg >= volatile_xmm_.size())
+		return false;
+	Value value;
+	uint8_t copied_from = no_register;
+	if (source.native_kind == otXMMRegistr) {
+		if (source.reg < volatile_xmm_.size()) {
+			if (volatile_xmm_[source.reg].width == width)
+				value = volatile_xmm_[source.reg];
+			if (width == 64)
+				copied_from = source.reg;
+		}
+	} else {
+		if (source.width != width)
+			return false;
+		if (StackAddress(source, stack_offset)) {
+			value = Read(source);
+		} else {
+			if (source.native_kind != (otMemory | otValue) || !source.has_absolute_address ||
+				source.has_relocation || source.address_width != 64)
+				return false;
+			value.width = width;
+		}
 	}
 	if (value.width)
 		value.definition_rva = instruction.rva;
-	volatile_xmm_[destination.reg] = value;
+	SetXmm(destination.reg, value, copied_from);
+	return true;
+}
+
+bool FrameState::MoveXmmQwordToGpr(const SourceInstruction &instruction)
+{
+	const auto &destination = instruction.operands[0];
+	const auto &source = instruction.operands[1];
+	if (!IsLowXmmQwordToGpr(instruction) || source.reg >= volatile_xmm_.size() || destination.reg == regESP)
+		return false;
+	Value value = volatile_xmm_[source.reg];
+	value.xmm_width_unproved |= value.width != 64;
+	value.width = 64;
+	value.definition_rva = instruction.rva;
+	SetRegister(destination.reg, value, value.xmm_width_unproved ? 0 : uint8_t(1) << source.reg);
 	return true;
 }
 
@@ -389,7 +462,9 @@ bool FrameState::Observe(const SourceInstruction &instruction, const std::map<ui
 		return Move(instruction, leaf);
 	case cmMovss:
 	case cmMovsd:
-		return MoveScalarXmm(instruction);
+		return MoveScalarXmm(instruction, leaf);
+	case cmMovd:
+		return MoveXmmQwordToGpr(instruction);
 	case cmAdd:
 	case cmSub: {
 		int64_t displacement = 0;
@@ -406,6 +481,7 @@ bool FrameState::Observe(const SourceInstruction &instruction, const std::map<ui
 				target.stack_offset + displacement >= -maximum_frame && target.stack_offset + displacement <= maximum_frame) {
 				target.stack_offset += displacement;
 				target.definition_rva = instruction.rva;
+				xmm_copies_[destination.reg] = 0;
 				return true;
 			}
 		}
@@ -417,6 +493,7 @@ bool FrameState::Observe(const SourceInstruction &instruction, const std::map<ui
 				target.origin = Win64ValueOrigin::CallerAddress;
 				target.definition_rva = instruction.rva;
 				target.width = 64;
+				xmm_copies_[destination.reg] = 0;
 				return true;
 			}
 		}
@@ -479,7 +556,7 @@ bool FrameState::Observe(const SourceInstruction &instruction, const std::map<ui
 		}
 		if (destination.reg == regESP)
 			return value.origin == Win64ValueOrigin::SourceStackAddress && MoveStack(value.stack_offset);
-		registers_[destination.reg] = value;
+		SetRegister(destination.reg, value);
 		return true;
 	}
 	case cmPush: {
@@ -507,7 +584,7 @@ bool FrameState::Observe(const SourceInstruction &instruction, const std::map<ui
 			value.local_dependency = local_value_lost_;
 		value.width = 64;
 		value.definition_rva = instruction.rva;
-		registers_[destination.reg] = value;
+		SetRegister(destination.reg, value);
 		return MoveStack(stack_ + 8);
 	}
 	case cmCmp:
@@ -538,6 +615,13 @@ Value FrameState::Argument(const Win64Argument &where) const
 	return unknown;
 }
 
+const Value *FrameState::IntegerDuplicate(const Win64Argument &where) const
+{
+	const uint8_t reg = argument_registers.at(where.register_index);
+	const uint8_t xmm = uint8_t(1) << where.register_index;
+	return where.width == 64 && registers_[reg].width == 64 && (xmm_copies_[reg] & xmm) ? &registers_[reg] : nullptr;
+}
+
 bool FrameState::Merge(const FrameState &incoming, bool &changed)
 {
 	if (stack_ != incoming.stack_)
@@ -549,7 +633,9 @@ bool FrameState::Merge(const FrameState &incoming, bool &changed)
 	for (size_t i = 0; i < registers_.size(); ++i) {
 		const Value combined = MergeValue(registers_[i], incoming.registers_[i]);
 		changed |= !SameValue(registers_[i], combined);
-		registers_[i] = combined;
+		const uint8_t copies_on_all_paths = xmm_copies_[i] & incoming.xmm_copies_[i];
+		changed |= copies_on_all_paths != xmm_copies_[i];
+		SetRegister(static_cast<uint8_t>(i), combined, copies_on_all_paths);
 	}
 	for (size_t i = 0; i < volatile_xmm_.size(); ++i) {
 		const Value combined = MergeValue(volatile_xmm_[i], incoming.volatile_xmm_[i]);
@@ -586,6 +672,7 @@ void FrameState::ApplyCall(uint32_t outgoing_bytes, bool frame_escaped)
 		registers_[reg].local_dependency = frame_escaped;
 	}
 	volatile_xmm_ = {};
+	xmm_copies_ = {};
 	if (frame_escaped) {
 		stack_slots_.clear();
 		local_value_lost_ = true;
@@ -650,7 +737,11 @@ bool FrameState::ForgetUnprovedChanges(const SourceBlock &block, bool writes_mem
 		return false;
 	for (size_t index = 0; index < registers_.size(); ++index) {
 		if (block.input.registers[index] != block.output.registers[index])
-			registers_[index] = {};
+			SetRegister(static_cast<uint8_t>(index), {});
+	}
+	for (size_t index = 0; index < volatile_xmm_.size(); ++index) {
+		if (block.input.xmm[index].low != block.output.xmm[index].low)
+			SetXmm(static_cast<uint8_t>(index), {});
 	}
 	if (writes_memory)
 		stack_slots_.clear();
@@ -909,10 +1000,15 @@ bool CheckFrameArgument(const CallDescriptor &call, const BoundCallTarget &targe
 	const Value actual = frame.Argument(slot);
 	const bool passed_through = !actual.width && actual.origin == Win64ValueOrigin::IncomingRegister &&
 		slot.location == Win64ArgumentLocation::IntegerRegister;
-	if (!passed_through && (slot.width != actual.width || !actual.width))
+	if (actual.xmm_width_unproved || (!passed_through && (slot.width != actual.width || !actual.width)))
 		return Fail(error, call.location, "unproved-call-argument-width", "The declared argument width disagrees with a uniquely proved original write", selector);
-	if (slot.duplicate_to_integer_register)
-		return Fail(error, call.location, "unproved-varargs-float-duplicate", "The original floating argument has no proved identical Win64 integer-register copy", selector);
+	if (slot.duplicate_to_integer_register) {
+		const auto *duplicate = frame.IntegerDuplicate(slot);
+		if (!duplicate)
+			return Fail(error, call.location, "unproved-varargs-float-duplicate", "The original floating argument has no proved identical Win64 integer-register copy", selector);
+		witness.integer_duplicate_proved = true;
+		witness.integer_duplicate_definition_rva = duplicate->definition_rva;
+	}
 	witness.origin = actual.origin;
 	witness.definition_rva = actual.definition_rva;
 	witness.machine_write_width = actual.width;

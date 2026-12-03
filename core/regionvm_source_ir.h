@@ -186,6 +186,8 @@ struct SourceRegionIR {
 
 enum class SourceLiftMode { Integer, ScalarXmm };
 
+bool IsLowXmmQwordToGpr(const SourceInstruction &instruction);
+
 // Opt in only for consumers that can inspect XMM state or reject it before
 // passing the source IR to an integer-only backend.
 bool LiftSourceRegions(const SourceAnalysis &source, const RegionOwnershipPlan &ownership,

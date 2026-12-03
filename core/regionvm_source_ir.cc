@@ -443,6 +443,16 @@ bool EvaluateSourceValue(const SourceValue &node, const std::vector<SourceRuntim
 	}
 }
 
+bool IsLowXmmQwordToGpr(const SourceInstruction &instruction)
+{
+	const auto &destination = instruction.operands[0];
+	const auto &source = instruction.operands[1];
+	// The decoder represents legacy 66 REX.W 0F 7E /r as cmMovd.
+	return instruction.opcode == cmMovd && !(instruction.options & roVexPrefix) &&
+		destination.native_kind == otRegistr && destination.reg < 16 && destination.width == 64 &&
+		source.native_kind == otXMMRegistr && source.reg < 16;
+}
+
 namespace {
 
 constexpr size_t arithmetic_flag_count = static_cast<size_t>(SourceFlag::Direction);
@@ -847,7 +857,8 @@ void LiftBuilder::BeginBlocks()
 			block.origin.unwind_rva = std::prev(range)->unwind_rva;
 		blocks_.emplace(owned.first, block.id);
 		const auto &instruction = source_.instructions.at(owned.first);
-		if (mode_ == SourceLiftMode::ScalarXmm && (instruction.opcode == cmMovss || instruction.opcode == cmMovsd))
+		if (mode_ == SourceLiftMode::ScalarXmm &&
+			(instruction.opcode == cmMovss || instruction.opcode == cmMovsd || IsLowXmmQwordToGpr(instruction)))
 			region_.tracks_xmm = true;
 		const bool repeat = IsRepeatedMove(instruction);
 		region_.blocks.push_back(std::move(block));
@@ -1347,6 +1358,10 @@ void LiftBuilder::LiftInstruction()
 	case cmMovss:
 	case cmMovsd:
 		ScalarXmmMove(opcode == cmMovss ? 32 : 64);
+		return;
+	case cmMovd:
+		RequireLift(region_.tracks_xmm && IsLowXmmQwordToGpr(*instruction_), "Unsupported XMM to integer register transfer");
+		WriteRegister(RegisterOperand(a), state_.xmm[b.reg].low);
 		return;
 	case cmMov:
 	case cmMovzx:

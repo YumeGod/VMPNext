@@ -295,6 +295,8 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 ## 源语义与外部调用
 
+Win64 浮点变参的调用方分析已接入普通 Debug 控制台。两个实际 C 调用分别在 RVA `0x1016` 和 `0x106d` 同时用 XMM1 和 RDX 传递一个 `double`。第二个调用的值经条件分支和局部栈槽传递。两处报告均定位了实际复制指令。在分支中重新加载 XMM 或单独重写 RDX 会丢失副本证明，未知宽度原样经过栈槽或通用寄存器也不能建立证明。这次无签名输入停在签名检查，有变参 PDB 的输入仍因暂未解析省略号而拒绝发布。原程序三个返回值为 74、74、0。主仓构建使用 `build.bat -Target Console -Configuration Debug`，两项副本用例及固定参数回归均通过。记录见 `tmp/regionvm/win64-scalar-source-dev-01/varargs-caller-main-01/result.json` 与 `mirror-focused.xml`。
+
 Windows x64 Debug 前端可以读取 `MOVSS`、`MOVSD` 标量移动，并记录 XMM 寄存器的低、高 64 位及各自的定义位。普通 C 程序调用 `ConsumeScalars(1.25f, 12, 2.5)` 后加一，原生返回 74。注册 CLI 对照被调 DLL 的 PDB 核实了原始调用和参数来源。源参考从 XMM0、EDX、XMM2 取到实际参数位，参考环境显式给出应答 73，调用方执行至返回也得到 74。对易失和非易失 XMM 已分别核对调用后两半的值和定义位。缺一个需传出的有效位时，参考执行在外调之前停止。`float`、`double` 返回落在 XMM0 的定宽低位，另有定向单元检查。
 
 同一前端的 32/64 位加载、寄存器间移动、存储及访存故障均已核对。缺少签名、宽度错误、没有写入所选寄存器及缺少变参副本，分别在对应检查处被拒绝。通过签名和源结构检查的工程随后以 `unsupported-backend-xmm-state` 拒绝生成并保留旧文件。编译记录、原始报告、源参考回放 `reviewed-reference/result.log` 和 `reference-focused.xml` 位于 `tmp/regionvm/win64-scalar-source-dev-01/`。

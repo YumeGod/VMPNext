@@ -21,6 +21,8 @@ struct Win64ArgumentWitness {
 	int64_t incoming_stack_offset = 0;
 	uint8_t incoming_register = uint8_t(-1);
 	bool may_be_null = false;
+	bool integer_duplicate_proved = false;
+	uint32_t integer_duplicate_definition_rva = 0;
 };
 
 struct Win64CallFrame {
