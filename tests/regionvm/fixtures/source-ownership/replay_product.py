@@ -1,5 +1,7 @@
 """Capture ordinary Debug x64 RegionVM runs without storing license banner text."""
 
+import ctypes
+from ctypes import wintypes
 import hashlib
 import json
 import os
@@ -9,6 +11,42 @@ from time import perf_counter_ns
 import xml.etree.ElementTree as ET
 
 from check_frontend import registration_status
+
+
+class _ProcessMemoryCounters(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("page_fault_count", wintypes.DWORD),
+        ("peak_working_set_size", ctypes.c_size_t),
+        ("working_set_size", ctypes.c_size_t),
+        ("peak_paged_pool_usage", ctypes.c_size_t),
+        ("paged_pool_usage", ctypes.c_size_t),
+        ("peak_nonpaged_pool_usage", ctypes.c_size_t),
+        ("nonpaged_pool_usage", ctypes.c_size_t),
+        ("pagefile_usage", ctypes.c_size_t),
+        ("peak_pagefile_usage", ctypes.c_size_t),
+    ]
+
+
+def _peak_working_set_bytes(child):
+    if os.name != "nt":
+        return None
+    # Borrow the process handle retained by Windows Popen. PID lookup after
+    # exit races with handle release, especially for fast rejected requests.
+    handle = getattr(child, "_handle", None)
+    if handle is None:
+        return None
+    try:
+        query = ctypes.WinDLL("psapi").GetProcessMemoryInfo
+    except (AttributeError, OSError):
+        return None
+    query.argtypes = (wintypes.HANDLE, ctypes.POINTER(_ProcessMemoryCounters), wintypes.DWORD)
+    query.restype = wintypes.BOOL
+    counters = _ProcessMemoryCounters()
+    counters.cb = ctypes.sizeof(counters)
+    if query(handle, ctypes.byref(counters), counters.cb):
+        return counters.peak_working_set_size or None
+    return None
 
 
 def identity(path):
@@ -29,16 +67,27 @@ def run_case(output, console, image, projects, row, project_entry=False, timeout
     actual_exit = None
     tags = []
     registered = "unknown"
-    try:
-        child = subprocess.run(argv, capture_output=True, cwd=folder, timeout=timeout)
-        actual_exit = child.returncode
-        tags = [tag.decode("ascii") for tag in re.findall(rb"\[([a-z0-9]+(?:-[a-z0-9]+)+)\]", child.stdout + child.stderr)]
-        registered = registration_status(child.stdout)
-    except subprocess.TimeoutExpired:
-        pass
+    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=folder) as child:
+        try:
+            stdout, stderr = child.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            if os.name == "nt":
+                child.communicate()
+            else:
+                child.wait()
+        except BaseException:
+            child.kill()
+            raise
+        else:
+            actual_exit = child.returncode
+            tags = [tag.decode("ascii") for tag in re.findall(rb"\[([a-z0-9]+(?:-[a-z0-9]+)+)\]", stdout + stderr)]
+            registered = registration_status(stdout)
+        peak_working_set_bytes = _peak_working_set_bytes(child)
     wall_ms = (perf_counter_ns() - start) / 1e6
     after = {"artifact": identity(existing), "mtime_ns": existing.stat().st_mtime_ns} if existing.is_file() else None
-    result = {**row, "inputs": inputs, "argv": argv, "wall_ms": wall_ms, "exit_code": actual_exit, "registration": registered,
+    result = {**row, "inputs": inputs, "argv": argv, "wall_ms": wall_ms, "peak_working_set_bytes": peak_working_set_bytes,
+              "exit_code": actual_exit, "registration": registered,
               "observation_timeout_seconds": timeout, "observation_timed_out": actual_exit is None,
               "diagnostic_tags": tags, "old_output_unchanged": before == after, "output_before": before, "output_after": after}
     evidence = list((folder / "reports").glob("*/evidence.json"))

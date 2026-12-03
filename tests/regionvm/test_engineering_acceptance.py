@@ -1,13 +1,16 @@
 """Regression tests for engineering evidence decisions that do not require MSBuild."""
 
 import argparse
+import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from engineering_evidence import STANDARD_TEST_SCHEMA, TEST_SDK, artifact, sha256, verified_artifact, write_json
 from engineering_product import mechanism_coverage, registered_business_case, request_coverage
+from replay_product import run_case
 from run import TARGETS, product_console, run_id, standard_checks, status, suite_records, verify_targets
 
 
@@ -16,6 +19,35 @@ class EngineeringEvidenceTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+
+    def test_cli_peak_measurement_preserves_exits_and_timeouts(self):
+        image = self.root / "ordinary.py"
+        image.with_suffix(".map").write_text("ordinary fixture", encoding="ascii")
+        (self.root / "project.vmp").write_text("ordinary fixture", encoding="ascii")
+        row = {"name": "fast", "project": "project.vmp"}
+        console = Path(sys.executable)
+        image.write_text("print('[fixture-rejection]')\nraise SystemExit(7)\n", encoding="ascii")
+        request = run_case(self.root, console, image, self.root, row)
+        self.assertEqual(request["exit_code"], 7)
+        self.assertFalse(request["observation_timed_out"])
+        self.assertEqual(request["diagnostic_tags"], ["fixture-rejection"])
+        self.assertTrue(request["old_output_unchanged"])
+        if os.name == "nt":
+            self.assertGreater(request["peak_working_set_bytes"], 0)
+        else:
+            self.assertIsNone(request["peak_working_set_bytes"])
+        with patch("replay_product._peak_working_set_bytes", return_value=None):
+            unavailable = run_case(self.root, console, image, self.root, {**row, "name": "unavailable"})
+        self.assertIsNone(unavailable["peak_working_set_bytes"])
+        self.assertEqual(unavailable["exit_code"], request["exit_code"])
+        self.assertEqual(unavailable["diagnostic_tags"], request["diagnostic_tags"])
+        image.write_text("import time\ntime.sleep(10)\n", encoding="ascii")
+        timeout = run_case(self.root, console, image, self.root, {**row, "name": "timeout"}, timeout=0.5)
+        self.assertTrue(timeout["observation_timed_out"])
+        self.assertIsNone(timeout["exit_code"])
+        self.assertEqual(timeout["diagnostic_tags"], [])
+        self.assertIn("peak_working_set_bytes", timeout)
+        self.assertTrue(timeout["old_output_unchanged"])
 
     def test_gtest_requires_matching_executed_cases(self):
         xml = self.root / "core.xml"
