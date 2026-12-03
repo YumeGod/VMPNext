@@ -164,7 +164,7 @@
       "implementation": ["core/regionvm_call_binding.cc", "core/regionvm_abi_win64.cc", "core/regionvm_pdb_signature.cc", "core/regionvm_reviewed_contracts.cc"],
       "positive_tests": ["tests/regionvm/replay/verify_reviewed_abi.py", "tests/regionvm/replay/verify_business.py"],
       "negative_tests": ["tests/core/regionvm_call_binding_tests.cc", "tests/regionvm/fixtures/stack-borrow/contract.json", "tests/regionvm/fixtures/source-ownership/make_business_projects.py"],
-      "source_analysis_evidence": ["tmp/regionvm/source-reference-integrated-main/evidence.json", "tmp/regionvm/business-observed-main/ordinary-win64-frame.json", "tmp/regionvm/win64-scalar-source-dev-01/main-four.json", "tmp/regionvm/win64-scalar-source-dev-01/bound-pdb/summary.json", "tmp/regionvm/win64-scalar-source-dev-01/reviewed-reference/result.log"],
+      "source_analysis_evidence": ["tmp/regionvm/source-reference-integrated-main/evidence.json", "tmp/regionvm/business-observed-main/ordinary-win64-frame.json", "tmp/regionvm/win64-scalar-source-dev-01/main-four.json", "tmp/regionvm/win64-scalar-source-dev-01/bound-pdb/summary.json", "tmp/regionvm/win64-scalar-source-dev-01/reviewed-reference/result.log", "tmp/regionvm/win64-scalar-source-dev-01/varargs-caller-main-01/result.json", "tmp/regionvm/win64-scalar-source-dev-01/simple-c-pdb-main-01/result.json"],
       "product_evidence": []
     },
     {

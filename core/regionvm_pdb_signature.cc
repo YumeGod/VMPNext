@@ -134,8 +134,8 @@ bool SymbolSession::Load(HANDLE pdb, const std::wstring &path, DWORD span, const
 	base_ = SymLoadModuleExW(session_, pdb, path.c_str(), nullptr, 0x10000000, span, nullptr, 0);
 	IMAGEHLP_MODULEW64 module{};
 	module.SizeOfStruct = sizeof(module);
-	if (!base_ || !SymGetModuleInfoW64(session_, base_, &module) || !module.TypeInfo) {
-		error = "Compiler PDB did not load type records";
+	if (!base_ || !SymGetModuleInfoW64(session_, base_, &module)) {
+		error = "Cannot read loaded compiler PDB module information";
 		return false;
 	}
 	// DbgHelp has no executable to match against when the loaded module is
@@ -295,6 +295,7 @@ bool ReadWin64PdbSignature(PEArchitecture &image, const std::string &path, const
 	if (!symbols.Load(pdb.file(), path_wide, GetImageSpan(image), identity, error)) {
 		return false;
 	}
+	// DbgHelp can resolve a function type even when the module's TypeInfo flag is clear.
 	if (!symbols.ReadSignature(entry_rva, signature, callbacks)) {
 		error = "Compiler PDB does not supply a supported Win64 signature at the actual entry RVA";
 		return false;
