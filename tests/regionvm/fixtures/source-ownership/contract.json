@@ -1,0 +1,51 @@
+{
+  "version": "m2.1-source-ownership-v1",
+  "code_exports": ["M2Alternate", "M2Entry", "M2Finite", "M2InteriorOwner", "M2OutsideJump", "M2OutsidePublic", "M2ReadTls", "M2ShareLeft", "M2ShareRight", "M2UnknownDispatch", "M2Unwind"],
+  "data_exports": ["M2RelocatedEntry"],
+  "non_exported_entries": ["M2PrivateHelper", "M2SharedTail", "M2TlsCallback", "M2Interior"],
+  "direct_edges": [
+    {"site": "M2EntryZeroBranch", "operation": "je", "target": "M2Finish", "fallthrough": "M2Loop"},
+    {"site": "M2EvenBranch", "operation": "je", "target": "M2Even"},
+    {"site": "M2OddJoin", "operation": "jmp", "target": "M2PrivateCall"},
+    {"site": "M2PrivateCall", "operation": "call", "target": "M2PrivateHelper", "continuation": "M2CallContinuation"},
+    {"site": "M2Backedge", "operation": "jne", "target": "M2Loop", "fallthrough": "M2Finish"},
+    {"site": "M2AlternateCall", "operation": "call", "target": "M2PrivateHelper"},
+    {"site": "M2ShareLeftJump", "operation": "jmp", "target": "M2SharedTail"},
+    {"site": "M2ShareRightJump", "operation": "jmp", "target": "M2SharedTail"},
+    {"site": "M2OutsideJumpSite", "operation": "jmp", "target": "M2Interior"},
+    {"site": "M2OutsidePublicCall", "operation": "call", "target": "M2Alternate"},
+    {"site": "M2FiniteOutOfRange", "operation": "ja", "target": "M2Default"}
+  ],
+  "finite_dispatch": {"index": "ecx", "normalize": "M2Finite", "upper_inclusive": 2, "bound": "M2FiniteBound", "jump": "M2FiniteJump", "table": "M2FiniteTable", "targets": ["M2CaseA", "M2CaseA", "M2CaseB"]},
+  "unknown_dispatch": {"function": "M2UnknownDispatch", "target_input": "callback", "guard": "GuardCFDispatchFunctionPointer"},
+  "unwind_entries": ["M2Entry", "M2Alternate", "M2OutsidePublic", "M2UnknownDispatch", "M2Unwind"],
+  "language_handler_entry": "M2Unwind",
+  "tls_callback": "M2TlsCallback",
+  "tls_pointer_slot": "M2TlsSlot",
+  "relocated_entry": {"slot": "M2RelocatedEntry", "target": "M2Entry"},
+  "required_cfg_targets": ["M2Entry", "M2Alternate", "M2TlsCallback"],
+  "normal_behavior": {
+    "M2Entry": [[0, 0], [1, 10], [2, 29], [3, 45], [4, 70]],
+    "M2Alternate": [[4, 20]],
+    "M2OutsidePublic": [[4, 20]],
+    "M2ShareLeft": [[3, 9]],
+    "M2ShareRight": [[3, 10]],
+    "M2InteriorOwner": [[3, 10]],
+    "M2OutsideJump": [[3, 2]],
+    "M2Finite": [[-1, 307], [0, 101], [1, 101], [2, 203], [3, 307]],
+    "M2Unwind": [[-1, 172], [4, 7]]
+  },
+  "normal_tls_stamp": 19762,
+  "normal_indirect_call": {"target": "M2Alternate", "input": 4, "result": 21},
+  "selections": [
+    {"id": "loop-private-call", "regions": {"loop": ["M2Entry", "M2Alternate", "M2PrivateHelper"]}, "expect": "analyze", "contract": "private callee and continuation kept separately, loop retained, outside call to M2Alternate is public ingress"},
+    {"id": "one-owner-shared-tail", "regions": {"shared": ["M2ShareLeft", "M2ShareRight", "M2SharedTail"]}, "expect": "analyze", "contract": "shared tail owned once with both jumping predecessors"},
+    {"id": "two-owner-shared-tail", "regions": {"left": ["M2ShareLeft"], "right": ["M2ShareRight"]}, "expect": "reject", "witnesses": ["M2ShareLeftJump", "M2ShareRightJump", "M2SharedTail"], "contract": "same native tail requires incompatible executable ownership"},
+    {"id": "outside-interior", "regions": {"interior": ["M2InteriorOwner"]}, "expect": "reject", "witnesses": ["M2OutsideJumpSite", "M2Interior"], "contract": "unapproved ingress into a decoded interior boundary"},
+    {"id": "middle-first", "map_variant": "middle", "regions": {"mid": ["M2Misaligned", "M2Entry"]}, "expect": "reject", "witnesses": ["M2Misaligned", "M2Entry"], "contract": "synthesized MAP label lies inside an original instruction"},
+    {"id": "middle-last", "map_variant": "middle", "regions": {"mid": ["M2Entry", "M2Misaligned"]}, "expect": "reject", "witnesses": ["M2Misaligned", "M2Entry"], "contract": "same mid-instruction rejection after reversing roots"},
+    {"id": "unbounded-indirect-call", "regions": {"unknown": ["M2UnknownDispatch"]}, "expect": "reject", "witnesses": ["M2UnknownDispatch"], "contract": "application callback remains an unresolved call-site target under guard metadata"},
+    {"id": "bounded-indirect-table", "regions": {"finite": ["M2Finite"]}, "expect": "analyze", "witnesses": ["M2FiniteBound", "M2FiniteJump", "M2FiniteTable"], "contract": "bounded readonly table has three slots and two distinct targets"},
+    {"id": "data-export-as-code", "regions": {"invalid": ["M2RelocatedEntry"]}, "expect": "reject", "witnesses": ["M2RelocatedEntry"], "contract": "exported data provides an address-taken witness and fails code admission"}
+  ]
+}

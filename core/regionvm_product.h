@@ -1,10 +1,12 @@
 #ifndef REGIONVM_PRODUCT_H
 #define REGIONVM_PRODUCT_H
 
+#include "regionvm_regions.h"
 #include "regionvm_selection.h"
 #include "regionvm_transaction.h"
 
 #include <functional>
+#include <memory>
 
 class Script;
 class Core;
@@ -28,6 +30,11 @@ struct BuildContext {
 
 	const SelectionPlan &selection;
 	std::vector<EffectiveMemberSelection> frozen_members;
+	IArchitecture *source_architecture = nullptr;
+	SourceImageSnapshot source_image;
+	std::shared_ptr<SourceAnalysis> source_analysis;
+	std::shared_ptr<RegionOwnershipPlan> ownership_plan;
+	bool source_analysis_complete = false;
 	ProjectError error;
 	std::function<bool(HANDLE, std::string &)> verify_staged_image;
 };

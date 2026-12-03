@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -13,6 +14,9 @@
 class AbstractStream;
 
 namespace regionvm {
+
+struct SourceAnalysis;
+struct RegionOwnershipPlan;
 
 struct ReportMember {
 	std::string region_id;
@@ -41,6 +45,9 @@ struct BuildResult {
 	std::string output_sha256;
 	std::vector<ReportMember> members;
 	std::vector<std::string> observed_hooks;
+	std::shared_ptr<const SourceAnalysis> source_analysis;
+	std::shared_ptr<const RegionOwnershipPlan> ownership_plan;
+	bool source_analysis_complete = false;
 };
 
 bool WriteBuildResult(BuildResult &result, const std::string &root, std::string &error);

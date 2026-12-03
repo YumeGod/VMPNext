@@ -9,8 +9,10 @@
     <ClCompile Include="..\tests\core\precompiled.cc" />
     <ClCompile Include="..\tests\core\core_tests.cc" />
     <ClCompile Include="..\tests\core\regionvm_config_tests.cc" />
+    <ClCompile Include="..\tests\core\regionvm_frontend_tests.cc" />
     <ClCompile Include="..\tests\core\regionvm_interfaces_tests.cc" />
     <ClCompile Include="..\tests\core\regionvm_lua_tests.cc" />
+    <ClCompile Include="..\tests\core\regionvm_regions_tests.cc" />
     <ClCompile Include="..\tests\core\regionvm_report_tests.cc" />
     <ClCompile Include="..\tests\core\regionvm_selection_tests.cc" />
     <ClCompile Include="..\tests\core\regionvm_transaction_tests.cc" />

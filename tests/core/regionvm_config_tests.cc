@@ -158,7 +158,8 @@ TEST(RegionVMConfigTest, CoreRoundTripAndSaveAs)
 	ASSERT_TRUE(core.Open(target)) << log.error;
 	EXPECT_FALSE(core.Compile());
 #ifdef _WIN32
-	EXPECT_NE(log.error.find("[backend-not-ready]"), std::string::npos);
+	EXPECT_NE(log.error.find("[unsupported-source-transfer]"), std::string::npos) << log.error;
+	EXPECT_NE(log.error.find("RVA=0x1033"), std::string::npos) << log.error;
 #else
 	EXPECT_NE(log.error.find("[unsupported-regionvm-host]"), std::string::npos);
 #endif

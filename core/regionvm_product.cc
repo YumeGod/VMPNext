@@ -79,6 +79,17 @@ bool CompileRegionVMArchitecture(IArchitecture &architecture, Script *script, Bu
 	if (!ReconcileSelections(architecture, build.selection, before, build.frozen_members, build.error))
 		return false;
 
+	if (!build.source_architecture)
+		return project_xml::Fail(build.error, SourceLocation(), "missing-source-snapshot", "The build has no original input snapshot");
+	build.source_analysis = std::make_shared<SourceAnalysis>();
+	if (!AnalyzeSourceImage(*build.source_architecture, build.source_image, build.selection,
+		build.frozen_members, *build.source_analysis, build.error))
+		return false;
+	build.source_analysis_complete = true;
+	build.ownership_plan = std::make_shared<RegionOwnershipPlan>();
+	if (!BuildRegionOwnership(*build.source_analysis, build.selection, *build.ownership_plan, build.error))
+		return false;
+
 	return project_xml::Fail(build.error, SourceLocation(), "backend-not-ready", language[lsRegionVMBackendNotReady]);
 }
 

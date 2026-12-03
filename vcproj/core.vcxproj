@@ -52,9 +52,11 @@
     </ClCompile>
     <ClCompile Include="..\core\processors.cc" />
     <ClCompile Include="..\core\regionvm_config.cc" />
+    <ClCompile Include="..\core\regionvm_frontend.cc" />
     <ClCompile Include="..\core\regionvm_interfaces.cc" />
     <ClCompile Include="..\core\regionvm_product.cc" />
     <ClCompile Include="..\core\regionvm_project_xml.cc" />
+    <ClCompile Include="..\core\regionvm_regions.cc" />
     <ClCompile Include="..\core\regionvm_report.cc" />
     <ClCompile Include="..\core\regionvm_selection.cc" />
     <ClCompile Include="..\core\regionvm_transaction.cc" />
@@ -85,9 +87,11 @@
     <ClInclude Include="..\core\precompiled.h" />
     <ClInclude Include="..\core\processors.h" />
     <ClInclude Include="..\core\regionvm_config.h" />
+    <ClInclude Include="..\core\regionvm_frontend.h" />
     <ClInclude Include="..\core\regionvm_interfaces.h" />
     <ClInclude Include="..\core\regionvm_product.h" />
     <ClInclude Include="..\core\regionvm_project_xml.h" />
+    <ClInclude Include="..\core\regionvm_regions.h" />
     <ClInclude Include="..\core\regionvm_report.h" />
     <ClInclude Include="..\core\regionvm_selection.h" />
     <ClInclude Include="..\core\regionvm_transaction.h" />

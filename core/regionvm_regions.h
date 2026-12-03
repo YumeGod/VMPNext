@@ -1,0 +1,53 @@
+#ifndef REGIONVM_REGIONS_H
+#define REGIONVM_REGIONS_H
+
+#include "regionvm_frontend.h"
+
+namespace regionvm {
+
+enum class RegionEdgeKind {
+	Outside, UnresolvedOutside, PrivateControl, PrivateCall, PublicIngress, InterRegionCall,
+	ExternalCall, ExternalJump, Return
+};
+
+struct OwnedSourceInstruction {
+	std::string region_id;
+	std::vector<uint32_t> member_rvas;
+};
+
+struct RegionControlEdge {
+	SourceControlEdge source;
+	RegionEdgeKind kind = RegionEdgeKind::Outside;
+	std::string source_region;
+	std::string target_region;
+	bool within_cycle = false;
+};
+
+struct RegionEntry {
+	std::string region_id;
+	uint32_t rva = 0;
+	std::vector<SourceRoot> sources;
+	std::vector<uint32_t> outside_predecessors;
+};
+
+struct RegionCycle {
+	std::string region_id;
+	std::vector<uint32_t> instruction_rvas;
+};
+
+struct RegionOwnershipPlan {
+	bool accepted = false;
+	std::map<uint32_t, OwnedSourceInstruction> instructions;
+	std::vector<RegionControlEdge> edges;
+	std::vector<RegionEntry> public_entries;
+	std::vector<RegionCycle> cycles;
+	std::vector<SourceDiagnostic> diagnostics;
+};
+
+bool BuildRegionOwnership(const SourceAnalysis &source, const SelectionPlan &selection,
+	RegionOwnershipPlan &plan, ProjectError &error);
+const char *RegionEdgeKindName(RegionEdgeKind kind);
+
+} // namespace regionvm
+
+#endif

@@ -1,0 +1,1198 @@
+#include "precompiled.h"
+#include "regionvm_frontend.h"
+#include "regionvm_report.h"
+#include "regionvm_selection.h"
+#include "../runtime/common.h"
+#include "../runtime/crypto.h"
+#include "objects.h"
+#include "osutils.h"
+#include "streams.h"
+#include "files.h"
+#include "processors.h"
+#include "intel.h"
+#include "pefile.h"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <limits>
+#include <set>
+#include <sstream>
+#include <tuple>
+#include <utility>
+
+namespace regionvm {
+namespace {
+
+using project_xml::Fail;
+constexpr uint64_t rva_limit = uint64_t(1) << 32;
+constexpr uint32_t executable_flag = 0x20000000u;
+constexpr uint32_t writable_flag = 0x80000000u;
+
+class SourceFormatError : public std::runtime_error {
+public:
+	using std::runtime_error::runtime_error;
+};
+
+void Require(bool condition, const char *detail)
+{
+	if (!condition)
+		throw SourceFormatError(detail);
+}
+
+struct FileRange {
+	FileRange(uint64_t file_offset = 0, uint64_t file_available = 0) : offset(file_offset), available(file_available) {}
+	uint64_t offset;
+	uint64_t available;
+};
+
+struct Section {
+	uint32_t rva = 0;
+	uint32_t virtual_size = 0;
+	uint32_t file_size = 0;
+	uint32_t file_offset = 0;
+	uint32_t flags = 0;
+
+	uint64_t span() const { return virtual_size ? virtual_size : file_size; }
+};
+
+struct Directory {
+	uint32_t rva = 0;
+	uint32_t size = 0;
+	explicit operator bool() const { return rva != 0 && size != 0; }
+};
+
+class ImageView {
+public:
+	explicit ImageView(const std::vector<uint8_t> &bytes) : bytes_(bytes)
+	{
+		Require(Word(0) == 0x5a4d, "Missing PE DOS signature");
+		const uint64_t pe = Dword(0x3c);
+		Require(Dword(pe) == 0x4550 && Word(pe + 4) == 0x8664, "Expected native PE AMD64");
+		const uint16_t section_count = Word(pe + 6);
+		coff_offset = Dword(pe + 12);
+		coff_count = Dword(pe + 16);
+		const uint16_t optional_size = Word(pe + 20);
+		const uint64_t opt = pe + 24;
+		Require(optional_size >= 112 && Has(opt, optional_size) && Word(opt) == 0x20b, "Expected complete PE32+ optional header");
+		Require(Word(opt + 68) == 2 || Word(opt + 68) == 3, "Expected user-mode PE subsystem");
+		entry = Dword(opt + 16);
+		base = Qword(opt + 24);
+		image_size = Dword(opt + 56);
+		header_size_ = Dword(opt + 60);
+		Require(image_size && header_size_ <= image_size && header_size_ <= bytes.size() && base <= uint64_t(-1) - image_size,
+			"Invalid PE image or header extent");
+		const uint32_t directory_count = Dword(opt + 108);
+		Require(directory_count <= (optional_size - 112u) / 8u, "Invalid PE data-directory count");
+		for (uint32_t i = 0; i < directory_count; ++i) {
+			Directory item;
+			item.rva = Dword(opt + 112 + uint64_t(i) * 8);
+			item.size = Dword(opt + 116 + uint64_t(i) * 8);
+			directories_.push_back(item);
+		}
+		Require(!GetDirectory(14), "Managed PE is outside the native source frontend");
+		const uint64_t section_table = opt + optional_size;
+		Require(section_count && Has(section_table, uint64_t(section_count) * 40) &&
+			section_table + uint64_t(section_count) * 40 <= header_size_, "Invalid PE section table");
+		for (uint16_t i = 0; i < section_count; ++i) {
+			const uint64_t row = section_table + uint64_t(i) * 40;
+			Section section;
+			section.virtual_size = Dword(row + 8);
+			section.rva = Dword(row + 12);
+			section.file_size = Dword(row + 16);
+			section.file_offset = Dword(row + 20);
+			section.flags = Dword(row + 36);
+			Require((!section.span() || (section.rva >= header_size_ && uint64_t(section.rva) + section.span() <= image_size)) &&
+				(!section.file_size || (section.file_offset >= header_size_ && Has(section.file_offset, section.file_size))),
+				"PE section extent falls outside the image or input file");
+			sections_.push_back(section);
+		}
+		sections_by_rva_ = sections_;
+		std::sort(sections_by_rva_.begin(), sections_by_rva_.end(), [](const Section &a, const Section &b) { return a.rva < b.rva; });
+		uint64_t end = header_size_;
+		for (const auto &section : sections_by_rva_) {
+			if (!section.span())
+				continue;
+			Require(section.rva >= end, "Overlapping PE section RVAs");
+			end = section.rva + section.span();
+		}
+		std::vector<Section> file_sections = sections_;
+		std::sort(file_sections.begin(), file_sections.end(), [](const Section &a, const Section &b) { return a.file_offset < b.file_offset; });
+		end = header_size_;
+		for (const auto &section : file_sections) {
+			if (!section.file_size)
+				continue;
+			Require(section.file_offset >= end, "Overlapping file-backed PE sections");
+			end = uint64_t(section.file_offset) + section.file_size;
+		}
+	}
+
+	bool Has(uint64_t offset, uint64_t size) const { return offset <= bytes_.size() && size <= bytes_.size() - offset; }
+	uint64_t Read(uint64_t offset, unsigned int size) const
+	{
+		Require(Has(offset, size), "Truncated PE record");
+		uint64_t value = 0;
+		for (unsigned int i = 0; i < size; ++i)
+			value |= uint64_t(bytes_[size_t(offset) + i]) << (i * 8);
+		return value;
+	}
+	uint8_t Byte(uint64_t offset) const { return static_cast<uint8_t>(Read(offset, 1)); }
+	uint16_t Word(uint64_t offset) const { return static_cast<uint16_t>(Read(offset, 2)); }
+	uint32_t Dword(uint64_t offset) const { return static_cast<uint32_t>(Read(offset, 4)); }
+	uint64_t Qword(uint64_t offset) const { return Read(offset, 8); }
+
+	const Section *SectionAt(uint32_t rva) const
+	{
+		auto section = std::upper_bound(sections_by_rva_.begin(), sections_by_rva_.end(), rva,
+			[](uint32_t value, const Section &item) { return value < item.rva; });
+		while (section != sections_by_rva_.begin()) {
+			--section;
+			if (section->span())
+				return uint64_t(rva) - section->rva < section->span() ? &*section : nullptr;
+		}
+		return nullptr;
+	}
+	FileRange Backing(uint32_t rva) const
+	{
+		if (rva < header_size_)
+			return {rva, uint64_t(header_size_) - rva};
+		const Section *section = SectionAt(rva);
+		if (!section)
+			return {};
+		const uint64_t file_span = std::min<uint64_t>(section->file_size, section->span());
+		const uint64_t delta = uint64_t(rva) - section->rva;
+		if (delta >= file_span)
+			return {};
+		return {section->file_offset + delta, file_span - delta};
+	}
+	uint64_t Offset(uint32_t rva, uint64_t size) const
+	{
+		const FileRange range = Backing(rva);
+		Require(range.available >= size && Has(range.offset, size), "PE metadata leaves its file-backed range");
+		return range.offset;
+	}
+	bool IsCode(uint32_t rva) const
+	{
+		const auto *section = SectionAt(rva);
+		return section && (section->flags & executable_flag) && Backing(rva).available != 0;
+	}
+	bool IsReadOnly(uint32_t rva) const
+	{
+		const auto *section = SectionAt(rva);
+		return section && !(section->flags & (writable_flag | executable_flag));
+	}
+	bool ToRva(uint64_t va, uint32_t &rva) const
+	{
+		if (va < base || va - base >= image_size)
+			return false;
+		rva = static_cast<uint32_t>(va - base);
+		return true;
+	}
+	Directory GetDirectory(size_t index) const { return index < directories_.size() ? directories_[index] : Directory(); }
+	const Section *CoffSection(size_t index) const { return index && index <= sections_.size() ? &sections_[index - 1] : nullptr; }
+	std::string ReadString(uint64_t offset, uint64_t size) const
+	{
+		Require(Has(offset, size), "Invalid PE string span");
+		const char *start = reinterpret_cast<const char *>(bytes_.data() + offset);
+		const char *end = static_cast<const char *>(std::memchr(start, 0, static_cast<size_t>(size)));
+		Require(end != nullptr, "Unterminated PE string");
+		return std::string(start, end);
+	}
+	std::string FixedString(uint64_t offset, size_t size) const
+	{
+		Require(Has(offset, size), "Invalid PE fixed string span");
+		const char *start = reinterpret_cast<const char *>(bytes_.data() + offset);
+		const char *end = static_cast<const char *>(std::memchr(start, 0, size));
+		return std::string(start, end ? end : start + size);
+	}
+
+	uint64_t base = 0;
+	uint32_t image_size = 0;
+	uint32_t entry = 0;
+	uint32_t coff_offset = 0;
+	uint32_t coff_count = 0;
+
+private:
+	const std::vector<uint8_t> &bytes_;
+	uint32_t header_size_ = 0;
+	std::vector<Section> sections_;
+	std::vector<Section> sections_by_rva_;
+	std::vector<Directory> directories_;
+};
+
+void AddRoot(SourceAnalysis &analysis, uint32_t rva, SourceRootKind kind, bool code, bool ingress,
+	uint32_t origin_rva, uint64_t file_offset, bool has_file_offset, const std::string &name = {}, bool function_entry = false)
+{
+	SourceRoot root;
+	root.rva = rva;
+	root.kind = kind;
+	root.origin_rva = origin_rva;
+	root.origin_file_offset = file_offset;
+	root.has_origin_file_offset = has_file_offset;
+	root.is_code = code;
+	root.external_ingress = ingress;
+	root.function_entry = function_entry;
+	root.name = name;
+	analysis.roots.push_back(std::move(root));
+}
+
+void AddRvaRoot(const ImageView &image, SourceAnalysis &analysis, uint32_t rva, SourceRootKind kind, bool ingress,
+	uint32_t origin, const std::string &name = {}, bool function_entry = false)
+{
+	const FileRange witness = image.Backing(origin);
+	AddRoot(analysis, rva, kind, image.IsCode(rva), ingress, origin, witness.offset, witness.available != 0, name, function_entry);
+}
+
+void RecordDiagnostic(SourceAnalysis &analysis, uint32_t rva, const char *reason, const char *detail,
+	uint32_t conflicting = 0, bool has_conflict = false)
+{
+	SourceDiagnostic diagnostic;
+	diagnostic.source_rva = rva;
+	diagnostic.has_source_rva = true;
+	diagnostic.conflicting_rva = conflicting;
+	diagnostic.has_conflicting_rva = has_conflict;
+	diagnostic.reason = reason;
+	diagnostic.detail = detail;
+	analysis.diagnostics.push_back(std::move(diagnostic));
+}
+
+void ReadExports(const ImageView &image, SourceAnalysis &analysis)
+{
+	const Directory directory = image.GetDirectory(0);
+	if (!directory)
+		return;
+	Require(directory.size >= 40, "Truncated PE export directory");
+	const uint64_t record = image.Offset(directory.rva, directory.size);
+	const uint32_t ordinal_base = image.Dword(record + 16);
+	const uint32_t functions = image.Dword(record + 20);
+	const uint32_t names = image.Dword(record + 24);
+	const uint32_t eat_rva = image.Dword(record + 28);
+	if (!functions) {
+		Require(!names, "Export names have no address table");
+		return;
+	}
+	const uint64_t eat = image.Offset(eat_rva, uint64_t(functions) * 4);
+	std::multimap<uint32_t, std::string> name_map;
+	if (names) {
+		const uint64_t pointers = image.Offset(image.Dword(record + 32), uint64_t(names) * 4);
+		const uint64_t ordinals = image.Offset(image.Dword(record + 36), uint64_t(names) * 2);
+		for (uint32_t i = 0; i < names; ++i) {
+			const uint16_t index = image.Word(ordinals + uint64_t(i) * 2);
+			Require(index < functions, "Export name ordinal is outside the address table");
+			const FileRange name = image.Backing(image.Dword(pointers + uint64_t(i) * 4));
+			name_map.emplace(index, image.ReadString(name.offset, name.available));
+		}
+	}
+	for (uint32_t i = 0; i < functions; ++i) {
+		const uint64_t slot = eat + uint64_t(i) * 4;
+		const uint32_t target = image.Dword(slot);
+		if (!target)
+			continue;
+		Require(target < image.image_size && (!image.Backing(target).available ? image.SectionAt(target) != nullptr : true),
+			"Export target is outside the mapped image");
+		const bool forwarder = target >= directory.rva && target - directory.rva < directory.size;
+		if (forwarder)
+			image.ReadString(image.Offset(target, 1), directory.size - (target - directory.rva));
+		const bool code = !forwarder && image.IsCode(target);
+		const SourceRootKind kind = forwarder ? SourceRootKind::ExportForwarder : (code ? SourceRootKind::Export : SourceRootKind::ExportData);
+		const auto entries = name_map.equal_range(i);
+		if (entries.first == entries.second)
+			AddRoot(analysis, target, kind, code, code, eat_rva + i * 4, slot, true, "#" + std::to_string(uint64_t(ordinal_base) + i), code);
+		for (auto name = entries.first; name != entries.second; ++name)
+			AddRoot(analysis, target, kind, code, code, eat_rva + i * 4, slot, true, name->second, code);
+	}
+}
+
+void ReadUnwind(const ImageView &image, SourceAnalysis &analysis)
+{
+	const Directory directory = image.GetDirectory(3);
+	if (!directory)
+		return;
+	Require(directory.size % 12 == 0, "Invalid x64 exception table length");
+	const uint64_t offset = image.Offset(directory.rva, directory.size);
+	for (uint32_t i = 0; i < directory.size; i += 12) {
+		const uint64_t row = offset + i;
+		SourceFunctionRange range;
+		range.record_rva = directory.rva + i;
+		range.begin_rva = image.Dword(row);
+		range.end_rva = image.Dword(row + 4);
+		range.unwind_rva = image.Dword(row + 8);
+		if (!range.begin_rva && !range.end_rva && !range.unwind_rva)
+			continue;
+		Require(range.begin_rva < range.end_rva && image.IsCode(range.begin_rva) && image.IsCode(range.end_rva - 1) &&
+			image.SectionAt(range.begin_rva) == image.SectionAt(range.end_rva - 1), "Invalid x64 runtime-function extent");
+		analysis.function_ranges.push_back(range);
+		AddRvaRoot(image, analysis, range.begin_rva, SourceRootKind::UnwindFunction, false, range.record_rva, {}, true);
+		const uint64_t info = image.Offset(range.unwind_rva, 4);
+		const uint8_t version = image.Byte(info) & 7;
+		const uint8_t flags = image.Byte(info) >> 3;
+		if ((version != 1 && version != 2) || (flags & ~7) || ((flags & 4) && (flags & 3))) {
+			RecordDiagnostic(analysis, range.begin_rva, "unsupported-unwind-metadata", "Unknown x64 unwind version or flag combination");
+			continue;
+		}
+		const uint32_t unwind_codes = image.Byte(info + 2);
+		const uint32_t info_size = 4 + ((unwind_codes + 1) & ~1u) * 2;
+		const uint32_t tail = (flags & 4) ? 12 : (flags & 3) ? 4 : 0;
+		image.Offset(range.unwind_rva, info_size + tail);
+		if (tail) {
+			const uint32_t target = image.Dword(info + info_size);
+			Require(image.IsCode(target), "Unwind handler or chained function does not point to code");
+			AddRvaRoot(image, analysis, target, (flags & 4) ? SourceRootKind::UnwindChained : SourceRootKind::UnwindHandler,
+				(flags & 3) != 0, range.unwind_rva + info_size);
+		}
+	}
+}
+
+void ReadTls(const ImageView &image, SourceAnalysis &analysis)
+{
+	const Directory directory = image.GetDirectory(9);
+	if (!directory)
+		return;
+	Require(directory.size >= 40, "Truncated Win64 TLS directory");
+	const uint64_t record = image.Offset(directory.rva, directory.size);
+	const uint64_t callbacks = image.Qword(record + 24);
+	if (!callbacks)
+		return;
+	uint32_t table = 0;
+	Require(image.ToRva(callbacks, table), "TLS callback table is outside the input image");
+	const FileRange backing = image.Backing(table);
+	for (uint64_t i = 0; i + 8 <= backing.available; i += 8) {
+		const uint64_t va = image.Qword(backing.offset + i);
+		if (!va)
+			return;
+		uint32_t target = 0;
+		Require(image.ToRva(va, target) && image.IsCode(target), "TLS callback target is not executable input code");
+		AddRvaRoot(image, analysis, target, SourceRootKind::TlsCallback, true, table + static_cast<uint32_t>(i));
+	}
+	throw SourceFormatError("TLS callback table lacks a file-backed terminator");
+}
+
+void ReadGuardCf(const ImageView &image, SourceAnalysis &analysis)
+{
+	const Directory directory = image.GetDirectory(10);
+	if (!directory)
+		return;
+	Require(directory.size >= 4, "Truncated PE load-config directory");
+	const uint64_t config = image.Offset(directory.rva, directory.size);
+	const uint32_t size = image.Dword(config);
+	Require(size >= 4 && size <= directory.size, "Invalid PE load-config size");
+	if (size < 148)
+		return;
+	const uint64_t address = image.Qword(config + 128);
+	const uint64_t count = image.Qword(config + 136);
+	if (!address && !count)
+		return;
+	const uint32_t stride = 4 + (image.Dword(config + 144) >> 28);
+	uint32_t table = 0;
+	Require(image.ToRva(address, table) && count && count <= image.Backing(table).available / stride,
+		"Guard CF function table exceeds its file-backed extent");
+	const uint64_t offset = image.Offset(table, count * stride);
+	for (uint64_t i = 0; i < count; ++i) {
+		const uint64_t pos = offset + i * stride;
+		const uint32_t target = image.Dword(pos);
+		Require(image.IsCode(target), "Guard CF function entry is not executable input code");
+		const bool suppressed = stride > 4 && (image.Byte(pos + 4) & 1) != 0;
+		AddRvaRoot(image, analysis, target, SourceRootKind::GuardCf, !suppressed, table + static_cast<uint32_t>(i * stride),
+			suppressed ? "suppressed" : "");
+	}
+}
+
+std::set<uint32_t> ReadRelocations(const ImageView &image, SourceAnalysis &analysis)
+{
+	std::set<uint32_t> dir64;
+	const Directory directory = image.GetDirectory(5);
+	if (!directory)
+		return dir64;
+	const uint64_t blocks = image.Offset(directory.rva, directory.size);
+	uint32_t i = 0;
+	while (i < directory.size) {
+		Require(directory.size - i >= 8, "Truncated PE base relocation block");
+		const uint32_t page = image.Dword(blocks + i);
+		const uint32_t size = image.Dword(blocks + i + 4);
+		Require(size >= 8 && !(size & 1) && size <= directory.size - i, "Invalid PE base relocation block length");
+		for (uint32_t j = 8; j < size; j += 2) {
+			const uint16_t entry = image.Word(blocks + i + j);
+			if ((entry >> 12) != 10)
+				continue;
+			const uint64_t slot = uint64_t(page) + (entry & 0xfff);
+			Require(slot < rva_limit, "DIR64 relocation slot RVA overflows");
+			const uint32_t slot_rva = static_cast<uint32_t>(slot);
+			const uint64_t initial = image.Qword(image.Offset(slot_rva, 8));
+			dir64.insert(slot_rva);
+			uint32_t target = 0;
+			if (image.ToRva(initial, target) && image.IsCode(target))
+				AddRvaRoot(image, analysis, target, SourceRootKind::BaseRelocation, true, slot_rva);
+		}
+		i += size;
+	}
+	return dir64;
+}
+
+void ReadCoffSymbols(const ImageView &image, SourceAnalysis &analysis)
+{
+	if (!image.coff_offset && !image.coff_count)
+		return;
+	Require(image.coff_offset && image.coff_count, "Incomplete image COFF symbol-table description");
+	const uint64_t strings = uint64_t(image.coff_offset) + uint64_t(image.coff_count) * 18;
+	const uint32_t string_size = image.Dword(strings);
+	Require(string_size >= 4 && image.Has(strings, string_size), "Invalid image COFF string table");
+	for (uint32_t i = 0; i < image.coff_count;) {
+		const uint64_t slot = uint64_t(image.coff_offset) + uint64_t(i) * 18;
+		const uint8_t auxiliary = image.Byte(slot + 17);
+		Require(auxiliary < image.coff_count - i, "Truncated COFF auxiliary symbol records");
+		i += 1 + auxiliary;
+		const auto *section = image.CoffSection(image.Word(slot + 12));
+		const uint8_t storage = image.Byte(slot + 16);
+		if (!section || !(section->flags & executable_flag) || (storage != 2 && storage != 3) || !(image.Word(slot + 14) & 0x20))
+			continue;
+		const uint32_t relative = image.Dword(slot + 8);
+		Require(relative < section->span(), "COFF function symbol is outside its executable section");
+		const uint32_t rva = section->rva + relative;
+		std::string name;
+		if (!image.Dword(slot)) {
+			const uint32_t name_offset = image.Dword(slot + 4);
+			Require(name_offset >= 4 && name_offset < string_size, "COFF function name is outside the string table");
+			name = image.ReadString(strings + name_offset, string_size - name_offset);
+		} else {
+			name = image.FixedString(slot, 8);
+		}
+		AddRoot(analysis, rva, SourceRootKind::CoffSymbol, image.IsCode(rva), false, 0, slot, true, name, true);
+	}
+}
+
+void ReadImports(const ImageView &image, SourceAnalysis &analysis)
+{
+	const Directory directory = image.GetDirectory(1);
+	if (!directory)
+		return;
+	const uint64_t start = image.Offset(directory.rva, directory.size);
+	for (uint32_t cursor = 0; cursor <= directory.size && directory.size - cursor >= 20; cursor += 20) {
+		const uint64_t descriptor = start + cursor;
+		const uint32_t original_first_thunk = image.Dword(descriptor);
+		const uint32_t library_name = image.Dword(descriptor + 12);
+		const uint32_t first_thunk = image.Dword(descriptor + 16);
+		if (!original_first_thunk && !library_name && !first_thunk &&
+			!image.Dword(descriptor + 4) && !image.Dword(descriptor + 8))
+			return;
+		Require(library_name && first_thunk, "Invalid PE import descriptor");
+		const auto library_bytes = image.Backing(library_name);
+		Require(library_bytes.available != 0, "PE import library name is not file-backed");
+		const std::string library = image.ReadString(library_bytes.offset, library_bytes.available);
+		Require(!library.empty(), "Missing PE import library name");
+		const uint32_t lookup = original_first_thunk ? original_first_thunk : first_thunk;
+		const uint64_t count = std::min(image.Backing(lookup).available, image.Backing(first_thunk).available) / 8;
+		bool terminated = false;
+		for (uint64_t i = 0; i < count; ++i) {
+			const uint32_t lookup_slot = lookup + static_cast<uint32_t>(8 * i);
+			const uint64_t symbol = image.Qword(image.Offset(lookup_slot, 8));
+			if (!symbol) {
+				terminated = true;
+				break;
+			}
+			SourceImport item;
+			item.iat_rva = first_thunk + static_cast<uint32_t>(8 * i);
+			item.lookup_rva = lookup_slot;
+			item.descriptor_rva = directory.rva + cursor;
+			item.library_name_rva = library_name;
+			item.iat_file_offset = image.Offset(item.iat_rva, 8);
+			item.library = library;
+			item.by_ordinal = (symbol >> 63) != 0;
+			if (item.by_ordinal) {
+				Require((symbol & 0x7fffffffffff0000ull) == 0, "Invalid PE ordinal import");
+				item.ordinal = static_cast<uint16_t>(symbol);
+			} else {
+				Require(symbol <= std::numeric_limits<uint32_t>::max() - 2, "PE import name RVA is out of range");
+				item.member_name_rva = static_cast<uint32_t>(symbol) + 2;
+				const auto name_bytes = image.Backing(item.member_name_rva);
+				Require(name_bytes.available != 0 && image.Backing(static_cast<uint32_t>(symbol)).available > 2,
+					"PE import member name is not file-backed");
+				item.name = image.ReadString(name_bytes.offset, name_bytes.available);
+				Require(!item.name.empty(), "Missing PE import member name");
+			}
+			const auto result = analysis.imports_by_slot.emplace(item.iat_rva, std::move(item));
+			Require(result.second, "Two PE descriptors claim the same IAT slot");
+		}
+		Require(terminated, "PE import thunk table has no terminator");
+	}
+	throw SourceFormatError("PE import directory has no terminating descriptor");
+}
+
+bool ParseHex(const std::string &text, uint64_t &value)
+{
+	if (text.empty() || text.size() > 16)
+		return false;
+	value = 0;
+	for (char character : text) {
+		unsigned digit;
+		if (character >= '0' && character <= '9')
+			digit = character - '0';
+		else if (character >= 'a' && character <= 'f')
+			digit = character - 'a' + 10;
+		else if (character >= 'A' && character <= 'F')
+			digit = character - 'A' + 10;
+		else
+			return false;
+		value = (value << 4) | digit;
+	}
+	return true;
+}
+
+using MapAddresses = std::map<std::string, std::vector<uint64_t>>;
+
+MapAddresses ReadMapSymbols(const ImageView &image, const std::vector<uint8_t> &bytes, const MapFunctionList &loaded, SourceAnalysis &analysis)
+{
+	MapAddresses addresses;
+	const std::string map(bytes.begin(), bytes.end());
+	bool symbols = false;
+	for (size_t head = 0; head < map.size();) {
+		const size_t end = map.find('\n', head);
+		const size_t origin = head;
+		const std::string line = map.substr(head, end == std::string::npos ? end : end - head);
+		head = end == std::string::npos ? map.size() : end + 1;
+		if (line.find("Address") != std::string::npos && line.find("Rva+Base") != std::string::npos) {
+			symbols = true;
+			continue;
+		}
+		if (!symbols)
+			continue;
+		std::istringstream fields(line);
+		std::string position, name, address;
+		if (!(fields >> position >> name >> address))
+			continue;
+		const size_t separator = position.find(':');
+		uint64_t index = 0, delta = 0, va = 0;
+		if (separator == std::string::npos || !ParseHex(position.substr(0, separator), index) ||
+			!ParseHex(position.substr(separator + 1), delta) || !ParseHex(address, va) || index > std::numeric_limits<size_t>::max())
+			continue;
+		const Section *section = image.CoffSection(static_cast<size_t>(index));
+		uint32_t rva = 0;
+		if (!section || delta >= section->span() || !image.ToRva(va, rva) || rva != section->rva + delta || !image.Backing(rva).available)
+			continue;
+		const std::string lookup = DemangleName(name).name();
+		const bool code = image.IsCode(rva);
+		if (code)
+			addresses[lookup].push_back(va);
+		const auto candidates = loaded.GetAddressListByName(lookup, code);
+		std::string flag;
+		fields >> flag;
+		if (std::find(candidates.begin(), candidates.end(), va) != candidates.end())
+			AddRoot(analysis, rva, SourceRootKind::MapSymbol, code, false, 0, origin, true, lookup, code && flag == "f");
+	}
+	return addresses;
+}
+
+void ReadSnapshot(AbstractStream &stream, std::vector<uint8_t> &bytes)
+{
+	const uint64_t position = stream.Tell();
+	Require(position <= uint64_t(std::numeric_limits<int64_t>::max()), "Invalid source stream position");
+	try {
+		const uint64_t size = stream.Seek(0, soEnd);
+		Require(size <= bytes.max_size() && stream.Seek(0, soBeginning) == 0, "Cannot read source stream size");
+		bytes.resize(static_cast<size_t>(size));
+		size_t position_read = 0;
+		while (position_read < bytes.size()) {
+			const size_t count = stream.Read(bytes.data() + position_read,
+				std::min<size_t>(bytes.size() - position_read, 64 * 1024));
+			Require(count != 0, "Unexpected end of source stream");
+			position_read += count;
+		}
+	} catch (...) {
+		stream.Seek(static_cast<int64_t>(position), soBeginning);
+		throw;
+	}
+	Require(stream.Seek(static_cast<int64_t>(position), soBeginning) == position, "Cannot restore source stream position");
+}
+
+class SnapshotStream : public AbstractStream {
+public:
+	explicit SnapshotStream(const std::vector<uint8_t> &bytes) : bytes_(bytes), end_(bytes.size()) {}
+
+	void SetDecodeWindow(uint64_t begin, uint64_t end)
+	{
+		begin_ = begin;
+		end_ = end;
+	}
+
+	size_t Read(void *data, size_t count) override
+	{
+		if (position_ < begin_ || position_ >= end_)
+			return 0;
+		const size_t available = std::min(count, static_cast<size_t>(end_ - position_));
+		std::memcpy(data, bytes_.data() + position_, available);
+		position_ += available;
+		return available;
+	}
+	size_t Write(const void *, size_t) override { throw SourceFormatError("The source snapshot is read-only"); }
+	uint64_t Resize(uint64_t) override { throw SourceFormatError("The source snapshot is read-only"); }
+	uint64_t Seek(int64_t offset, SeekOrigin origin) override
+	{
+		uint64_t base = 0;
+		if (origin == soCurrent)
+			base = position_;
+		else if (origin == soEnd)
+			base = bytes_.size();
+		if (offset < 0) {
+			const uint64_t distance = static_cast<uint64_t>(-(offset + 1)) + 1;
+			if (distance > base)
+				return uint64_t(-1);
+			position_ = base - distance;
+		} else {
+			const uint64_t distance = static_cast<uint64_t>(offset);
+			if (distance > bytes_.size() - base)
+				return uint64_t(-1);
+			position_ = base + distance;
+		}
+		return position_;
+	}
+
+private:
+	const std::vector<uint8_t> &bytes_;
+	uint64_t begin_ = 0;
+	uint64_t end_;
+	uint64_t position_ = 0;
+};
+
+void AddLoadedRoots(const ImageView &image, const MapFunctionList &loaded, SourceAnalysis &analysis)
+{
+	for (size_t i = 0; i < loaded.count(); ++i) {
+		const MapFunction &function = *loaded.item(i);
+		uint32_t rva = 0;
+		if (function.is_code() && image.ToRva(function.address(), rva) && image.IsCode(rva))
+			AddRoot(analysis, rva, SourceRootKind::LoadedSymbol, true, false, 0, 0, false, function.name());
+	}
+}
+
+bool AddMemberRoots(const ImageView &image, const SelectionPlan &selection, const std::vector<EffectiveMemberSelection> &effective,
+	const MapFunctionList &loaded, const MapAddresses &raw_map, SourceAnalysis &analysis, ProjectError &error)
+{
+	for (size_t i = 0; i < selection.members.size(); ++i) {
+		const auto &member = selection.members[i];
+		const auto &selector = member.selector;
+		if (!selector.map_address.empty()) {
+			auto current = loaded.GetAddressListByName(selector.map_address, true);
+			auto found = raw_map.find(selector.map_address);
+			if (current != member.map_candidates || (found != raw_map.end() && found->second != current))
+				return Fail(error, selector.location, "source-map-query-mismatch",
+					"The source symbol query no longer has the same ordered address candidates", selector.raw);
+		}
+		if (!image.IsCode(member.rva))
+			return Fail(error, selector.location, "source-member-not-executable", "The member is not in file-backed executable code", selector.raw);
+		AddRoot(analysis, member.rva, SourceRootKind::Member, true, false, 0, 0, false, selector.raw, true);
+		for (uint64_t entry : effective[i].external_entries) {
+			uint32_t rva = 0;
+			if (!image.ToRva(entry, rva) || !image.IsCode(rva))
+				return Fail(error, selector.location, "source-external-entry-not-executable",
+					"The declared external entry is not in file-backed executable code", selector.raw);
+			AddRoot(analysis, rva, SourceRootKind::ExplicitExternalEntry, true, true, member.rva, 0, false, selector.raw);
+		}
+	}
+	return true;
+}
+
+struct DecodedInstruction {
+	std::array<IntelOperand, 3> operands;
+	bool default_segment = false;
+};
+
+struct EdgeTarget {
+	uint32_t rva = 0;
+	bool valid = false;
+};
+
+bool PlainRipMemory(const IntelOperand &operand)
+{
+	return operand.type == (otMemory | otValue) && operand.is_large_value && operand.address_size == osQWord;
+}
+
+uint16_t BitWidth(OperandSize size)
+{
+	return size == osDefault ? 0 : static_cast<uint16_t>(8 * OperandSizeToValue(size));
+}
+
+SourceOperand CaptureOperand(const IntelOperand &operand)
+{
+	SourceOperand result;
+	result.value = operand.value;
+	result.native_kind = operand.type;
+	result.width = BitWidth(operand.size);
+	result.address_width = BitWidth(operand.address_size);
+	result.value_width = BitWidth(operand.value_size);
+	result.reg = operand.registr;
+	result.base_reg = operand.base_registr;
+	result.scale_shift = operand.scale_registr;
+	result.has_absolute_address = operand.is_large_value;
+	result.has_relocation = operand.fixup || operand.relocation;
+	return result;
+}
+
+bool IsConditional(IntelCommandType opcode)
+{
+	switch (opcode) {
+	case cmJmpWithFlag:
+	case cmJCXZ:
+	case cmLoop:
+	case cmLoope:
+	case cmLoopne:
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool HasUnmodeledTransfer(IntelCommandType opcode)
+{
+	switch (opcode) {
+	case cmIret:
+	case cmInt:
+	case cmInto:
+	case cmUd0:
+	case cmUd2:
+	case cmHlt:
+	case cmSysenter:
+	case cmSysexit:
+	case cmSysret:
+		return true;
+	default:
+		return false;
+	}
+}
+
+class ControlReader {
+public:
+	ControlReader(const ImageView &image, const std::vector<uint8_t> &bytes, const PEFile &file, SourceAnalysis &analysis)
+		: image_(image), bytes_(bytes), analysis_(analysis)
+	{
+		std::unique_ptr<SnapshotStream> stream(new SnapshotStream(bytes));
+		stream_ = stream.get();
+		file_.reset(file.Clone("", std::move(stream)));
+	}
+
+	void EnqueueRoots()
+	{
+		for (const auto &root : analysis_.roots) {
+			if (root.is_code && (root.external_ingress || root.function_entry || root.kind == SourceRootKind::UnwindChained))
+				pending_.insert(root.rva);
+		}
+	}
+
+	void ReadQueued()
+	{
+		PEArchitecture &architecture = *file_->arch_pe();
+		while (!pending_.empty()) {
+			const auto begin = pending_.begin();
+			const uint32_t rva = *begin;
+			pending_.erase(begin);
+			if (attempted_.insert(rva).second)
+				ReadInstruction(architecture, rva);
+		}
+	}
+
+	void ReadCompleteTargetSets(const std::set<uint32_t> &relocated_slots);
+
+private:
+	bool ProposeTargetSet(uint32_t dispatch, const std::set<uint32_t> &relocated_slots, SourceTargetSet &table,
+		std::array<uint32_t, 5> &sequence) const;
+	bool HasIndependentTableUse(const SourceTargetSet &table, uint32_t table_load, const std::set<uint32_t> &relocated_slots) const;
+
+	void ReadInstruction(PEArchitecture &architecture, uint32_t rva)
+	{
+		const auto next = analysis_.instructions.lower_bound(rva);
+		if (next != analysis_.instructions.begin()) {
+			const auto &previous = *std::prev(next);
+			if (uint64_t(previous.first) + previous.second.bytes.size() > rva) {
+				RecordDiagnostic(analysis_, rva, "entry-not-instruction-boundary",
+					"An independently discovered target enters an instruction", previous.first, true);
+				return;
+			}
+		}
+		const FileRange backing = image_.Backing(rva);
+		stream_->SetDecodeWindow(backing.offset, backing.offset + std::min<uint64_t>(15, backing.available));
+		const uint64_t address = image_.base + rva;
+		IntelCommand instruction(nullptr, osQWord, address);
+		try {
+			if (!architecture.AddressSeek(address) || architecture.Tell() != backing.offset) {
+				RecordDiagnostic(analysis_, rva, "source-decode-location", "The native decoder disagrees with the source file offset");
+				return;
+			}
+			instruction.ReadFromFile(architecture);
+		} catch (const std::runtime_error &) {
+			RecordDiagnostic(analysis_, rva, "source-decode-failed", "The native decoder cannot read an instruction in the bounded source span");
+			return;
+		}
+		const size_t size = instruction.dump_size();
+		if (!size || size > 15 || size > backing.available || instruction.is_data() || instruction.type() == cmUnknown) {
+			RecordDiagnostic(analysis_, rva, "unsupported-source-instruction", "The bounded source span has no supported instruction at this address");
+			return;
+		}
+		if (next != analysis_.instructions.end() && next->first < uint64_t(rva) + size) {
+			RecordDiagnostic(analysis_, rva, "overlapping-source-instructions", "Independently decoded instructions overlap", next->first, true);
+			return;
+		}
+		SourceInstruction fact;
+		fact.rva = rva;
+		fact.file_offset = backing.offset;
+		fact.opcode = instruction.type();
+		fact.opcode_offset = static_cast<uint8_t>(instruction.command_pos());
+		fact.prefix = instruction.preffix_command();
+		fact.flags = instruction.flags();
+		fact.options = instruction.options();
+		fact.segment = instruction.base_segment();
+		const auto first = bytes_.begin() + static_cast<size_t>(backing.offset);
+		fact.bytes.assign(first, first + size);
+		for (size_t i = 0; i < size; ++i) {
+			if (fact.bytes[i] != instruction.dump(i)) {
+				RecordDiagnostic(analysis_, rva, "source-decode-bytes", "Decoded bytes disagree with the original input span");
+				return;
+			}
+		}
+
+		auto &decoded = decoded_[rva];
+		for (size_t i = 0; i < decoded.operands.size(); ++i) {
+			decoded.operands[i] = instruction.operand(i);
+			fact.operands[i] = CaptureOperand(decoded.operands[i]);
+		}
+		decoded.default_segment = instruction.base_segment() == segDefault;
+		uint32_t code_address = 0;
+		if (instruction.type() == cmLea && decoded.default_segment && PlainRipMemory(decoded.operands[1]) &&
+			image_.ToRva(decoded.operands[1].value, code_address) && image_.IsCode(code_address)) {
+			AddRoot(analysis_, code_address, SourceRootKind::RipCodeAddress, true, true, rva, backing.offset, true);
+			if (!attempted_.count(code_address))
+				pending_.insert(code_address);
+		}
+		analysis_.instructions.emplace(rva, std::move(fact));
+		ReadEdges(rva, static_cast<IntelCommandType>(instruction.type()), decoded, size, instruction.options());
+	}
+
+	EdgeTarget GetTarget(uint64_t va) const
+	{
+		EdgeTarget target;
+		target.valid = image_.ToRva(va, target.rva);
+		return target;
+	}
+
+	void Emit(uint32_t from, SourceEdgeKind kind, EdgeTarget target = {}, bool follow = true)
+	{
+		SourceControlEdge edge;
+		edge.from_rva = from;
+		edge.kind = kind;
+		edge.has_target = target.valid;
+		edge.target_rva = target.rva;
+		analysis_.edges.push_back(edge);
+		if (follow && target.valid && image_.IsCode(target.rva) && !attempted_.count(target.rva))
+			pending_.insert(target.rva);
+	}
+
+	void ReadEdges(uint32_t rva, IntelCommandType opcode,
+		const DecodedInstruction &decoded, size_t size, uint32_t options)
+	{
+		const EdgeTarget next = GetTarget(image_.base + rva + size);
+		const IntelOperand &operand = decoded.operands[0];
+		const bool direct = operand.type == otValue && !(options & roFar) && !operand.relocation;
+		if (opcode == cmCall || opcode == cmJmp) {
+			const bool call = opcode == cmCall;
+			const EdgeTarget memory = decoded.default_segment && PlainRipMemory(operand) ? GetTarget(operand.value) : EdgeTarget();
+			if (direct) {
+				Emit(rva, call ? SourceEdgeKind::DirectCall : SourceEdgeKind::DirectJump, GetTarget(operand.value));
+			} else if (memory.valid && analysis_.imports_by_slot.count(memory.rva)) {
+				Emit(rva, call ? SourceEdgeKind::ImportCall : SourceEdgeKind::ImportJump, memory, false);
+			} else {
+				Emit(rva, call ? SourceEdgeKind::IndirectCall : SourceEdgeKind::IndirectJump);
+			}
+			if (call)
+				Emit(rva, SourceEdgeKind::CallContinuation, next);
+		} else if (IsConditional(opcode)) {
+			Emit(rva, SourceEdgeKind::BranchTaken, direct ? GetTarget(operand.value) : EdgeTarget());
+			Emit(rva, SourceEdgeKind::BranchNotTaken, next);
+		} else if (opcode == cmRet) {
+			if (options & roFar)
+				RecordDiagnostic(analysis_, rva, "unsupported-source-transfer", "A far return has no normal user-mode AMD64 return edge");
+			else
+				Emit(rva, SourceEdgeKind::Return);
+		} else if (HasUnmodeledTransfer(opcode)) {
+			RecordDiagnostic(analysis_, rva, "unsupported-source-transfer", "No direct or return edge is proven for this instruction");
+		} else {
+			Emit(rva, SourceEdgeKind::Fallthrough, next);
+		}
+	}
+
+	const ImageView &image_;
+	const std::vector<uint8_t> &bytes_;
+	SourceAnalysis &analysis_;
+	std::unique_ptr<PEFile> file_;
+	SnapshotStream *stream_ = nullptr;
+	std::map<uint32_t, DecodedInstruction> decoded_;
+	std::set<uint32_t> pending_;
+	std::set<uint32_t> attempted_;
+};
+
+bool Register(const IntelOperand &operand, OperandSize size, uint8_t number)
+{
+	return operand.type == otRegistr && operand.size == size && operand.registr == number;
+}
+
+bool UnsignedAbove(const SourceInstruction &instruction)
+{
+	const auto &bytes = instruction.bytes;
+	return (bytes.size() == 2 && bytes[0] == 0x77) ||
+		(bytes.size() == 6 && bytes[0] == 0x0f && bytes[1] == 0x87);
+}
+
+bool ControlReader::ProposeTargetSet(uint32_t dispatch, const std::set<uint32_t> &relocated_slots,
+	SourceTargetSet &table, std::array<uint32_t, 5> &sequence) const
+{
+	const auto &jump = decoded_.at(dispatch);
+	const auto &indexed = jump.operands[0];
+	if (!jump.default_segment || indexed.address_size != osQWord || indexed.scale_registr != 3 ||
+		indexed.type != (otMemory | otRegistr | otBaseRegistr) || indexed.size != osQWord ||
+		indexed.base_registr == indexed.registr)
+		return false;
+
+	auto command = analysis_.instructions.find(dispatch);
+	for (size_t i = sequence.size(); i-- > 0;) {
+		sequence[i] = command->first;
+		if (!i)
+			break;
+		if (command == analysis_.instructions.begin())
+			return false;
+		const uint32_t next = command->first;
+		--command;
+		if (uint64_t(command->first) + command->second.bytes.size() != next)
+			return false;
+	}
+
+	const auto &extend = decoded_.at(sequence[0]).operands;
+	const auto &compare = decoded_.at(sequence[1]).operands;
+	const auto &load = decoded_.at(sequence[3]);
+	if (command->second.opcode != cmMov || !Register(extend[0], osDWord, indexed.registr) || !Register(extend[1], osDWord, indexed.registr) ||
+		analysis_.instructions.at(sequence[1]).opcode != cmCmp || !Register(compare[0], osDWord, indexed.registr) || compare[1].type != otValue ||
+		!UnsignedAbove(analysis_.instructions.at(sequence[2])) ||
+		analysis_.instructions.at(sequence[3]).opcode != cmLea || !load.default_segment ||
+		!Register(load.operands[0], osQWord, indexed.base_registr) || !PlainRipMemory(load.operands[1]))
+		return false;
+
+	uint32_t table_rva = 0;
+	if (!image_.ToRva(load.operands[1].value, table_rva) || (table_rva & 7) || !image_.IsReadOnly(table_rva) ||
+		compare[1].value >= image_.Backing(table_rva).available / 8)
+		return false;
+	table.dispatch_rva = dispatch;
+	table.guard_rva = sequence[2];
+	table.index_definition_rva = sequence[0];
+	table.table_rva = table_rva;
+	table.slot_size = 8;
+	for (uint64_t i = 0; i <= compare[1].value; ++i) {
+		const uint32_t slot = table_rva + static_cast<uint32_t>(i * 8);
+		uint32_t target = 0;
+		if (!relocated_slots.count(slot) || !image_.ToRva(image_.Qword(image_.Offset(slot, 8)), target) || !image_.IsCode(target))
+			return false;
+		table.targets.push_back(target);
+	}
+	return true;
+}
+
+bool ControlReader::HasIndependentTableUse(const SourceTargetSet &table, uint32_t table_load,
+	const std::set<uint32_t> &relocated_slots) const
+{
+	const uint64_t end = table.table_rva + uint64_t(table.slot_size) * table.targets.size();
+	const auto in_table = [&](uint32_t rva) { return rva >= table.table_rva && rva < end; };
+	for (const auto &root : analysis_.roots) {
+		if (root.kind == SourceRootKind::ExportData && in_table(root.rva))
+			return true;
+	}
+	for (uint32_t slot : relocated_slots) {
+		uint32_t target = 0;
+		if (image_.ToRva(image_.Qword(image_.Offset(slot, 8)), target) && in_table(target))
+			return true;
+	}
+	for (const auto &item : decoded_) {
+		if (item.first == table_load)
+			continue;
+		for (const auto &operand : item.second.operands) {
+			uint32_t target = 0;
+			if (PlainRipMemory(operand) && image_.ToRva(operand.value, target) && in_table(target))
+				return true;
+		}
+	}
+	return false;
+}
+
+void ControlReader::ReadCompleteTargetSets(const std::set<uint32_t> &relocated_slots)
+{
+	struct Proposal {
+		SourceTargetSet table;
+		std::array<uint32_t, 5> sequence;
+	};
+	std::map<uint32_t, Proposal> proposals;
+	std::set<uint32_t> checked;
+	while (true) {
+		for (const auto &edge : analysis_.edges) {
+			if (edge.kind != SourceEdgeKind::IndirectJump || edge.has_target || !checked.insert(edge.from_rva).second)
+				continue;
+			Proposal proposal;
+			if (!ProposeTargetSet(edge.from_rva, relocated_slots, proposal.table, proposal.sequence))
+				continue;
+			for (uint32_t target : proposal.table.targets) {
+				if (!attempted_.count(target))
+					pending_.insert(target);
+			}
+			proposals.emplace(edge.from_rva, std::move(proposal));
+		}
+		if (pending_.empty())
+			break;
+		ReadQueued();
+	}
+
+	// Keep every independent predecessor observed during discovery, including possible
+	// predecessors in a table that cannot itself be proved complete.
+	std::map<uint32_t, std::set<std::pair<uint32_t, SourceEdgeKind>>> incoming;
+	for (const auto &edge : analysis_.edges) {
+		if (edge.has_target && edge.kind != SourceEdgeKind::ImportCall && edge.kind != SourceEdgeKind::ImportJump)
+			incoming[edge.target_rva].insert(std::make_pair(edge.from_rva, edge.kind));
+	}
+	for (const auto &proposal : proposals) {
+		for (uint32_t target : proposal.second.table.targets)
+			incoming[target].insert(std::make_pair(proposal.first, SourceEdgeKind::IndirectJump));
+	}
+	std::set<uint32_t> ingress;
+	for (const auto &root : analysis_.roots) {
+		if (root.external_ingress || root.function_entry)
+			ingress.insert(root.rva);
+	}
+
+	std::map<uint32_t, size_t> complete;
+	for (auto &proposal : proposals) {
+		auto &table = proposal.second.table;
+		const auto &sequence = proposal.second.sequence;
+		const bool exact_targets = std::all_of(table.targets.begin(), table.targets.end(), [&](uint32_t target) {
+			return analysis_.instructions.count(target) != 0;
+		});
+		if (!exact_targets)
+			continue;
+		bool guarded = true;
+		for (size_t i = 1; i < sequence.size(); ++i) {
+			const auto kind = i == 3 ? SourceEdgeKind::BranchNotTaken : SourceEdgeKind::Fallthrough;
+			const auto &predecessors = incoming[sequence[i]];
+			if (ingress.count(sequence[i]) || predecessors.size() != 1 ||
+				!predecessors.count(std::make_pair(sequence[i - 1], kind))) {
+				guarded = false;
+				break;
+			}
+		}
+		if (guarded) {
+			table.slots_only_proven_local = !HasIndependentTableUse(table, sequence[3], relocated_slots);
+			complete.emplace(proposal.first, analysis_.complete_target_sets.size());
+			analysis_.complete_target_sets.push_back(std::move(table));
+		}
+	}
+
+	std::vector<SourceControlEdge> edges;
+	edges.reserve(analysis_.edges.size());
+	for (const auto &edge : analysis_.edges) {
+		const auto table = complete.find(edge.from_rva);
+		if (edge.kind != SourceEdgeKind::IndirectJump || table == complete.end()) {
+			edges.push_back(edge);
+			continue;
+		}
+		const auto &proof = analysis_.complete_target_sets[table->second];
+		for (size_t i = 0; i < proof.targets.size(); ++i) {
+			SourceControlEdge slot = edge;
+			slot.target_rva = proof.targets[i];
+			slot.has_target = true;
+			slot.table_slot_rva = proof.table_rva + static_cast<uint32_t>(i) * proof.slot_size;
+			slot.has_table_slot = true;
+			edges.push_back(slot);
+		}
+	}
+	analysis_.edges = std::move(edges);
+}
+
+const char *input_reason = "source-image-preflight";
+
+const PEFile *GetNativeImage(IArchitecture &source)
+{
+	const auto *file = dynamic_cast<const PEFile *>(source.owner());
+	if (!file || file->count() != 1 || file->arch_pe() != &source || source.cpu_address_size() != osQWord)
+		return nullptr;
+	return file;
+}
+
+} // namespace
+
+bool CaptureSourceImage(IArchitecture &source, SourceImageSnapshot &snapshot, ProjectError &error)
+{
+	const auto *file = GetNativeImage(source);
+	if (!file || !file->stream())
+		return Fail(error, SourceLocation(), input_reason, "A held native AMD64 PE input is required");
+	SourceImageSnapshot captured;
+	try {
+		ReadSnapshot(*file->stream(), captured.bytes);
+		SnapshotStream image(captured.bytes);
+		Require(Sha256(image, captured.input_sha256), "Cannot hash the original source bytes");
+		const std::string path = source.map_file_name();
+		if (!path.empty() && os::FileExists(path.c_str())) {
+			FileStream map;
+			Require(map.Open(path.c_str(), fmOpenRead | fmShareDenyWrite), "Cannot open the source MAP snapshot");
+			ReadSnapshot(map, captured.map_bytes);
+			SnapshotStream map_snapshot(captured.map_bytes);
+			Require(Sha256(map_snapshot, captured.map_sha256), "Cannot hash the original MAP bytes");
+		}
+	} catch (const SourceFormatError &failure) {
+		return Fail(error, SourceLocation(), input_reason, failure.what());
+	} catch (const std::exception &) {
+		return Fail(error, SourceLocation(), input_reason, "Cannot capture the original source bytes");
+	}
+	snapshot = std::move(captured);
+	return true;
+}
+
+bool AnalyzeSourceImage(IArchitecture &source, const SourceImageSnapshot &snapshot, const SelectionPlan &selection,
+	const std::vector<EffectiveMemberSelection> &effective, SourceAnalysis &analysis, ProjectError &error)
+{
+	const auto *file = GetNativeImage(source);
+	if (!file || selection.members.size() != effective.size())
+		return Fail(error, SourceLocation(), input_reason, "Native AMD64 PE input and final member declarations are required");
+	SourceAnalysis facts;
+	facts.input_sha256 = snapshot.input_sha256;
+	facts.map_sha256 = snapshot.map_sha256;
+	try {
+		const ImageView image(snapshot.bytes);
+		Require(image.base == source.image_base(), "The source snapshot and held PE image bases disagree");
+		facts.preferred_image_base = image.base;
+		if (image.entry)
+			AddRvaRoot(image, facts, image.entry, SourceRootKind::ImageEntry, true, 0, {}, true);
+		ReadCoffSymbols(image, facts);
+		ReadExports(image, facts);
+		ReadImports(image, facts);
+		ReadUnwind(image, facts);
+		ReadTls(image, facts);
+		ReadGuardCf(image, facts);
+		const auto slots = ReadRelocations(image, facts);
+		const auto &symbols = *source.map_function_list();
+		const auto raw_map = ReadMapSymbols(image, snapshot.map_bytes, symbols, facts);
+		AddLoadedRoots(image, symbols, facts);
+		if (!AddMemberRoots(image, selection, effective, symbols, raw_map, facts, error)) {
+			analysis = std::move(facts);
+			return false;
+		}
+		ControlReader decoder(image, snapshot.bytes, *file, facts);
+		decoder.EnqueueRoots();
+		decoder.ReadQueued();
+		decoder.ReadCompleteTargetSets(slots);
+	} catch (const SourceFormatError &failure) {
+		analysis = std::move(facts);
+		return Fail(error, SourceLocation(), input_reason, failure.what());
+	} catch (const std::exception &) {
+		analysis = std::move(facts);
+		return Fail(error, SourceLocation(), input_reason, "Cannot decode the held source image");
+	}
+	analysis = std::move(facts);
+	return true;
+}
+
+bool AnalyzeSourceImage(IArchitecture &source, const SelectionPlan &selection,
+	const std::vector<EffectiveMemberSelection> &effective, SourceAnalysis &analysis, ProjectError &error)
+{
+	SourceImageSnapshot snapshot;
+	return CaptureSourceImage(source, snapshot, error) && AnalyzeSourceImage(source, snapshot, selection, effective, analysis, error);
+}
+
+} // namespace regionvm

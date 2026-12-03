@@ -1,0 +1,8 @@
+.gitattributes text eol=lf
+*.asm text eol=lf
+*.cpp text eol=lf
+*.def text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.py text eol=lf
+projects/*.vmp text eol=lf

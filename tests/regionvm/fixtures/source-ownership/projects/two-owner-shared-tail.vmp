@@ -1,0 +1,13 @@
+<?xml version='1.0' encoding='utf-8'?>
+<Document Version="2">
+  <Protection InputFileName="source-ownership.dll" VMBackend="regionvm">
+    <Regions>
+      <Region Id="left">
+        <Member MapAddress="M2ShareLeft" />
+      </Region>
+      <Region Id="right">
+        <Member MapAddress="M2ShareRight" />
+      </Region>
+    </Regions>
+  </Protection>
+</Document>

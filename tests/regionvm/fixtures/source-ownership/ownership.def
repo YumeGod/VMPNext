@@ -1,0 +1,14 @@
+LIBRARY "source-ownership"
+EXPORTS
+    M2Entry
+    M2Alternate
+    M2ShareLeft
+    M2ShareRight
+    M2InteriorOwner
+    M2OutsideJump
+    M2OutsidePublic
+    M2Finite
+    M2UnknownDispatch
+    M2Unwind
+    M2ReadTls
+    M2RelocatedEntry DATA

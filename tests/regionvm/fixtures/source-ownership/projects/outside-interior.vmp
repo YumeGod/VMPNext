@@ -1,0 +1,10 @@
+<?xml version='1.0' encoding='utf-8'?>
+<Document Version="2">
+  <Protection InputFileName="source-ownership.dll" VMBackend="regionvm">
+    <Regions>
+      <Region Id="interior">
+        <Member MapAddress="M2InteriorOwner" />
+      </Region>
+    </Regions>
+  </Protection>
+</Document>

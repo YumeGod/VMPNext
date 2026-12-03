@@ -17,9 +17,11 @@ SOURCES := \
 	pefile.cc \
 	processors.cc \
 	regionvm_config.cc \
+	regionvm_frontend.cc \
 	regionvm_interfaces.cc \
 	regionvm_product.cc \
 	regionvm_project_xml.cc \
+	regionvm_regions.cc \
 	regionvm_report.cc \
 	regionvm_selection.cc \
 	script.cc \

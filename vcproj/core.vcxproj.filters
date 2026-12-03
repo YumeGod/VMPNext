@@ -36,6 +36,9 @@
     <ClCompile Include="..\core\regionvm_interfaces.cc">
       <Filter>src</Filter>
     </ClCompile>
+    <ClCompile Include="..\core\regionvm_frontend.cc">
+      <Filter>src</Filter>
+    </ClCompile>
     <ClCompile Include="..\core\regionvm_product.cc">
       <Filter>src</Filter>
     </ClCompile>
@@ -43,6 +46,9 @@
       <Filter>src</Filter>
     </ClCompile>
     <ClCompile Include="..\core\regionvm_report.cc">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\core\regionvm_regions.cc">
       <Filter>src</Filter>
     </ClCompile>
     <ClCompile Include="..\core\regionvm_selection.cc">
@@ -122,6 +128,9 @@
     <ClInclude Include="..\core\regionvm_interfaces.h">
       <Filter>src</Filter>
     </ClInclude>
+    <ClInclude Include="..\core\regionvm_frontend.h">
+      <Filter>src</Filter>
+    </ClInclude>
     <ClInclude Include="..\core\regionvm_product.h">
       <Filter>src</Filter>
     </ClInclude>
@@ -129,6 +138,9 @@
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="..\core\regionvm_report.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="..\core\regionvm_regions.h">
       <Filter>src</Filter>
     </ClInclude>
     <ClInclude Include="..\core\regionvm_selection.h">

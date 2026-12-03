@@ -114,7 +114,7 @@ class ConsoleTests(unittest.TestCase):
         sentinel = b"existing protected program"
         output_path.write_bytes(sentinel)
         cases = (
-            ("", b"[backend-not-ready]"),
+            ("", b"[unsupported-source-transfer]"),
             ("member:setNeedCompile(false)", b"[region-selection-conflict]"),
             ("member:destroy()", b"[region-selection-conflict]"),
             ("member:destroy()\nassert(functions:addByAddress(0x140001000))", b"[region-selection-conflict]"),
@@ -280,7 +280,7 @@ class ConsoleTests(unittest.TestCase):
     def test_regionvm_external_script_report_records_actual_hooks_and_inputs(self):
         fixtures = Path(__file__).resolve().parents[1] / "fixtures"
         input_path = self.cwd / "app.exe"
-        shutil.copyfile(fixtures / "seh-x64", input_path)
+        shutil.copyfile(fixtures / "win64-app-msvc-amd64", input_path)
         project = self.cwd / "order.vmp"
         seed = "0123456789abcdef" * 4
         project.write_text(
@@ -324,6 +324,15 @@ class ConsoleTests(unittest.TestCase):
             self.assertRegex(evidence["configuration_sha256"], r"^[0-9a-f]{64}$")
             self.assertIsNone(evidence["output_sha256"])
             self.assertEqual(evidence["observed_hooks"], ["top-level", "OnBeforeCompilation"])
+            source = json.loads((run / evidence["source_analysis_file"]).read_text(encoding="utf-8"))
+            self.assertEqual(source["run_id"], run.name)
+            self.assertTrue(source["accepted"])
+            self.assertEqual(source["input_sha256"], evidence["input_sha256"])
+            entry = next(row for row in source["instructions"] if row["rva"] == 0x1000)
+            source_bytes = bytes.fromhex(entry["bytes"])
+            offset = entry["file_offset"]
+            self.assertEqual(entry["region_id"], "order")
+            self.assertEqual(source_bytes, input_path.read_bytes()[offset:offset + len(source_bytes)])
             self.assertEqual(coverage["denominator"]["frozen"], 1)
             self.assertIsNone(coverage["denominator"]["verified"])
             self.assertEqual(coverage["records"][0]["source_rva"], 0x1000)

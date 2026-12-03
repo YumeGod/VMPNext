@@ -32,7 +32,7 @@
     {
       "capability_id": "regional-control",
       "stage": "M2–M5",
-      "state": "Pending",
+      "state": "In Progress",
       "required_forms": [
         "Jcc, SETcc, CMOVcc, direct JMP/CALL, near RET",
         "Multi-entry and multi-exit regions, resolved finite indirect sets, loops, internal calls, recursion"
@@ -49,9 +49,17 @@
       "required_negative_cases": [
         "Unknown edge or middle-of-instruction entry"
       ],
-      "implementation": [],
-      "positive_tests": [],
-      "negative_tests": [],
+      "implementation": ["core/regionvm_frontend.cc", "core/regionvm_regions.cc", "core/regionvm_product.cc"],
+      "positive_tests": [
+        "tests/regionvm/fixtures/source-ownership/projects/loop-private-call.vmp",
+        "tests/regionvm/fixtures/source-ownership/projects/one-owner-shared-tail.vmp",
+        "tests/regionvm/fixtures/source-ownership/projects/bounded-indirect-table.vmp"
+      ],
+      "negative_tests": [
+        "tests/regionvm/fixtures/source-ownership/contract.json",
+        "tests/core/regionvm_regions_tests.cc"
+      ],
+      "source_analysis_evidence": ["tmp/regionvm/m2-ownership-debug-main/fixture/console/source-ownership-console.json", "tmp/regionvm/m2-ownership-debug-main-business/public-ownership-check.json"],
       "product_evidence": []
     },
     {

@@ -1904,6 +1904,9 @@ bool Core::Compile()
 	report.script_sha256.clear();
 	report.output_sha256.clear();
 	report.observed_hooks.clear();
+	report.source_analysis.reset();
+	report.ownership_plan.reset();
+	report.source_analysis_complete = false;
 	for (regionvm::ReportMember &member : report.members)
 		member.frozen = false;
 	regionvm_report_attempted_ = false;
@@ -1999,11 +2002,24 @@ bool Core::CompileProject()
 	output_architecture_ = NULL;
 	regionvm::BuildContext regionvm_build(*regionvm_selection_);
 	if (is_regionvm) {
-		regionvm_result_->stage = "project-script";
 		if (!input_file_ || input_file_->count() != 1) {
 			Notify(mtError, NULL, "[unsupported-regionvm-input] RegionVM requires a native user-mode AMD64 PE32+ input");
 			return false;
 		}
+#ifdef _WIN32
+		regionvm_result_->stage = "source-snapshot";
+		regionvm_build.source_architecture = input_file_->item(0);
+		if (!regionvm::CaptureSourceImage(*regionvm_build.source_architecture, regionvm_build.source_image, regionvm_build.error)) {
+			NotifyProjectError(project_file_name_, regionvm_build.error);
+			return false;
+		}
+		if (regionvm_build.source_image.input_sha256 != regionvm_result_->input_sha256) {
+			SetRegionVMFailure("source-snapshot-mismatch", "The source capture does not match the input digest");
+			Notify(mtError, NULL, "[source-snapshot-mismatch] " + regionvm_result_->detail);
+			return false;
+		}
+#endif
+		regionvm_result_->stage = "project-script";
 		if (!regionvm::RunProjectScript(*input_file_->item(0), *script_, regionvm_build)) {
 			if (!regionvm_build.error.reason.empty())
 				NotifyProjectError(project_file_name_, regionvm_build.error);
@@ -2174,12 +2190,15 @@ bool Core::CompileRegionVM(CompileOptions &options)
 	regionvm::BuildContext &build = *options.regionvm_build;
 	report.stage = "before-compilation";
 	const bool compiled = stage->Compile(options);
+	report.source_analysis = build.source_analysis;
+	report.ownership_plan = build.ownership_plan;
+	report.source_analysis_complete = build.source_analysis_complete;
 	if (report.reason == "frozen-regionvm-config") {
 		Notify(mtError, NULL, "[frozen-regionvm-config] " + report.detail);
 		return false;
 	}
 	if (!build.frozen_members.empty()) {
-		report.stage = "backend";
+		report.stage = build.ownership_plan && build.ownership_plan->accepted ? "backend" : "source-analysis";
 		for (size_t index = 0; index < build.frozen_members.size(); ++index) {
 			regionvm::ReportMember &member = report.members.at(index);
 			member.frozen = true;

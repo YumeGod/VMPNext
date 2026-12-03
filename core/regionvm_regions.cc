@@ -1,0 +1,496 @@
+#include "regionvm_regions.h"
+#include "regionvm_selection.h"
+
+#include <algorithm>
+#include <deque>
+#include <set>
+#include <tuple>
+
+namespace regionvm {
+namespace {
+
+using EdgeList = std::vector<const SourceControlEdge *>;
+using EdgeIndex = std::map<uint32_t, EdgeList>;
+using MemberIndex = std::map<uint32_t, const SelectedMember *>;
+using EntryIndex = std::map<uint32_t, RegionEntry>;
+using TargetSetIndex = std::map<uint32_t, const SourceTargetSet *>;
+
+bool IsIndirect(SourceEdgeKind kind)
+{
+	return kind == SourceEdgeKind::IndirectJump || kind == SourceEdgeKind::IndirectCall;
+}
+
+bool IsCall(SourceEdgeKind kind)
+{
+	return kind == SourceEdgeKind::DirectCall || kind == SourceEdgeKind::IndirectCall;
+}
+
+bool IsImport(SourceEdgeKind kind)
+{
+	return kind == SourceEdgeKind::ImportCall || kind == SourceEdgeKind::ImportJump;
+}
+
+bool HasCodeTarget(const SourceControlEdge &edge)
+{
+	return edge.has_target && !IsImport(edge.kind) && edge.kind != SourceEdgeKind::Return;
+}
+
+bool EdgeOrder(const SourceControlEdge *left, const SourceControlEdge *right)
+{
+	return std::tie(left->kind, left->has_target, left->target_rva, left->has_table_slot, left->table_slot_rva) <
+		std::tie(right->kind, right->has_target, right->target_rva, right->has_table_slot, right->table_slot_rva);
+}
+
+const SourceInstruction *ContainingInstruction(const SourceAnalysis &source, uint32_t rva)
+{
+	auto candidate = source.instructions.lower_bound(rva);
+	while (candidate != source.instructions.begin()) {
+		--candidate;
+		const uint32_t offset = rva - candidate->first;
+		if (offset >= 15)
+			break;
+		if (offset < candidate->second.bytes.size())
+			return &candidate->second;
+	}
+	return nullptr;
+}
+
+const SourceFunctionRange *FunctionRangeAt(const SourceAnalysis &source, uint32_t rva)
+{
+	for (const SourceFunctionRange &range : source.function_ranges) {
+		if (range.begin_rva == rva)
+			return &range;
+	}
+	return nullptr;
+}
+
+bool IsVerifiedEntry(const SourceAnalysis &source, uint32_t rva)
+{
+	const auto instruction = source.instructions.find(rva);
+	return instruction != source.instructions.end() && instruction->second.rva == rva &&
+		!instruction->second.bytes.empty() && instruction->second.bytes.size() <= 15 &&
+		!ContainingInstruction(source, rva);
+}
+
+class OwnershipBuilder {
+public:
+	OwnershipBuilder(const SourceAnalysis &source, const SelectionPlan &selection,
+		RegionOwnershipPlan &plan, ProjectError &error);
+	bool Build();
+
+private:
+	bool Fail(const std::string &reason, const std::string &detail, uint32_t rva,
+		const SelectedMember *member = nullptr, const uint32_t *conflict = nullptr);
+	bool CheckMemberEntry(const SelectedMember &member);
+	bool CheckTargetSet(uint32_t dispatch_rva, const EdgeList &edges, const SelectedMember &member);
+	bool ClaimFrom(const SelectedMember &member, uint32_t entry_rva);
+	bool AddExplicitEntries();
+	bool AddMetadataEntries();
+	bool ClassifyEdges();
+	void FindCycles();
+	void AddEntry(uint32_t rva, const SourceRoot *root, const uint32_t *outside);
+	bool IsOwnedTableSlot(const SourceRoot &root, const OwnedSourceInstruction &target) const;
+	const OwnedSourceInstruction *FindOwner(uint32_t rva) const;
+
+	const SourceAnalysis &source_;
+	const SelectionPlan &selection_;
+	RegionOwnershipPlan &plan_;
+	ProjectError &error_;
+	EdgeIndex outgoing_;
+	MemberIndex members_;
+	EntryIndex public_entries_;
+	TargetSetIndex target_sets_;
+	std::map<uint32_t, const SourceControlEdge *> proved_slots_;
+};
+
+OwnershipBuilder::OwnershipBuilder(const SourceAnalysis &source, const SelectionPlan &selection,
+	RegionOwnershipPlan &plan, ProjectError &error)
+	: source_(source), selection_(selection), plan_(plan), error_(error)
+{
+	for (const SourceControlEdge &edge : source_.edges)
+		outgoing_[edge.from_rva].push_back(&edge);
+	for (auto &entry : outgoing_)
+		std::sort(entry.second.begin(), entry.second.end(), EdgeOrder);
+}
+
+bool OwnershipBuilder::Fail(const std::string &reason, const std::string &detail, uint32_t rva,
+	const SelectedMember *member, const uint32_t *conflict)
+{
+	SourceDiagnostic diagnostic;
+	diagnostic.reason = reason;
+	diagnostic.detail = detail;
+	diagnostic.source_rva = rva;
+	diagnostic.has_source_rva = true;
+	if (conflict) {
+		diagnostic.conflicting_rva = *conflict;
+		diagnostic.has_conflicting_rva = true;
+	}
+	plan_.diagnostics.push_back(diagnostic);
+	std::string selector = "RVA=" + project_xml::FormatRva(rva);
+	if (conflict)
+		selector += ", related RVA=" + project_xml::FormatRva(*conflict);
+	if (member)
+		selector = "Region=" + member->region_id + ", " + member->selector.raw + ", " + selector;
+	return project_xml::Fail(error_, member ? member->selector.location : SourceLocation(), reason, detail, selector);
+}
+
+bool OwnershipBuilder::CheckMemberEntry(const SelectedMember &member)
+{
+	if (const auto *containing = ContainingInstruction(source_, member.rva)) {
+		return Fail("member-not-instruction-boundary", "Member points inside an instruction decoded from the original image",
+			member.rva, &member, &containing->rva);
+	}
+	for (const SourceDiagnostic &diagnostic : source_.diagnostics) {
+		if (!diagnostic.has_source_rva || diagnostic.source_rva != member.rva)
+			continue;
+		if (diagnostic.has_conflicting_rva && diagnostic.conflicting_rva < member.rva &&
+			member.rva - diagnostic.conflicting_rva < 15 &&
+			(diagnostic.reason.find("overlap") != std::string::npos || diagnostic.reason.find("instruction-boundary") != std::string::npos)) {
+			return Fail("member-not-instruction-boundary", "Member overlaps an instruction decoded from another entry",
+				member.rva, &member, &diagnostic.conflicting_rva);
+		}
+	}
+	if (!IsVerifiedEntry(source_, member.rva))
+		return Fail("unproven-member-entry", "Member has no instruction decoded from the original image", member.rva, &member);
+	return true;
+}
+
+bool OwnershipBuilder::CheckTargetSet(uint32_t dispatch_rva, const EdgeList &edges, const SelectedMember &member)
+{
+	const auto proof = target_sets_.find(dispatch_rva);
+	if (proof == target_sets_.end() || proof->second->targets.empty())
+		return Fail("unresolved-indirect-target", "The selected region has an indirect transfer without a complete finite target proof", dispatch_rva, &member);
+	const SourceTargetSet &set = *proof->second;
+	if (set.slot_size != 8 || !IsVerifiedEntry(source_, set.guard_rva) || !IsVerifiedEntry(source_, set.index_definition_rva))
+		return Fail("invalid-indirect-target-proof", "The bounded dispatch evidence does not identify original guard and index instructions", dispatch_rva, &member);
+
+	std::map<uint32_t, const SourceControlEdge *> slots;
+	for (const SourceControlEdge *edge : edges) {
+		if (!IsIndirect(edge->kind))
+			continue;
+		if (!edge->has_target || !edge->has_table_slot || !slots.emplace(edge->table_slot_rva, edge).second)
+			return Fail("invalid-indirect-target-proof", "Each feasible table slot must have exactly one decoded target edge", dispatch_rva, &member);
+	}
+	if (slots.size() != set.targets.size())
+		return Fail("invalid-indirect-target-proof", "The target edges do not cover the entire proved table", dispatch_rva, &member);
+	for (size_t index = 0; index < set.targets.size(); ++index) {
+		const uint64_t slot_rva = uint64_t(set.table_rva) + uint64_t(index) * set.slot_size;
+		const auto slot = slot_rva <= uint32_t(-1) ? slots.find(static_cast<uint32_t>(slot_rva)) : slots.end();
+		if (slot == slots.end() || slot->second->target_rva != set.targets[index])
+			return Fail("invalid-indirect-target-proof", "A bounded table slot does not agree with its recorded target", dispatch_rva, &member);
+		const auto inserted = proved_slots_.emplace(slot->first, slot->second);
+		if (!inserted.second && inserted.first->second->from_rva != dispatch_rva)
+			return Fail("shared-indirect-target-table", "The same table slot is used by distinct selected dispatches", dispatch_rva, &member);
+	}
+	return true;
+}
+
+const OwnedSourceInstruction *OwnershipBuilder::FindOwner(uint32_t rva) const
+{
+	const auto entry = plan_.instructions.find(rva);
+	return entry == plan_.instructions.end() ? nullptr : &entry->second;
+}
+
+bool OwnershipBuilder::ClaimFrom(const SelectedMember &member, uint32_t entry_rva)
+{
+	const SourceFunctionRange *member_range = FunctionRangeAt(source_, member.rva);
+	std::deque<uint32_t> pending{entry_rva};
+	std::set<uint32_t> visited;
+	while (!pending.empty()) {
+		const uint32_t rva = pending.front();
+		pending.pop_front();
+		if (!visited.insert(rva).second)
+			continue;
+		if (!IsVerifiedEntry(source_, rva)) {
+			const auto *containing = ContainingInstruction(source_, rva);
+			return Fail(containing ? "edge-not-instruction-boundary" : "undecoded-region-target",
+				"A selected control path does not reach an original instruction boundary", rva, &member,
+				containing ? &containing->rva : nullptr);
+		}
+
+		OwnedSourceInstruction &claim = plan_.instructions[rva];
+		if (!claim.region_id.empty() && claim.region_id != member.region_id) {
+			return Fail("conflicting-region-ownership", "Original instruction is reachable from members of both " +
+				claim.region_id + " and " + member.region_id, rva, &member, &claim.member_rvas.front());
+		}
+		claim.region_id = member.region_id;
+		if (std::find(claim.member_rvas.begin(), claim.member_rvas.end(), member.rva) == claim.member_rvas.end())
+			claim.member_rvas.push_back(member.rva);
+
+		const auto row = outgoing_.find(rva);
+		if (row == outgoing_.end() || row->second.empty()) {
+			for (const SourceDiagnostic &diagnostic : source_.diagnostics) {
+				if (diagnostic.has_source_rva && diagnostic.source_rva == rva && diagnostic.reason == "unsupported-source-transfer")
+					return Fail(diagnostic.reason, diagnostic.detail, rva, &member);
+			}
+			return Fail("missing-region-successor", "The source analysis did not account for this selected instruction's successors", rva, &member);
+		}
+		const EdgeList &edges = row->second;
+		if (std::any_of(edges.begin(), edges.end(), [](const SourceControlEdge *edge) { return IsIndirect(edge->kind); }) &&
+			!CheckTargetSet(rva, edges, member))
+			return false;
+
+		for (const SourceControlEdge *edge : edges) {
+			if (edge->kind == SourceEdgeKind::Return)
+				continue;
+			if (!edge->has_target)
+				return Fail("unresolved-region-edge", "A selected source instruction has an unresolved control edge", rva, &member);
+			if (IsImport(edge->kind))
+				continue;
+			if (const auto *containing = ContainingInstruction(source_, edge->target_rva)) {
+				return Fail("edge-not-instruction-boundary", "A selected edge targets the interior of an original instruction",
+					edge->target_rva, &member, &containing->rva);
+			}
+			const auto target_member = members_.find(edge->target_rva);
+			if (target_member != members_.end() && target_member->second != &member) {
+				if (IsCall(edge->kind))
+					continue;
+				if (target_member->second->region_id != member.region_id)
+					return Fail("cross-region-control-edge", "A non-call transfer enters a separately selected region",
+						rva, &member, &edge->target_rva);
+			}
+			const bool local_call = member_range && edge->target_rva >= member_range->begin_rva &&
+				edge->target_rva < member_range->end_rva;
+			if (!IsCall(edge->kind) || local_call)
+				pending.push_back(edge->target_rva);
+		}
+	}
+	return true;
+}
+
+void OwnershipBuilder::AddEntry(uint32_t rva, const SourceRoot *root, const uint32_t *outside)
+{
+	RegionEntry &entry = public_entries_[rva];
+	entry.region_id = plan_.instructions.at(rva).region_id;
+	entry.rva = rva;
+	if (root)
+		entry.sources.push_back(*root);
+	if (outside && std::find(entry.outside_predecessors.begin(), entry.outside_predecessors.end(), *outside) == entry.outside_predecessors.end())
+		entry.outside_predecessors.push_back(*outside);
+}
+
+bool OwnershipBuilder::AddExplicitEntries()
+{
+	for (const SourceRoot &root : source_.roots) {
+		if (root.kind != SourceRootKind::ExplicitExternalEntry)
+			continue;
+		const auto found = members_.find(root.origin_rva);
+		if (found == members_.end())
+			return Fail("unproven-external-entry", "The explicit entry has no selected member origin", root.rva, nullptr, &root.origin_rva);
+		const SelectedMember &member = *found->second;
+		if (!IsVerifiedEntry(source_, root.rva))
+			return Fail("entry-not-instruction-boundary", "The explicit external entry is not an original instruction boundary", root.rva, &member);
+		const OwnedSourceInstruction *owner = FindOwner(root.rva);
+		const bool reachable_from_member = owner && std::find(owner->member_rvas.begin(), owner->member_rvas.end(), member.rva) != owner->member_rvas.end();
+		const SourceFunctionRange *range = FunctionRangeAt(source_, member.rva);
+		const bool inside_function_range = range && root.rva >= range->begin_rva && root.rva < range->end_rva;
+		if (!reachable_from_member && !inside_function_range)
+			return Fail("unproven-external-entry", "The explicit entry is outside the member's proven code", root.rva, &member);
+		if (owner && owner->region_id != member.region_id)
+			return Fail("conflicting-region-ownership", "The explicit entry targets code assigned to another region", root.rva, &member);
+		if (!reachable_from_member && !ClaimFrom(member, root.rva))
+			return false;
+		AddEntry(root.rva, &root, nullptr);
+	}
+	return true;
+}
+
+bool OwnershipBuilder::IsOwnedTableSlot(const SourceRoot &root, const OwnedSourceInstruction &target) const
+{
+	if (root.kind != SourceRootKind::BaseRelocation)
+		return false;
+	const auto slot = proved_slots_.find(root.origin_rva);
+	if (slot == proved_slots_.end() || slot->second->target_rva != root.rva)
+		return false;
+	const auto proof = target_sets_.find(slot->second->from_rva);
+	if (proof == target_sets_.end() || !proof->second->slots_only_proven_local)
+		return false;
+	const OwnedSourceInstruction *dispatch = FindOwner(slot->second->from_rva);
+	return dispatch && dispatch->region_id == target.region_id;
+}
+
+bool OwnershipBuilder::AddMetadataEntries()
+{
+	for (const SourceRoot &root : source_.roots) {
+		if (!root.external_ingress || root.kind == SourceRootKind::ExplicitExternalEntry)
+			continue;
+		if (const auto *containing = ContainingInstruction(source_, root.rva)) {
+			if (FindOwner(containing->rva))
+				return Fail("entry-not-instruction-boundary", "External metadata points into a selected instruction", root.rva, nullptr, &containing->rva);
+		}
+		const OwnedSourceInstruction *owner = FindOwner(root.rva);
+		if (!owner || IsOwnedTableSlot(root, *owner))
+			continue;
+		if (!members_.count(root.rva) && !public_entries_.count(root.rva))
+			return Fail("external-entry-into-private-code", "External metadata exposes a private instruction without an approved entry", root.rva, nullptr, &root.origin_rva);
+		AddEntry(root.rva, &root, nullptr);
+	}
+	return true;
+}
+
+bool OwnershipBuilder::ClassifyEdges()
+{
+	for (const auto &outgoing : outgoing_) {
+		const OwnedSourceInstruction *source_owner = FindOwner(outgoing.first);
+		for (const SourceControlEdge *edge : outgoing.second) {
+			const OwnedSourceInstruction *target_owner = HasCodeTarget(*edge) ? FindOwner(edge->target_rva) : nullptr;
+			RegionControlEdge classified;
+			classified.source = *edge;
+			if (source_owner)
+				classified.source_region = source_owner->region_id;
+			if (target_owner)
+				classified.target_region = target_owner->region_id;
+
+			if (HasCodeTarget(*edge)) {
+				if (const auto *containing = ContainingInstruction(source_, edge->target_rva)) {
+					if (source_owner || FindOwner(containing->rva))
+						return Fail("edge-not-instruction-boundary", "A direct or proved indirect edge targets the interior of a selected instruction",
+							edge->target_rva, nullptr, &edge->from_rva);
+				}
+			}
+			if (target_owner && (!source_owner || source_owner->region_id != target_owner->region_id)) {
+				if (!members_.count(edge->target_rva) && !public_entries_.count(edge->target_rva))
+					return Fail("external-edge-into-private-code", "A transfer from outside the region targets an instruction without an approved entry",
+						edge->target_rva, nullptr, &edge->from_rva);
+				if (edge->kind == SourceEdgeKind::Fallthrough || edge->kind == SourceEdgeKind::BranchNotTaken ||
+					edge->kind == SourceEdgeKind::CallContinuation)
+					return Fail("external-fallthrough-into-region", "An outside fallthrough does not establish a callable region entry",
+						edge->target_rva, nullptr, &edge->from_rva);
+				AddEntry(edge->target_rva, nullptr, &edge->from_rva);
+				classified.kind = source_owner ? RegionEdgeKind::InterRegionCall : RegionEdgeKind::PublicIngress;
+			} else if (source_owner) {
+				if (edge->kind == SourceEdgeKind::Return)
+					classified.kind = RegionEdgeKind::Return;
+				else if (target_owner)
+					classified.kind = IsCall(edge->kind) ? RegionEdgeKind::PrivateCall : RegionEdgeKind::PrivateControl;
+				else if (edge->kind == SourceEdgeKind::ImportJump)
+					classified.kind = RegionEdgeKind::ExternalJump;
+				else if (edge->kind == SourceEdgeKind::ImportCall || (IsCall(edge->kind) && IsVerifiedEntry(source_, edge->target_rva)))
+					classified.kind = RegionEdgeKind::ExternalCall;
+				else
+					return Fail("unproved-region-boundary", "A selected transfer has neither owned control flow nor an established external call target",
+						edge->from_rva, nullptr, &edge->target_rva);
+			} else if (!edge->has_target && edge->kind != SourceEdgeKind::Return) {
+				classified.kind = RegionEdgeKind::UnresolvedOutside;
+			}
+			plan_.edges.push_back(std::move(classified));
+		}
+	}
+	return true;
+}
+
+void OwnershipBuilder::FindCycles()
+{
+	std::map<uint32_t, std::vector<uint32_t>> forward, reverse;
+	for (const RegionControlEdge &edge : plan_.edges) {
+		if (edge.kind != RegionEdgeKind::PrivateControl)
+			continue;
+		forward[edge.source.from_rva].push_back(edge.source.target_rva);
+		reverse[edge.source.target_rva].push_back(edge.source.from_rva);
+	}
+	std::vector<uint32_t> postorder;
+	std::set<uint32_t> visited;
+	for (const auto &instruction : plan_.instructions) {
+		if (!visited.insert(instruction.first).second)
+			continue;
+		std::vector<std::pair<uint32_t, size_t>> stack{{instruction.first, 0}};
+		while (!stack.empty()) {
+			auto &frame = stack.back();
+			const auto &next = forward[frame.first];
+			if (frame.second == next.size()) {
+				postorder.push_back(frame.first);
+				stack.pop_back();
+			} else {
+				const uint32_t target = next[frame.second++];
+				if (visited.insert(target).second)
+					stack.emplace_back(target, 0);
+			}
+		}
+	}
+
+	std::map<uint32_t, size_t> cyclic_membership;
+	visited.clear();
+	for (auto root = postorder.rbegin(); root != postorder.rend(); ++root) {
+		if (!visited.insert(*root).second)
+			continue;
+		RegionCycle component;
+		component.region_id = plan_.instructions.at(*root).region_id;
+		component.instruction_rvas.push_back(*root);
+		for (size_t index = 0; index < component.instruction_rvas.size(); ++index) {
+			for (uint32_t ancestor : reverse[component.instruction_rvas[index]]) {
+				if (visited.insert(ancestor).second)
+					component.instruction_rvas.push_back(ancestor);
+			}
+		}
+		const auto &next = forward[*root];
+		if (component.instruction_rvas.size() == 1 && std::find(next.begin(), next.end(), *root) == next.end())
+			continue;
+		std::sort(component.instruction_rvas.begin(), component.instruction_rvas.end());
+		for (uint32_t rva : component.instruction_rvas)
+			cyclic_membership.emplace(rva, plan_.cycles.size());
+		plan_.cycles.push_back(std::move(component));
+	}
+	for (RegionControlEdge &edge : plan_.edges) {
+		if (edge.kind != RegionEdgeKind::PrivateControl)
+			continue;
+		const auto from = cyclic_membership.find(edge.source.from_rva);
+		const auto to = cyclic_membership.find(edge.source.target_rva);
+		edge.within_cycle = from != cyclic_membership.end() && to != cyclic_membership.end() && from->second == to->second;
+	}
+}
+
+bool OwnershipBuilder::Build()
+{
+	for (const SelectedMember &member : selection_.members) {
+		if (!members_.emplace(member.rva, &member).second)
+			return Fail("duplicate-region-member", "The same original entry was selected twice", member.rva, &member);
+	}
+	if (members_.empty())
+		return project_xml::Fail(error_, SourceLocation(), "empty-region-selection", "No selected members to plan");
+	for (const auto &member : members_) {
+		if (!CheckMemberEntry(*member.second))
+			return false;
+	}
+	for (const SourceTargetSet &set : source_.complete_target_sets) {
+		if (!target_sets_.emplace(set.dispatch_rva, &set).second)
+			return Fail("invalid-indirect-target-proof", "Two target proofs were supplied for a single dispatch", set.dispatch_rva);
+	}
+	for (const auto &member : members_) {
+		if (!ClaimFrom(*member.second, member.first))
+			return false;
+	}
+	if (!AddExplicitEntries() || !AddMetadataEntries() || !ClassifyEdges())
+		return false;
+	for (auto &entry : public_entries_)
+		plan_.public_entries.push_back(std::move(entry.second));
+	FindCycles();
+	plan_.accepted = true;
+	return true;
+}
+
+} // namespace
+
+bool BuildRegionOwnership(const SourceAnalysis &source, const SelectionPlan &selection,
+	RegionOwnershipPlan &plan, ProjectError &error)
+{
+	plan = RegionOwnershipPlan();
+	return OwnershipBuilder(source, selection, plan, error).Build();
+}
+
+const char *RegionEdgeKindName(RegionEdgeKind kind)
+{
+	switch (kind) {
+	case RegionEdgeKind::Outside: return "outside";
+	case RegionEdgeKind::UnresolvedOutside: return "unresolved-outside";
+	case RegionEdgeKind::PrivateControl: return "private-control";
+	case RegionEdgeKind::PrivateCall: return "private-call";
+	case RegionEdgeKind::PublicIngress: return "public-ingress";
+	case RegionEdgeKind::InterRegionCall: return "inter-region-call";
+	case RegionEdgeKind::ExternalCall: return "external-call";
+	case RegionEdgeKind::ExternalJump: return "external-jump";
+	case RegionEdgeKind::Return: return "return";
+	}
+	return "unknown";
+}
+
+} // namespace regionvm

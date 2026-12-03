@@ -5,14 +5,16 @@
 #include "objects.h"
 #include "osutils.h"
 #include "streams.h"
+#include "regionvm_regions.h"
 
 #include <bcrypt.h>
 #include <sddl.h>
-#include <shlobj.h>
+#include <shlobj_core.h>
 
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <tuple>
 #include <utility>
 
 #pragma comment(lib, "bcrypt.lib")
@@ -170,6 +172,7 @@ std::string EvidenceJson(const BuildResult &result, const std::string &id)
 		",\n  \"script_sha256\": " + StringValue(result.script_sha256) +
 		",\n  \"output_sha256\": " + StringValue(result.output_sha256) +
 		",\n  \"product_pe_sha256\": " + StringValue(result.output_sha256) +
+		",\n  \"source_analysis_file\": " + (result.source_analysis ? "\"source-analysis.json\"" : "null") +
 		",\n  \"observed_hooks\": [";
 	const char *separator = "";
 	for (const auto &hook : result.observed_hooks) {
@@ -212,6 +215,183 @@ std::string CoverageJson(const BuildResult &result, const std::string &id)
 			", \"detail\": " + StringValue(result.detail) + "}";
 	}
 	json += "\n  ]\n}\n";
+	return json;
+}
+
+const char *SourceRootName(SourceRootKind kind)
+{
+	switch (kind) {
+	case SourceRootKind::ImageEntry: return "image-entry";
+	case SourceRootKind::CoffSymbol: return "coff-symbol";
+	case SourceRootKind::MapSymbol: return "map-symbol";
+	case SourceRootKind::LoadedSymbol: return "loaded-symbol";
+	case SourceRootKind::Export: return "export";
+	case SourceRootKind::ExportData: return "export-data";
+	case SourceRootKind::ExportForwarder: return "export-forwarder";
+	case SourceRootKind::BaseRelocation: return "base-relocation";
+	case SourceRootKind::GuardCf: return "guard-cf";
+	case SourceRootKind::TlsCallback: return "tls-callback";
+	case SourceRootKind::UnwindFunction: return "unwind-function";
+	case SourceRootKind::UnwindHandler: return "unwind-handler";
+	case SourceRootKind::UnwindChained: return "unwind-chained";
+	case SourceRootKind::Member: return "member";
+	case SourceRootKind::ExplicitExternalEntry: return "explicit-external-entry";
+	case SourceRootKind::RipCodeAddress: return "rip-code-address";
+	}
+	return "unknown";
+}
+
+const char *SourceEdgeName(SourceEdgeKind kind)
+{
+	switch (kind) {
+	case SourceEdgeKind::Fallthrough: return "fallthrough";
+	case SourceEdgeKind::BranchTaken: return "branch-taken";
+	case SourceEdgeKind::BranchNotTaken: return "branch-not-taken";
+	case SourceEdgeKind::DirectJump: return "direct-jump";
+	case SourceEdgeKind::DirectCall: return "direct-call";
+	case SourceEdgeKind::CallContinuation: return "call-continuation";
+	case SourceEdgeKind::IndirectJump: return "indirect-jump";
+	case SourceEdgeKind::IndirectCall: return "indirect-call";
+	case SourceEdgeKind::ImportCall: return "import-call";
+	case SourceEdgeKind::ImportJump: return "import-jump";
+	case SourceEdgeKind::Return: return "return";
+	}
+	return "unknown";
+}
+
+template <typename Items, typename Encode>
+void AppendArray(std::string &json, const Items &items, Encode encode)
+{
+	json += '[';
+	const char *separator = "";
+	for (const auto &item : items) {
+		json += separator;
+		encode(json, item);
+		separator = ",";
+	}
+	json += ']';
+}
+
+void AppendRvas(std::string &json, const std::vector<uint32_t> &rvas)
+{
+	AppendArray(json, rvas, [](std::string &text, uint32_t rva) { text += std::to_string(rva); });
+}
+
+std::string SourceText(const std::string &text)
+{
+	if (ValidUtf8(text))
+		return StringValue(text);
+	return JsonString("hex:" + Hex(reinterpret_cast<const uint8_t *>(text.data()), text.size()));
+}
+
+void AppendSourceRoot(std::string &json, const SourceRoot &root)
+{
+	json += "{\"rva\":" + std::to_string(root.rva) + ",\"kind\":" + JsonString(SourceRootName(root.kind)) +
+		",\"origin_rva\":" + std::to_string(root.origin_rva) + ",\"origin_file_offset\":" +
+		(root.has_origin_file_offset ? std::to_string(root.origin_file_offset) : "null") +
+		",\"is_code\":" + (root.is_code ? "true" : "false") +
+		",\"function_entry\":" + (root.function_entry ? "true" : "false") +
+		",\"external_ingress\":" + (root.external_ingress ? "true" : "false") + ",\"name\":" + SourceText(root.name) + "}";
+}
+
+using SourceEdgeIdentity = std::tuple<uint32_t, SourceEdgeKind, bool, uint32_t, bool, uint32_t>;
+
+SourceEdgeIdentity EdgeIdentity(const SourceControlEdge &edge)
+{
+	return std::make_tuple(edge.from_rva, edge.kind, edge.has_target, edge.target_rva, edge.has_table_slot, edge.table_slot_rva);
+}
+
+std::string SourceOwnershipJson(const BuildResult &result, const std::string &id)
+{
+	const SourceAnalysis &source = *result.source_analysis;
+	const RegionOwnershipPlan empty;
+	const RegionOwnershipPlan &plan = result.ownership_plan ? *result.ownership_plan : empty;
+	std::map<SourceEdgeIdentity, const RegionControlEdge *> classifications;
+	size_t unresolved_outside = 0;
+	for (const RegionControlEdge &edge : plan.edges) {
+		classifications.emplace(EdgeIdentity(edge.source), &edge);
+		if (edge.kind == RegionEdgeKind::UnresolvedOutside)
+			++unresolved_outside;
+	}
+	std::string json = "{\n  \"schema_version\":1,\n  \"scope\":\"build\",\n  \"schema_kind\":\"regionvm-source-ownership\",\n  \"run_id\":" + JsonString(id) +
+		",\n  \"input_sha256\":" + StringValue(source.input_sha256) + ",\n  \"map_sha256\":" + StringValue(source.map_sha256) +
+		",\n  \"source_analysis_complete\":" + (result.source_analysis_complete ? "true" : "false") +
+		",\n  \"accepted\":" + (plan.accepted ? "true" : "false") +
+		",\n  \"unproved_outside_transfers\":" + (plan.accepted ? std::to_string(unresolved_outside) : "null") +
+		",\n  \"ingress_rule\":\"Outside control transfers, exposed code addresses, and relocated pointers into owned code require an approved entry. Exact slots of an exclusively local proved table are internal. An unresolved outside transfer has an unknown target, with or without selected functions nearby.\"" +
+		",\n  \"instructions\":";
+	AppendArray(json, source.instructions, [&plan](std::string &text, const std::pair<const uint32_t, SourceInstruction> &item) {
+		const SourceInstruction &instruction = item.second;
+		const auto owner = plan.instructions.find(item.first);
+		text += "{\"rva\":" + std::to_string(item.first) + ",\"file_offset\":" + std::to_string(instruction.file_offset) +
+			",\"bytes\":" + JsonString(Hex(instruction.bytes.data(), instruction.bytes.size())) + ",\"opcode\":" + std::to_string(instruction.opcode) +
+			",\"region_id\":" + (owner == plan.instructions.end() ? "null" : StringValue(owner->second.region_id)) + ",\"member_rvas\":";
+		if (owner == plan.instructions.end())
+			text += "[]";
+		else
+			AppendRvas(text, owner->second.member_rvas);
+		text += '}';
+	});
+	json += ",\n  \"roots\":";
+	AppendArray(json, source.roots, AppendSourceRoot);
+	json += ",\n  \"edges\":";
+	AppendArray(json, source.edges, [&classifications](std::string &text, const SourceControlEdge &edge) {
+		const auto found = classifications.find(EdgeIdentity(edge));
+		const RegionControlEdge *classified = found == classifications.end() ? nullptr : found->second;
+		text += "{\"from_rva\":" + std::to_string(edge.from_rva) + ",\"target_rva\":" +
+			(edge.has_target ? std::to_string(edge.target_rva) : "null") + ",\"kind\":" + JsonString(SourceEdgeName(edge.kind)) +
+			",\"table_slot_rva\":" + (edge.has_table_slot ? std::to_string(edge.table_slot_rva) : "null") +
+			",\"classification\":" + (classified ? JsonString(RegionEdgeKindName(classified->kind)) : "null") +
+			",\"source_region\":" + (classified ? StringValue(classified->source_region) : "null") +
+			",\"target_region\":" + (classified ? StringValue(classified->target_region) : "null") +
+			",\"within_cycle\":" + (classified ? (classified->within_cycle ? "true" : "false") : "null") + "}";
+	});
+	json += ",\n  \"public_entries\":";
+	AppendArray(json, plan.public_entries, [](std::string &text, const RegionEntry &entry) {
+		text += "{\"rva\":" + std::to_string(entry.rva) + ",\"region_id\":" + StringValue(entry.region_id) + ",\"sources\":";
+		AppendArray(text, entry.sources, AppendSourceRoot);
+		text += ",\"outside_predecessors\":";
+		AppendRvas(text, entry.outside_predecessors);
+		text += '}';
+	});
+	json += ",\n  \"function_ranges\":";
+	AppendArray(json, source.function_ranges, [](std::string &text, const SourceFunctionRange &range) {
+		text += "{\"begin_rva\":" + std::to_string(range.begin_rva) + ",\"end_rva\":" + std::to_string(range.end_rva) +
+			",\"unwind_rva\":" + std::to_string(range.unwind_rva) + ",\"record_rva\":" + std::to_string(range.record_rva) + "}";
+	});
+	json += ",\n  \"imports\":";
+	AppendArray(json, source.imports_by_slot, [](std::string &text, const std::pair<const uint32_t, SourceImport> &item) {
+		const SourceImport &import = item.second;
+		text += "{\"iat_rva\":" + std::to_string(import.iat_rva) + ",\"lookup_rva\":" + std::to_string(import.lookup_rva) +
+			",\"descriptor_rva\":" + std::to_string(import.descriptor_rva) + ",\"library_name_rva\":" + std::to_string(import.library_name_rva) +
+			",\"iat_file_offset\":" + std::to_string(import.iat_file_offset) + ",\"library\":" + SourceText(import.library) +
+			",\"name\":" + SourceText(import.name) + ",\"member_name_rva\":" + (import.by_ordinal ? "null" : std::to_string(import.member_name_rva)) +
+			",\"ordinal\":" + (import.by_ordinal ? std::to_string(import.ordinal) : "null") + "}";
+	});
+	json += ",\n  \"complete_target_sets\":";
+	AppendArray(json, source.complete_target_sets, [](std::string &text, const SourceTargetSet &set) {
+		text += "{\"dispatch_rva\":" + std::to_string(set.dispatch_rva) + ",\"guard_rva\":" + std::to_string(set.guard_rva) +
+			",\"index_definition_rva\":" + std::to_string(set.index_definition_rva) + ",\"table_rva\":" + std::to_string(set.table_rva) +
+			",\"slot_size\":" + std::to_string(set.slot_size) + ",\"slots_only_proven_local\":" +
+			(set.slots_only_proven_local ? "true" : "false") + ",\"targets\":";
+		AppendRvas(text, set.targets);
+		text += '}';
+	});
+	json += ",\n  \"cycles\":";
+	AppendArray(json, plan.cycles, [](std::string &text, const RegionCycle &cycle) {
+		text += "{\"region_id\":" + StringValue(cycle.region_id) + ",\"instruction_rvas\":";
+		AppendRvas(text, cycle.instruction_rvas);
+		text += '}';
+	});
+	json += ",\n  \"diagnostics\":";
+	std::vector<SourceDiagnostic> diagnostics = source.diagnostics;
+	diagnostics.insert(diagnostics.end(), plan.diagnostics.begin(), plan.diagnostics.end());
+	AppendArray(json, diagnostics, [](std::string &text, const SourceDiagnostic &diagnostic) {
+		text += "{\"source_rva\":" + (diagnostic.has_source_rva ? std::to_string(diagnostic.source_rva) : "null") +
+			",\"conflicting_rva\":" + (diagnostic.has_conflicting_rva ? std::to_string(diagnostic.conflicting_rva) : "null") +
+			",\"reason\":" + SourceText(diagnostic.reason) + ",\"detail\":" + SourceText(diagnostic.detail) + "}";
+	});
+	json += "\n}\n";
 	return json;
 }
 
@@ -420,15 +600,21 @@ bool WriteBuildResult(BuildResult &result, const std::string &root, std::string 
 		return false;
 	std::wstring evidence;
 	std::wstring coverage;
+	std::wstring ownership;
 	std::string directory_utf8;
 	std::string evidence_json;
 	std::string coverage_json;
+	std::string ownership_json;
 	try {
 		evidence = Child(directory, L"evidence.json");
 		coverage = Child(directory, L"coverage.json");
 		directory_utf8 = os::ToUTF8(directory);
 		evidence_json = EvidenceJson(result, id);
 		coverage_json = CoverageJson(result, id);
+		if (result.source_analysis) {
+			ownership = Child(directory, L"source-analysis.json");
+			ownership_json = SourceOwnershipJson(result, id);
+		}
 	} catch (const std::exception &) {
 		RemoveDirectoryW(directory.c_str());
 		return Fail(error, "report-json-create");
@@ -439,6 +625,12 @@ bool WriteBuildResult(BuildResult &result, const std::string &root, std::string 
 	}
 	if (!WriteJson(coverage, coverage_json, error)) {
 		DeleteFileW(evidence.c_str());
+		RemoveDirectoryW(directory.c_str());
+		return false;
+	}
+	if (!ownership.empty() && !WriteJson(ownership, ownership_json, error)) {
+		DeleteFileW(evidence.c_str());
+		DeleteFileW(coverage.c_str());
 		RemoveDirectoryW(directory.c_str());
 		return false;
 	}
