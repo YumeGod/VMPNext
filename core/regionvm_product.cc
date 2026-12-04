@@ -695,7 +695,7 @@ bool AnalyzeRegionVMArchitecture(IArchitecture &architecture, const CompileOptio
 	build.source_verifications = std::make_shared<std::vector<SourceVerification>>();
 	for (const SourceRegionIR &region : *build.source_regions) {
 		build.CheckCancellation();
-		build.source_verifications->push_back(VerifySourceStructure(region, *build.ownership_plan));
+		build.source_verifications->push_back(VerifySourceStructure(region, *build.ownership_plan, *build.source_analysis));
 		const SourceVerification &result = build.source_verifications->back();
 		if (result.status == SourceVerificationStatus::InvalidStructure) {
 			if (result.rva)

@@ -346,6 +346,8 @@ M3.2 的源结构核对现在从原程序的指令归属清单出发，要求每
 
 ## 源语义与外部调用
 
+正常 Debug CLI 现在将原始 PE 解码结果交给源结构验证器。对显式从内存读取的标量 MOV、MOVZX，以及将寄存器或立即数写入内存的标量 MOV，每条原指令应当恰有一次相应方向和宽度的普通有序访问，允许未对齐。把原来的一字节读取换成两字节读取、写操作、零次访问或两次访问，或人为要求两字节对齐，都会在该原指令地址得到 `source-scalar-move-memory`。主仓 x64 Debug 的 18 项源 IR 测试通过。注册 CLI 从普通项目入口处理同一原始 DLL 的 8 个入口，两个区域覆盖 32 条指令。严格模式随后以 `backend-not-ready` 退出，保留了原有目标。构建命令、计时、测试和源存档见 `tmp/regionvm/scalar-memory-prefix-dev-01/main-debug-console.json`、`main-debug-unit.xml` 和 `main/ordinary-input/result.json`。
+
 M3.2 的构建侧工具 `tools/regionvm/verify_straightline_source.py` 可以为普通直线整数代码的整个正常执行路径建立独立证明。它读取注册 Debug 构建存档，对照原始 PE 字节和源 SSA，从每个公开入口分别推导访存及返回结果。主仓用锁定的 Z3 5.3.3 在 3 个原始 DLL 的 5 个入口上核对了有序写入、RAX 和 RET 读取。各入口的输入域均可满足，没有找到使两侧这些观察不同的输入。证明假设顺序执行、访存成功和入口通用寄存器各位已定义。循环、异常、外调和保护候选的等价仍待证明。
 
 一个例程向同一地址写两次。只在存档副本中改动第一次写入的源值后，求解器找到了首次写入不同的输入，第二次写入、最终 RAX 和 RET 读取仍逐位相同。另从两个区域的源存档副本中删去整区，工具返回未证明。主仓注册 Debug CLI 的构建计时、严格请求退出码和求解记录分别见 `tmp/regionvm/public-return-observations-dev-01/build-debug.json`、`committed-input/result.json`、`integrated-proof/result.json`。首次写入的模型与可重跑的 SMT-LIB 查询在 `integrated-proof/ordered-write/`。复现命令和参数见 [源回放说明](../../tests/regionvm/replay/README.md)。

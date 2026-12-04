@@ -751,7 +751,7 @@ SRetCalleeEvidence InspectSRetCallee(PEArchitecture &image, const std::string &d
 	if (!LiftSourceRegions(source, ownership, regions, error, SourceLiftMode::ScalarXmm) || regions.size() != 1)
 		return result;
 	const SourceRegionIR &region = regions.front();
-	if (VerifySourceStructure(region, ownership).status != SourceVerificationStatus::VerifiedStructure ||
+	if (VerifySourceStructure(region, ownership, source).status != SourceVerificationStatus::VerifiedStructure ||
 		region.entries.size() != 1 || region.entries.front().rva != entry_rva)
 		return result;
 	return SRetCalleeTrace(source, region, bytes).Run(ownership);
@@ -1097,7 +1097,7 @@ SynchronousCalleeEvidence InspectSynchronousCallee(PEArchitecture &image, const 
 	if (!AnalyzeSourceImage(image, snapshot, selection, {}, source, error) || !BuildSynchronousWrapper(source, entry, ownership, proof, callback != nullptr))
 		return proof;
 	if (!LiftSourceRegions(source, ownership, regions, error, SourceLiftMode::SynchronousCallback) || regions.size() != 1 ||
-		VerifySourceStructure(regions.front(), ownership).status == SourceVerificationStatus::InvalidStructure ||
+		VerifySourceStructure(regions.front(), ownership, source).status == SourceVerificationStatus::InvalidStructure ||
 		!ProveSynchronousWrapper(source, regions.front(), shape, callback ? &callback_shape : nullptr, callback ? callback->argument : 0, proof) ||
 		(!callback && !proof.unwind_divides.empty()))
 		return {};
@@ -1294,7 +1294,7 @@ SynchronousBodyEvidence InspectSynchronousCallbackEntry(const SourceAnalysis &so
 	ProjectError error;
 	if (!BuildSynchronousWrapper(source, entry_rva, ownership, proof, false) ||
 		!LiftSourceRegions(source, ownership, regions, error, SourceLiftMode::SynchronousCallback) || regions.size() != 1 ||
-		VerifySourceStructure(regions.front(), ownership).status != SourceVerificationStatus::VerifiedStructure ||
+		VerifySourceStructure(regions.front(), ownership, source).status != SourceVerificationStatus::VerifiedStructure ||
 		!ProveSynchronousWrapper(source, regions.front(), shape, nullptr, 0, proof))
 		return {};
 	return {std::make_shared<SourceRegionIR>(std::move(regions.front())), std::move(proof.stack_offsets),

@@ -1,5 +1,13 @@
 #include "precompiled.h"
 #include "regionvm_verify.h"
+#include "../runtime/common.h"
+#include "../runtime/crypto.h"
+#include "objects.h"
+#include "osutils.h"
+#include "streams.h"
+#include "files.h"
+#include "processors.h"
+#include "intel.h"
 
 #include <algorithm>
 #include <iterator>
@@ -96,6 +104,7 @@ void ForMachinePort(const SourceState &state, bool tracks_xmm, Action action)
 struct Verification {
 	const SourceRegionIR &ir;
 	const RegionOwnershipPlan &ownership;
+	const SourceAnalysis &source;
 	SourceVerification result;
 	std::map<SourceBlockId, std::set<SourceEdgeId>> predecessors;
 	std::map<SourceEdgeId, const SourceState *> entry_states;
@@ -105,11 +114,13 @@ struct Verification {
 	std::set<SourceValueId> restored_stacks;
 	bool unbound = false;
 
-	Verification(const SourceRegionIR &ir, const RegionOwnershipPlan &ownership) : ir(ir), ownership(ownership) {}
+	Verification(const SourceRegionIR &ir, const RegionOwnershipPlan &ownership, const SourceAnalysis &source)
+		: ir(ir), ownership(ownership), source(source) {}
 	void Check();
 	void CheckEdge(const SourceEdge &edge);
 	void CheckEntries();
 	void CheckBlock(const SourceBlock &block);
+	void CheckScalarMoveMemory(const SourceBlock &block, const SourceInstruction &original) const;
 	void CheckPhiBindings(const SourceBlock &block, const std::set<SourceEdgeId> &edges) const;
 	const SourceState &IncomingState(const SourceEdge &edge) const;
 	void CheckValue(const SourceValue &value, SourceValueId id) const;
@@ -794,12 +805,40 @@ void Verification::CheckPhiBindings(const SourceBlock &block, const std::set<Sou
 	}
 }
 
+void Verification::CheckScalarMoveMemory(const SourceBlock &block, const SourceInstruction &original) const
+{
+	if ((original.opcode != cmMov && original.opcode != cmMovzx) || (original.options & roLockPrefix))
+		return;
+
+	const auto &destination = original.operands[0];
+	const auto &input = original.operands[1];
+	const auto integer_register = [](const SourceOperand &operand) {
+		return operand.native_kind == otRegistr || operand.native_kind == otHiPartRegistr;
+	};
+	const bool load = integer_register(destination) && (input.native_kind & otMemory);
+	const bool store = original.opcode == cmMov && (destination.native_kind & otMemory) &&
+		(integer_register(input) || input.native_kind == otValue);
+	const auto &memory = load ? input : destination;
+	if ((!load && !store) || !ScalarWidth(memory.width))
+		return;
+
+	Require(!block.origin.substep && block.effects.size() == 1, "source-scalar-move-memory",
+		"An original scalar memory move requires exactly one effect in its primary block");
+	const auto &effect = ir.effects.at(block.effects.front().index);
+	Require(effect.kind == (load ? SourceEffectKind::Load : SourceEffectKind::Store) &&
+		effect.contract.width == memory.width && effect.contract.order == SourceMemoryOrder::ProgramOrder &&
+		effect.contract.required_alignment == 1, "source-scalar-move-memory",
+		"The scalar memory effect must match the original move direction and operand width, execute in program order and allow unaligned access");
+}
+
 void Verification::CheckBlock(const SourceBlock &block)
 {
 	result.rva = block.origin.instruction_rva;
 	const auto owner = ownership.instructions.find(result.rva);
 	Require(owner != ownership.instructions.end() && owner->second.region_id == ir.region_id &&
 		owner->second.member_rvas == block.origin.member_rvas, "source-block-ownership", "Source block has inconsistent original ownership");
+	const auto original = source.instructions.find(result.rva);
+	Require(original != source.instructions.end(), "source-block-ownership", "Source block has no original decoded instruction");
 	CheckState(block.input);
 	CheckState(block.output);
 	const auto proved_call = ir.private_unwind_calls.find(result.rva);
@@ -846,6 +885,7 @@ void Verification::CheckBlock(const SourceBlock &block)
 	}
 	Require(block.output.token == token, "source-output-token", "A block output bypasses its last effect token");
 	CheckLocalCleanup(block);
+	CheckScalarMoveMemory(block, original->second);
 	++result.checked_blocks;
 }
 
@@ -981,9 +1021,9 @@ void Verification::Check()
 
 } // namespace
 
-SourceVerification VerifySourceStructure(const SourceRegionIR &region, const RegionOwnershipPlan &ownership)
+SourceVerification VerifySourceStructure(const SourceRegionIR &region, const RegionOwnershipPlan &ownership, const SourceAnalysis &source)
 {
-	Verification verification(region, ownership);
+	Verification verification(region, ownership, source);
 	try {
 		verification.Check();
 	} catch (const InvalidSource &invalid) {

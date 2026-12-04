@@ -20,9 +20,9 @@ struct SourceVerification {
 	size_t declared_effects = 0;
 };
 
-// Checks coverage of owned instructions, the SSA graph, effect schedule and private continuation wiring.
+// Checks owned original instructions, including scalar memory moves, the SSA graph, effect schedule and private continuations.
 // Guard completeness, alias equivalence and loop invariants require separate obligations.
-SourceVerification VerifySourceStructure(const SourceRegionIR &region, const RegionOwnershipPlan &ownership);
+SourceVerification VerifySourceStructure(const SourceRegionIR &region, const RegionOwnershipPlan &ownership, const SourceAnalysis &source);
 
 } // namespace regionvm
 

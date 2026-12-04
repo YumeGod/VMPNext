@@ -1466,7 +1466,7 @@ int main(int argc, char **argv)
 		std::cerr << error.reason << ' ' << error.selector << ' ' << error.detail << '\n';
 		return 3;
 	}
-	const auto verification = VerifySourceStructure(regions.front(), ownership);
+	const auto verification = VerifySourceStructure(regions.front(), ownership, source);
 	if (verification.status == SourceVerificationStatus::InvalidStructure) {
 		std::cerr << verification.reason << ' ' << std::hex << verification.rva << ' ' << verification.detail << '\n';
 		return 3;

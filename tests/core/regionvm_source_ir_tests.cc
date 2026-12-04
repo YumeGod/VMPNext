@@ -239,7 +239,7 @@ TEST(RegionVMSourceIRTest, LiftedArithmeticSharesOnlyIdenticalRegisterOperands)
 			ASSERT_TRUE(LiftSourceRegions(source, ownership, regions, error)) << error.detail;
 			ASSERT_EQ(1u, regions.size());
 			const auto &region = regions.front();
-			ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(region, ownership).status);
+			ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(region, ownership, source).status);
 			SourceExecutionInput input;
 			input.entry_rva = entry;
 			input.state.registers.fill({64, 0, full_mask});
@@ -396,7 +396,7 @@ TEST(RegionVMSourceIRTest, SignedDivideVerificationBindsBothOutputsAndTheGuardTo
 	ASSERT_EQ(1u, regions.size());
 	const auto &region = regions.front();
 	const auto &effect = region.effects.front();
-	ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(region, ownership).status);
+	ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(region, ownership, source).status);
 	const auto &normal = effect.outcomes.at(0);
 	const auto &failed = region.edges.at(effect.outcomes.at(1).edge.index);
 	const auto &fault_input = region.exits.at(failed.to.exit.index).state;
@@ -408,12 +408,12 @@ TEST(RegionVMSourceIRTest, SignedDivideVerificationBindsBothOutputsAndTheGuardTo
 	for (const auto &node : checked) {
 		auto wrong = region;
 		wrong.values.at(node.second.index).immediate = static_cast<uint64_t>(SourceDivision::Unsigned);
-		const auto mode = VerifySourceStructure(wrong, ownership);
+		const auto mode = VerifySourceStructure(wrong, ownership, source);
 		EXPECT_EQ("source-divide-contract", mode.reason);
 		RecordProperty(std::string(node.first) + "_unsigned", mode.reason);
 		wrong = region;
 		wrong.values.at(node.second.index).operands[0] = effect.arguments.at(1);
-		const auto operand = VerifySourceStructure(wrong, ownership);
+		const auto operand = VerifySourceStructure(wrong, ownership, source);
 		EXPECT_EQ("source-divide-contract", operand.reason);
 		RecordProperty(std::string(node.first) + "_changed_operand", operand.reason);
 	}
@@ -471,7 +471,7 @@ TEST(RegionVMSourceIRTest, BitScanReversePreservesWidthsAndOnlyDefinesTheArchite
 		ASSERT_TRUE(LiftSourceRegions(source, ownership, regions, error)) << error.detail;
 		ASSERT_EQ(1u, regions.size());
 		const auto &region = regions.front();
-		EXPECT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(region, ownership).status);
+		EXPECT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(region, ownership, source).status);
 		const auto &block = region.blocks.front();
 		const size_t zf = static_cast<size_t>(SourceFlag::Zero);
 		const size_t df = static_cast<size_t>(SourceFlag::Direction);
@@ -653,7 +653,7 @@ TEST(RegionVMSourceIRTest, MemoryShiftsCheckWritePermissionBeforeOrderedWritebac
 		ASSERT_TRUE(LiftSourceRegions(source, ownership, result, error)) << error.detail;
 		ASSERT_EQ(1u, result.size());
 		const auto &region = result.front();
-		EXPECT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(region, ownership).status);
+		EXPECT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(region, ownership, source).status);
 		const auto &block = region.blocks.front();
 		ASSERT_EQ(2u, block.effects.size());
 		const auto &load = region.effects.at(block.effects[0].index);
@@ -683,10 +683,10 @@ TEST(RegionVMSourceIRTest, MemoryShiftsCheckWritePermissionBeforeOrderedWritebac
 		}
 		auto unverified = region;
 		unverified.effects.at(load.id.index).contract.requires_write_access = false;
-		EXPECT_EQ("source-effect-contract", VerifySourceStructure(unverified, ownership).reason);
+		EXPECT_EQ("source-effect-contract", VerifySourceStructure(unverified, ownership, source).reason);
 		unverified = region;
 		unverified.effects.at(store.id.index).address = block.input.registers[regESP];
-		EXPECT_EQ("source-effect-contract", VerifySourceStructure(unverified, ownership).reason);
+		EXPECT_EQ("source-effect-contract", VerifySourceStructure(unverified, ownership, source).reason);
 		source.instructions[shift_rva].options = roLockPrefix;
 		EXPECT_FALSE(LiftSourceRegions(source, ownership, result, error));
 		EXPECT_FALSE(error.reason.empty());
@@ -750,6 +750,69 @@ SourcePhiInput &PhiInput(SourceBlock &block, SourceValueId port, SourceEdgeId ed
 	return incoming.at(std::distance(incoming.begin(), item));
 }
 
+TEST(RegionVMSourceIRTest, VerifiesMemoryMovesAgainstOriginalOperand)
+{
+	SourceInstruction load;
+	load.opcode = cmMovzx;
+	load.bytes = {0x0f, 0xb6, 0x01}; // movzx eax, byte ptr [rcx]
+	load.operands[0].native_kind = otRegistr;
+	load.operands[0].reg = regEAX;
+	load.operands[0].width = 32;
+	load.operands[1].native_kind = otMemory | otRegistr;
+	load.operands[1].reg = regECX;
+	load.operands[1].width = 8;
+	load.operands[1].address_width = 64;
+	const PortFlow fixture(load);
+
+	std::vector<SourceRegionIR> regions;
+	ProjectError error;
+	ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
+	auto region = regions.front();
+	ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(region, fixture.ownership, fixture.source).status);
+	ASSERT_EQ(1u, region.blocks.front().effects.size());
+	const auto id = region.blocks.front().effects.front();
+	ASSERT_EQ(8u, region.effects.at(id.index).contract.width);
+	region.effects.at(id.index).contract.required_alignment = 2;
+	const auto alignment = VerifySourceStructure(region, fixture.ownership, fixture.source);
+	EXPECT_EQ(SourceVerificationStatus::InvalidStructure, alignment.status);
+	EXPECT_EQ("source-scalar-move-memory", alignment.reason);
+	EXPECT_EQ(port_entry_rva, alignment.rva);
+
+	auto wider = load;
+	wider.bytes[1] = 0xb7; // movzx eax, word ptr [rcx]
+	wider.operands[1].width = 16;
+	auto store = load;
+	store.opcode = cmMov;
+	store.opcode_offset = 1;
+	store.bytes = {0x40, 0x88, 0x11}; // mov byte ptr [rcx], dl
+	store.operands[0] = load.operands[1];
+	store.operands[1] = load.operands[0];
+	store.operands[1].reg = regEDX;
+	store.operands[1].width = 8;
+	SourceInstruction nop;
+	nop.opcode = cmNop;
+	nop.bytes = {0x0f, 0x1f, 0x01}; // nop dword ptr [rcx]
+	auto shift = store;
+	shift.opcode = cmShl;
+	shift.opcode_offset = 0;
+	shift.bytes = {0xc0, 0x21, 0x01}; // shl byte ptr [rcx], 1
+	shift.operands[1].native_kind = otValue;
+	shift.operands[1].value = 1;
+
+	// Each replacement has the same instruction boundaries and a coherent SSA and effect schedule.
+	for (const auto *replacement : {&wider, &store, &nop, &shift}) {
+		SCOPED_TRACE(replacement->opcode);
+		const PortFlow alternate(*replacement);
+		ASSERT_TRUE(LiftSourceRegions(alternate.source, fixture.ownership, regions, error)) << error.detail;
+		ASSERT_EQ(SourceVerificationStatus::VerifiedStructure,
+			VerifySourceStructure(regions.front(), fixture.ownership, alternate.source).status);
+		const auto mismatch = VerifySourceStructure(regions.front(), fixture.ownership, fixture.source);
+		EXPECT_EQ(SourceVerificationStatus::InvalidStructure, mismatch.status);
+		EXPECT_EQ("source-scalar-move-memory", mismatch.reason);
+		EXPECT_EQ(port_entry_rva, mismatch.rva);
+	}
+}
+
 TEST(RegionVMSourceIRTest, VerifiesAllOwnedOriginalInstructionBlocks)
 {
 	SourceInstruction nop;
@@ -771,25 +834,25 @@ TEST(RegionVMSourceIRTest, VerifiesAllOwnedOriginalInstructionBlocks)
 	ASSERT_EQ(2u, regions.size());
 	const auto &original = regions.at(0);
 	ASSERT_EQ("ports", original.region_id);
-	const auto verified = VerifySourceStructure(original, fixture.ownership);
+	const auto verified = VerifySourceStructure(original, fixture.ownership, fixture.source);
 	ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, verified.status);
 	EXPECT_EQ(3u, verified.owned_instructions);
 	EXPECT_EQ(3u, verified.checked_instructions);
-	const auto separate = VerifySourceStructure(regions.at(1), fixture.ownership);
+	const auto separate = VerifySourceStructure(regions.at(1), fixture.ownership, fixture.source);
 	ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, separate.status);
 	EXPECT_EQ(1u, separate.owned_instructions);
 	EXPECT_EQ(1u, separate.checked_instructions);
 
 	auto wrong = original;
 	wrong.blocks.at(1).origin.instruction_rva = port_entry_rva;
-	const auto duplicate = VerifySourceStructure(wrong, fixture.ownership);
+	const auto duplicate = VerifySourceStructure(wrong, fixture.ownership, fixture.source);
 	EXPECT_EQ(SourceVerificationStatus::InvalidStructure, duplicate.status);
 	EXPECT_EQ("source-block-coverage", duplicate.reason);
 	EXPECT_EQ(port_entry_rva, duplicate.rva);
 
 	wrong = original;
 	wrong.blocks.at(1).origin.substep = 1;
-	const auto substep = VerifySourceStructure(wrong, fixture.ownership);
+	const auto substep = VerifySourceStructure(wrong, fixture.ownership, fixture.source);
 	EXPECT_EQ(SourceVerificationStatus::InvalidStructure, substep.status);
 	EXPECT_EQ("source-block-coverage", substep.reason);
 	EXPECT_EQ(middle_rva, substep.rva);
@@ -800,7 +863,7 @@ TEST(RegionVMSourceIRTest, VerifiesAllOwnedOriginalInstructionBlocks)
 	shorter.edges.at(0).source.target_rva = fixture.return_rva;
 	shorter.edges.erase(shorter.edges.begin() + 1);
 	ASSERT_TRUE(LiftSourceRegions(fixture.source, shorter, regions, error)) << error.detail;
-	const auto missing = VerifySourceStructure(regions.at(0), fixture.ownership);
+	const auto missing = VerifySourceStructure(regions.at(0), fixture.ownership, fixture.source);
 	EXPECT_EQ(SourceVerificationStatus::InvalidStructure, missing.status);
 	EXPECT_EQ("source-block-coverage", missing.reason);
 	EXPECT_EQ(middle_rva, missing.rva);
@@ -818,7 +881,7 @@ TEST(RegionVMSourceIRTest, VerifiesEveryGlobalEffectIsScheduled)
 	ProjectError error;
 	ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
 	const auto &original = regions.front();
-	const auto verified = VerifySourceStructure(original, fixture.ownership);
+	const auto verified = VerifySourceStructure(original, fixture.ownership, fixture.source);
 	ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, verified.status);
 	EXPECT_EQ(original.effects.size(), verified.declared_effects);
 	EXPECT_EQ(original.effects.size(), verified.checked_effects);
@@ -830,7 +893,7 @@ TEST(RegionVMSourceIRTest, VerifiesEveryGlobalEffectIsScheduled)
 	auto orphan = original.effects.at(id.index);
 	orphan.id = SourceEffectId(static_cast<uint32_t>(wrong.effects.size()));
 	wrong.effects.push_back(std::move(orphan));
-	const auto missing = VerifySourceStructure(wrong, fixture.ownership);
+	const auto missing = VerifySourceStructure(wrong, fixture.ownership, fixture.source);
 	EXPECT_EQ(SourceVerificationStatus::InvalidStructure, missing.status);
 	EXPECT_EQ("source-effect-coverage", missing.reason);
 	EXPECT_EQ(port_entry_rva, missing.rva);
@@ -839,7 +902,7 @@ TEST(RegionVMSourceIRTest, VerifiesEveryGlobalEffectIsScheduled)
 
 	wrong = original;
 	wrong.blocks.front().effects.push_back(id);
-	EXPECT_EQ("source-effect-order", VerifySourceStructure(wrong, fixture.ownership).reason);
+	EXPECT_EQ("source-effect-order", VerifySourceStructure(wrong, fixture.ownership, fixture.source).reason);
 }
 
 TEST(RegionVMSourceIRTest, VerifiesNamedPhiPortsOnOriginalControlAndEntryEdges)
@@ -855,14 +918,14 @@ TEST(RegionVMSourceIRTest, VerifiesNamedPhiPortsOnOriginalControlAndEntryEdges)
 	auto region = std::move(regions.front());
 	std::reverse(region.blocks.at(0).phis.begin(), region.blocks.at(0).phis.end());
 	std::reverse(region.blocks.at(1).phis.begin(), region.blocks.at(1).phis.end());
-	ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(region, fixture.ownership).status);
+	ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(region, fixture.ownership, fixture.source).status);
 
 	auto wrong = region;
 	auto &successor = wrong.blocks.at(1);
 	const auto transfer = wrong.blocks.at(0).outgoing.front();
 	std::swap(PhiInput(successor, successor.input.registers[regEAX], transfer).value,
 		PhiInput(successor, successor.input.registers[regEDX], transfer).value);
-	const auto wrong_control = VerifySourceStructure(wrong, fixture.ownership);
+	const auto wrong_control = VerifySourceStructure(wrong, fixture.ownership, fixture.source);
 	EXPECT_EQ("source-phi-port-binding", wrong_control.reason);
 	EXPECT_EQ(fixture.return_rva, wrong_control.rva);
 	EXPECT_NE(std::string::npos, wrong_control.detail.find("RAX"));
@@ -872,24 +935,24 @@ TEST(RegionVMSourceIRTest, VerifiesNamedPhiPortsOnOriginalControlAndEntryEdges)
 	auto &entry = wrong.entries.front();
 	std::swap(PhiInput(first, first.input.registers[regEAX], entry.edge).value,
 		PhiInput(first, first.input.registers[regEDX], entry.edge).value);
-	const auto wrong_entry = VerifySourceStructure(wrong, fixture.ownership);
+	const auto wrong_entry = VerifySourceStructure(wrong, fixture.ownership, fixture.source);
 	EXPECT_EQ("source-phi-port-binding", wrong_entry.reason);
 	EXPECT_EQ(port_entry_rva, wrong_entry.rva);
 
 	wrong = region;
 	wrong.blocks.front().input.registers[regEAX] = wrong.blocks.front().input.registers[regEDX];
-	EXPECT_EQ("source-phi-ports", VerifySourceStructure(wrong, fixture.ownership).reason);
+	EXPECT_EQ("source-phi-ports", VerifySourceStructure(wrong, fixture.ownership, fixture.source).reason);
 
 	wrong = region;
 	auto &aliased = wrong.entries.front();
 	aliased.state.registers[regEAX] = aliased.state.registers[regEDX];
 	PhiInput(wrong.blocks.front(), wrong.blocks.front().input.registers[regEAX], aliased.edge).value =
 		aliased.state.registers[regEAX];
-	EXPECT_EQ("source-entry-state", VerifySourceStructure(wrong, fixture.ownership).reason);
+	EXPECT_EQ("source-entry-state", VerifySourceStructure(wrong, fixture.ownership, fixture.source).reason);
 
 	auto missing_admission = fixture.ownership;
 	missing_admission.public_entries.clear();
-	EXPECT_EQ("source-entry-rva", VerifySourceStructure(region, missing_admission).reason);
+	EXPECT_EQ("source-entry-rva", VerifySourceStructure(region, missing_admission, fixture.source).reason);
 }
 
 TEST(RegionVMSourceIRTest, VerifiesRepeatedMoveBackedgeAndExternalCallContinuationPorts)
@@ -904,7 +967,7 @@ TEST(RegionVMSourceIRTest, VerifiesRepeatedMoveBackedgeAndExternalCallContinuati
 	ProjectError error;
 	ASSERT_TRUE(LiftSourceRegions(loop.source, loop.ownership, regions, error)) << error.detail;
 	ASSERT_EQ(1u, regions.size());
-	const auto repeat_verification = VerifySourceStructure(regions.front(), loop.ownership);
+	const auto repeat_verification = VerifySourceStructure(regions.front(), loop.ownership, loop.source);
 	ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, repeat_verification.status);
 	EXPECT_EQ(2u, repeat_verification.owned_instructions);
 	EXPECT_EQ(2u, repeat_verification.checked_instructions);
@@ -919,7 +982,7 @@ TEST(RegionVMSourceIRTest, VerifiesRepeatedMoveBackedgeAndExternalCallContinuati
 	ASSERT_NE(body.outgoing.end(), backedge);
 	std::swap(PhiInput(head, head.input.registers[regESI], *backedge).value,
 		PhiInput(head, head.input.registers[regEDI], *backedge).value);
-	const auto wrong_backedge = VerifySourceStructure(regions.front(), loop.ownership);
+	const auto wrong_backedge = VerifySourceStructure(regions.front(), loop.ownership, loop.source);
 	EXPECT_EQ("source-phi-port-binding", wrong_backedge.reason);
 	EXPECT_EQ(port_entry_rva, wrong_backedge.rva);
 
@@ -933,13 +996,13 @@ TEST(RegionVMSourceIRTest, VerifiesRepeatedMoveBackedgeAndExternalCallContinuati
 	const PortFlow external(scalar, true);
 	ASSERT_TRUE(LiftSourceRegions(external.source, external.ownership, regions, error, SourceLiftMode::ScalarXmm)) << error.detail;
 	ASSERT_EQ(1u, regions.size());
-	ASSERT_EQ(SourceVerificationStatus::UnresolvedBoundary, VerifySourceStructure(regions.front(), external.ownership).status);
+	ASSERT_EQ(SourceVerificationStatus::UnresolvedBoundary, VerifySourceStructure(regions.front(), external.ownership, external.source).status);
 	auto &after_call = regions.front().blocks.back();
 	const auto continuation = after_call.phis.front().incoming.front().edge;
 	ASSERT_EQ(SourceEdgeRole::Unbound, regions.front().edges.at(continuation.index).role);
 	std::swap(PhiInput(after_call, after_call.input.xmm[0].low, continuation).value,
 		PhiInput(after_call, after_call.input.xmm[0].high, continuation).value);
-	const auto wrong_call = VerifySourceStructure(regions.front(), external.ownership);
+	const auto wrong_call = VerifySourceStructure(regions.front(), external.ownership, external.source);
 	EXPECT_EQ("source-phi-port-binding", wrong_call.reason);
 	EXPECT_EQ(external.return_rva, wrong_call.rva);
 	EXPECT_NE(std::string::npos, wrong_call.detail.find("XMM0"));
