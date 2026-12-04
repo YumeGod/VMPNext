@@ -858,8 +858,12 @@ public:
 	void ReadCompleteTargetSets(const std::set<uint32_t> &relocated_slots);
 
 private:
-	bool ProposeTargetSet(uint32_t dispatch, const std::set<uint32_t> &relocated_slots, SourceTargetSet &table,
-		std::array<uint32_t, 5> &sequence) const;
+	bool ReadDispatchSequence(uint32_t dispatch, std::vector<uint32_t> &sequence) const;
+	bool ReadTargetSlots(const std::set<uint32_t> &relocated_slots, uint64_t count, SourceTargetSet &table, bool exclude_import_slots = false) const;
+	bool ProposeJumpTargets(uint32_t dispatch, const std::set<uint32_t> &relocated_slots, SourceTargetSet &table,
+		std::vector<uint32_t> &sequence) const;
+	bool ProposeMaskedCallTargets(uint32_t dispatch, const std::set<uint32_t> &relocated_slots, SourceTargetSet &table,
+		std::vector<uint32_t> &sequence) const;
 	bool HasIndependentTableUse(const SourceTargetSet &table, uint32_t table_load, const std::set<uint32_t> &relocated_slots) const;
 
 	void ReadInstruction(PEArchitecture &architecture, uint32_t rva)
@@ -1445,16 +1449,8 @@ bool UnsignedAbove(const SourceInstruction &instruction)
 		(bytes.size() == 6 && bytes[0] == 0x0f && bytes[1] == 0x87);
 }
 
-bool ControlReader::ProposeTargetSet(uint32_t dispatch, const std::set<uint32_t> &relocated_slots,
-	SourceTargetSet &table, std::array<uint32_t, 5> &sequence) const
+bool ControlReader::ReadDispatchSequence(uint32_t dispatch, std::vector<uint32_t> &sequence) const
 {
-	const auto &jump = decoded_.at(dispatch);
-	const auto &indexed = jump.operands[0];
-	if (!jump.default_segment || indexed.address_size != osQWord || indexed.scale_registr != 3 ||
-		indexed.type != (otMemory | otRegistr | otBaseRegistr) || indexed.size != osQWord ||
-		indexed.base_registr == indexed.registr)
-		return false;
-
 	auto command = analysis_.instructions.find(dispatch);
 	for (size_t i = sequence.size(); i-- > 0;) {
 		sequence[i] = command->first;
@@ -1467,34 +1463,115 @@ bool ControlReader::ProposeTargetSet(uint32_t dispatch, const std::set<uint32_t>
 		if (uint64_t(command->first) + command->second.bytes.size() != next)
 			return false;
 	}
+	return true;
+}
+
+bool ControlReader::ReadTargetSlots(const std::set<uint32_t> &relocated_slots, uint64_t count, SourceTargetSet &table, bool exclude_import_slots) const
+{
+	if (!count || (table.table_rva & 7) || !image_.IsReadOnly(table.table_rva) ||
+		count > image_.Backing(table.table_rva).available / 8)
+		return false;
+	table.slot_size = 8;
+	for (uint64_t i = 0; i < count; ++i) {
+		const uint32_t slot = table.table_rva + static_cast<uint32_t>(i * 8);
+		uint32_t target = 0;
+		if ((exclude_import_slots && analysis_.imports_by_slot.count(slot)) || !relocated_slots.count(slot) ||
+			!image_.ToRva(image_.Qword(image_.Offset(slot, 8)), target) || !image_.IsCode(target))
+			return false;
+		table.targets.push_back(target);
+	}
+	return true;
+}
+
+bool IsIndexedDispatch(const DecodedInstruction &instruction)
+{
+	const auto &operand = instruction.operands[0];
+	return instruction.default_segment && operand.address_size == osQWord && operand.scale_registr == 3 &&
+		operand.type == (otMemory | otRegistr | otBaseRegistr) && operand.size == osQWord && operand.base_registr != operand.registr;
+}
+
+bool ControlReader::ProposeJumpTargets(uint32_t dispatch, const std::set<uint32_t> &relocated_slots,
+	SourceTargetSet &table, std::vector<uint32_t> &sequence) const
+{
+	const auto &jump = decoded_.at(dispatch);
+	const auto &indexed = jump.operands[0];
+	sequence.resize(5);
+	if (!IsIndexedDispatch(jump) || !ReadDispatchSequence(dispatch, sequence))
+		return false;
 
 	const auto &extend = decoded_.at(sequence[0]).operands;
 	const auto &compare = decoded_.at(sequence[1]).operands;
 	const auto &load = decoded_.at(sequence[3]);
-	if (command->second.opcode != cmMov || !Register(extend[0], osDWord, indexed.registr) || !Register(extend[1], osDWord, indexed.registr) ||
+	if (analysis_.instructions.at(sequence[0]).opcode != cmMov || !Register(extend[0], osDWord, indexed.registr) || !Register(extend[1], osDWord, indexed.registr) ||
 		analysis_.instructions.at(sequence[1]).opcode != cmCmp || !Register(compare[0], osDWord, indexed.registr) || compare[1].type != otValue ||
 		!UnsignedAbove(analysis_.instructions.at(sequence[2])) ||
 		analysis_.instructions.at(sequence[3]).opcode != cmLea || !load.default_segment ||
 		!Register(load.operands[0], osQWord, indexed.base_registr) || !PlainRipMemory(load.operands[1]))
 		return false;
 
-	uint32_t table_rva = 0;
-	if (!image_.ToRva(load.operands[1].value, table_rva) || (table_rva & 7) || !image_.IsReadOnly(table_rva) ||
-		compare[1].value >= image_.Backing(table_rva).available / 8)
+	if (!image_.ToRva(load.operands[1].value, table.table_rva) || compare[1].value >= image_.Backing(table.table_rva).available / 8)
 		return false;
 	table.dispatch_rva = dispatch;
 	table.guard_rva = sequence[2];
 	table.index_definition_rva = sequence[0];
-	table.table_rva = table_rva;
-	table.slot_size = 8;
-	for (uint64_t i = 0; i <= compare[1].value; ++i) {
-		const uint32_t slot = table_rva + static_cast<uint32_t>(i * 8);
-		uint32_t target = 0;
-		if (!relocated_slots.count(slot) || !image_.ToRva(image_.Qword(image_.Offset(slot, 8)), target) || !image_.IsCode(target))
+	return ReadTargetSlots(relocated_slots, compare[1].value + 1, table);
+}
+
+bool ControlReader::ProposeMaskedCallTargets(uint32_t dispatch, const std::set<uint32_t> &relocated_slots,
+	SourceTargetSet &table, std::vector<uint32_t> &sequence) const
+{
+	const auto &call = decoded_.at(dispatch);
+	const auto &indexed = call.operands[0];
+	const auto uses_plain_encoding = [](const SourceInstruction &instruction) {
+		return !instruction.prefix && !(instruction.options & (roLockPrefix | roFar | roVexPrefix));
+	};
+	auto command = analysis_.instructions.find(dispatch);
+	if (!IsIndexedDispatch(call) || !uses_plain_encoding(command->second))
+		return false;
+	sequence.push_back(dispatch);
+	while (!table.index_definition_rva || !table.table_base_definition_rva) {
+		if (command == analysis_.instructions.begin())
 			return false;
-		table.targets.push_back(target);
+		const uint32_t next = command->first;
+		--command;
+		const auto &instruction = command->second;
+		if (uint64_t(command->first) + instruction.bytes.size() != next || !uses_plain_encoding(instruction))
+			return false;
+		const auto &decoded = decoded_.at(command->first);
+		const auto &destination = decoded.operands[0];
+		const auto &argument = decoded.operands[1];
+		switch (instruction.opcode) {
+		case cmLea:
+			if (table.table_base_definition_rva || !decoded.default_segment || !Register(destination, osQWord, indexed.base_registr) ||
+				!PlainRipMemory(argument) || !image_.ToRva(argument.value, table.table_rva))
+				return false;
+			table.table_base_definition_rva = command->first;
+			break;
+		case cmAnd:
+			if (table.index_definition_rva || !Register(destination, osDWord, indexed.registr) || argument.type != otValue ||
+				!argument.value || argument.value >= std::numeric_limits<uint32_t>::max() ||
+				(argument.value & (argument.value + 1)) || argument.fixup || argument.relocation)
+				return false;
+			table.index_definition_rva = command->first;
+			table.index_mask = static_cast<uint32_t>(argument.value);
+			break;
+		case cmMov:
+			if (destination.type != otRegistr || argument.type != otRegistr || destination.size != argument.size ||
+				(destination.size != osDWord && destination.size != osQWord) || destination.registr == regESP ||
+				destination.registr == indexed.registr || destination.registr == indexed.base_registr)
+				return false;
+			break;
+		default:
+			return false;
+		}
+		sequence.push_back(command->first);
 	}
-	return true;
+	// The 32-bit mask clears the high half of the 64-bit index. Every later
+	// instruction in this sequence preserves the index and the table base.
+	std::reverse(sequence.begin(), sequence.end());
+	table.dispatch_rva = dispatch;
+	table.guard_rva = table.index_definition_rva;
+	return ReadTargetSlots(relocated_slots, uint64_t(table.index_mask) + 1, table, true);
 }
 
 bool ControlReader::HasIndependentTableUse(const SourceTargetSet &table, uint32_t table_load,
@@ -1527,16 +1604,22 @@ void ControlReader::ReadCompleteTargetSets(const std::set<uint32_t> &relocated_s
 {
 	struct Proposal {
 		SourceTargetSet table;
-		std::array<uint32_t, 5> sequence;
+		std::vector<uint32_t> sequence;
+		SourceEdgeKind kind;
 	};
 	std::map<uint32_t, Proposal> proposals;
 	std::set<uint32_t> checked;
 	while (true) {
 		for (const auto &edge : analysis_.edges) {
-			if (edge.kind != SourceEdgeKind::IndirectJump || edge.has_target || !checked.insert(edge.from_rva).second)
+			if ((edge.kind != SourceEdgeKind::IndirectJump && edge.kind != SourceEdgeKind::IndirectCall) ||
+				edge.has_target || !checked.insert(edge.from_rva).second)
 				continue;
 			Proposal proposal;
-			if (!ProposeTargetSet(edge.from_rva, relocated_slots, proposal.table, proposal.sequence))
+			proposal.kind = edge.kind;
+			const bool proposed = edge.kind == SourceEdgeKind::IndirectCall ?
+				ProposeMaskedCallTargets(edge.from_rva, relocated_slots, proposal.table, proposal.sequence) :
+				ProposeJumpTargets(edge.from_rva, relocated_slots, proposal.table, proposal.sequence);
+			if (!proposed)
 				continue;
 			for (uint32_t target : proposal.table.targets) {
 				if (!attempted_.count(target))
@@ -1558,7 +1641,7 @@ void ControlReader::ReadCompleteTargetSets(const std::set<uint32_t> &relocated_s
 	}
 	for (const auto &proposal : proposals) {
 		for (uint32_t target : proposal.second.table.targets)
-			incoming[target].insert(std::make_pair(proposal.first, SourceEdgeKind::IndirectJump));
+			incoming[target].insert(std::make_pair(proposal.first, proposal.second.kind));
 	}
 	std::set<uint32_t> ingress;
 	for (const auto &root : analysis_.roots) {
@@ -1577,7 +1660,8 @@ void ControlReader::ReadCompleteTargetSets(const std::set<uint32_t> &relocated_s
 			continue;
 		bool guarded = true;
 		for (size_t i = 1; i < sequence.size(); ++i) {
-			const auto kind = i == 3 ? SourceEdgeKind::BranchNotTaken : SourceEdgeKind::Fallthrough;
+			const auto kind = proposal.second.kind == SourceEdgeKind::IndirectJump && sequence[i - 1] == table.guard_rva ?
+				SourceEdgeKind::BranchNotTaken : SourceEdgeKind::Fallthrough;
 			const auto &predecessors = incoming[sequence[i]];
 			if (ingress.count(sequence[i]) || predecessors.size() != 1 ||
 				!predecessors.count(std::make_pair(sequence[i - 1], kind))) {
@@ -1586,7 +1670,8 @@ void ControlReader::ReadCompleteTargetSets(const std::set<uint32_t> &relocated_s
 			}
 		}
 		if (guarded) {
-			table.slots_only_proven_local = !HasIndependentTableUse(table, sequence[3], relocated_slots);
+			const uint32_t table_load = proposal.second.kind == SourceEdgeKind::IndirectCall ? table.table_base_definition_rva : sequence[3];
+			table.slots_only_proven_local = !HasIndependentTableUse(table, table_load, relocated_slots);
 			complete.emplace(proposal.first, analysis_.complete_target_sets.size());
 			analysis_.complete_target_sets.push_back(std::move(table));
 		}
@@ -1596,7 +1681,7 @@ void ControlReader::ReadCompleteTargetSets(const std::set<uint32_t> &relocated_s
 	edges.reserve(analysis_.edges.size());
 	for (const auto &edge : analysis_.edges) {
 		const auto table = complete.find(edge.from_rva);
-		if (edge.kind != SourceEdgeKind::IndirectJump || table == complete.end()) {
+		if ((edge.kind != SourceEdgeKind::IndirectJump && edge.kind != SourceEdgeKind::IndirectCall) || table == complete.end()) {
 			edges.push_back(edge);
 			continue;
 		}

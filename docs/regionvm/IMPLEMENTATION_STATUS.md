@@ -153,7 +153,8 @@ C02 的普通业务 EXE、DLL 和各自的 MAP 在加入递归测试前后逐字
 | M1.2 请求锁定与分派 | Completed | 提交 `672ad83`。Windows Debug 已实测来源合并、SDK 锁定、严格分派及暂存事务，三种 legacy 模式各通过 23 个业务用例。 |
 | M1.3 CLI 与 Lua | Completed | 提交 `0a63eb6`。两个存活 Core 交替执行及嵌套异常、真实 CLI 暂存视图、最终钩子交接与构建报告均已按本阶段验证。正常生成的 RegionVM PE 仍由 M5 验收。 |
 | M2.1 入口与所有权 | Completed | 真实 Debug CLI 已核对 EXE 和 DLL。9 个 DLL 工程的 257 项断言通过。运费及库存两份工程另核对 35 和 65 条所选指令。 |
-| M2.2–M2.3 源语义 | In Progress | 已核对整数位宽与标志、访存及故障、锁定的原子操作，以及固定和可变参数的调用绑定。普通双 DLL 的同步回调已经通过重叠指针写回调用者的原栈对象。规格所列指令形式和调用约定的统一回归待验收。 |
+| M2.2 指令与效果 | In Progress | 本项的源语义开发已收齐，待第 7 组统一复验。已有原生对照覆盖整数位宽与标志、访存、故障和原子更新。直接编码的 `LOCK SUB` 仍待单项原生复验。规格所列的旧 `IntelTest.Virtualization*` 算术、分支、栈和锁用例仅在非 Win64 配置编译，Debug x64 的结果未覆盖这些用例。 |
+| M2.3 外调与回调绑定 | In Progress | 本项的调用绑定开发已收齐，待第 7 组在合入版本统一复验。固定和可变参数的调用、只读表中的多个目标及回调的重叠指针均有源级实证。历史提交 `2480f84` 的 Debug x64 已实际执行 `IntelTest.x86_ParseSDK`、`PEFileTest.Compile_DLL`。见 `tmp/regionvm/verified-committed-debug-replay/standard-test/core.xml`。 |
 | M3.1–M3.2 语义验证 | In Progress | 原 EXE 和 DLL 中的递归、计数循环的两个公开入口均在有效栈条件下完成归纳，包含两处私有调用续点、提前退出及各入口的参数变换。其他调用和效果合同、候选全区域等价仍待验收。 |
 | M4.1–M4.3 区域生成 | Pending | 依赖 M3 全部语义门禁。两种进位电路已有同一源窗口的实际 EXE、DLL 及公开运行结果。各个算术结果的最终使用路径、两种全区域结构、双臂和私有扫描的完整成品证据仍待取得。 |
 | M5.1–M5.2 PE 与公开入口 | Pending | 依赖 M4。固定算术样本已通过发布回执及成品公开入口复跑。所有要求的入口、最终权限、展开和其余业务场景待验证。 |
@@ -312,6 +313,8 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 首次 DLL 验证中有三项不符，前端把 MAP 尾部符号处的对齐填充当成函数入口。修正入口来源和共享尾块的成员记录后，用原工程复跑。正式运行与原始数据保存在 `tmp/regionvm/m2-ownership-debug-main/`，其中 `first-attempt.json` 保留首轮失败。业务样本复验位于 `tmp/regionvm/m2-ownership-debug-main-business/`。
 
 ## 源语义与外部调用
+
+M2.3 的普通 C 项目可从只读函数指针表中选定一个业务函数调用。主仓 Debug 从原指令、重定位和只读表确认两项或四项完整目标，再逐项核对外调声明和 PDB。四目标原 DLL 用同一业务输入 5 分别返回 25、−3、18 和 28，每次只有对应函数的计数增加一次。缺少目标声明或目标 ABI 不一致会在调用绑定阶段失败，可写表和不明函数指针在源分析阶段失败。两个正向严格工程均在后端报告 `backend-not-ready`，保留原输出。直接覆盖调用目标选择和导入跳板的两个核心用例均已执行通过。原生命令、源分析、错误和构建记录见 `tmp/regionvm/win64-shared-source-dev-03/finite-main/result.json`、`finite-four-main/result.json`、`finite-main.xml` 和 `finite-metrics.json`。
 
 C05-E 还覆盖了同一公开业务入口经外部 DLL 同步回调再次进入自己的情形。主仓 Debug 直接运行两份原生业务 DLL，再用相同输入回放。首份的五次公开返回均一致。另一份使用有界整数累加，重入 17 层和 300 层分别返回 2684 和 215500。逐层核对了 17 和 300 次重入的原返回续点，以及调用前后仍保留原值的局部栈槽。两个源模块共用回放预算。现覆盖一个已核对的外调接口及固定帧标量参数。已有的指针回调和跨 DLL 异常样例仍分别返回 `0x6677334466773344` 和 150。严格产品编译以 `backend-not-ready` 退出 1，保留旧 DLL。主仓证据见 `tmp/regionvm/win64-shared-source-dev-03/reentry-main.json`、`reentry-add-main.json`、`reentry-previous.json` 和 `reentry-strict/result.json`。
 

@@ -202,6 +202,9 @@ bool OwnershipBuilder::CheckTargetSet(uint32_t dispatch_rva, const EdgeList &edg
 	const SourceTargetSet &set = *proof->second;
 	if (set.slot_size != 8 || !IsVerifiedEntry(source_, set.guard_rva) || !IsVerifiedEntry(source_, set.index_definition_rva))
 		return Fail("invalid-indirect-target-proof", "The bounded dispatch evidence does not identify original guard and index instructions", dispatch_rva, &member);
+	if (set.index_mask && (!IsVerifiedEntry(source_, set.table_base_definition_rva) ||
+		set.targets.size() != uint64_t(set.index_mask) + 1))
+		return Fail("invalid-indirect-target-proof", "The masked dispatch does not cover its complete original table", dispatch_rva, &member);
 
 	std::map<uint32_t, const SourceControlEdge *> slots;
 	for (const SourceControlEdge *edge : edges) {

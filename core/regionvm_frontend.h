@@ -143,6 +143,8 @@ struct SourceTargetSet {
 	uint32_t dispatch_rva = 0;
 	uint32_t guard_rva = 0;
 	uint32_t index_definition_rva = 0;
+	uint32_t table_base_definition_rva = 0;
+	uint32_t index_mask = 0;
 	uint32_t table_rva = 0;
 	uint32_t slot_size = 0;
 	bool slots_only_proven_local = false;

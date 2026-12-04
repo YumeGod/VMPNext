@@ -154,6 +154,7 @@ struct SourceEffect {
 	SourceValueId address;
 	uint32_t binding_rva = 0;
 	bool binding_is_iat = false;
+	std::vector<uint32_t> binding_targets;
 	SourceState call_state;
 	std::vector<SourceValueId> arguments;
 	std::vector<SourceEffectOutcome> outcomes;

@@ -204,6 +204,7 @@ bool MatchSite(uint32_t rva, const SiteWork &work, const InterfaceTable &interfa
 	for (const RegionControlEdge *edge : work.outward)
 		physical_targets.insert(edge->source.target_rva);
 	std::set<const CallSite *> matched;
+	std::set<uint32_t> bound_targets;
 	for (const RegionControlEdge *edge : work.outward) {
 		BoundCallTarget target;
 		if (!IdentifyCallTarget(edge->source, source, outgoing, target))
@@ -233,7 +234,10 @@ bool MatchSite(uint32_t rva, const SiteWork &work, const InterfaceTable &interfa
 			return Fail(error, location, "incompatible-call-target-abi", "Finite targets of one call require compatible Win64 shapes", selector);
 		if (selected.site)
 			matched.insert(selected.site);
-		site.targets.push_back(std::move(target));
+		// Each slot remains in the original target proof. A repeated target
+		// shares one ABI binding at this instruction.
+		if (bound_targets.insert(target.edge_target_rva).second)
+			site.targets.push_back(std::move(target));
 	}
 	for (const DeclaredSite &declaration : work.declarations) {
 		if (!matched.count(declaration.site))

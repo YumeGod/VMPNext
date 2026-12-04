@@ -41,7 +41,11 @@ bool LinkReviewedCallEffects(BuildContext &build)
 		for (const SourceRegionIR &region : *build.source_regions) {
 			for (const SourceEffect &effect : region.effects) {
 				if (effect.kind != SourceEffectKind::UnboundCall || effect.origin.instruction_rva != contract.call_rva ||
-					effect.binding_is_iat != contract.source_target_is_iat || effect.binding_rva != contract.source_target_rva)
+					effect.binding_is_iat != contract.source_target_is_iat)
+					continue;
+				const bool matched_target = effect.binding_targets.empty() ? effect.binding_rva == contract.source_target_rva :
+					std::find(effect.binding_targets.begin(), effect.binding_targets.end(), contract.source_target_rva) != effect.binding_targets.end();
+				if (!matched_target)
 					continue;
 				if (effect.contract.fault == SourceFaultKind::External && !contract.synchronous_exception)
 					return project_xml::Fail(build.error, SourceLocation(), "unmodeled-source-exception-transfer",

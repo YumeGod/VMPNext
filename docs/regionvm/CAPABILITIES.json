@@ -189,7 +189,9 @@
         "tmp/regionvm/win64-call-development-02/stack-after.json",
         "tmp/regionvm/win64-call-development-02/c03-main.json",
         "tmp/regionvm/win64-shared-source-dev-03/reentry-main.json",
-        "tmp/regionvm/win64-shared-source-dev-03/reentry-add-main.json"
+        "tmp/regionvm/win64-shared-source-dev-03/reentry-add-main.json",
+        "tmp/regionvm/win64-shared-source-dev-03/finite-main/result.json",
+        "tmp/regionvm/win64-shared-source-dev-03/finite-four-main/result.json"
       ],
       "product_evidence": []
     },

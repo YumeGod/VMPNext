@@ -1338,8 +1338,21 @@ void LiftBuilder::LiftCall()
 		"The call has no resolved source target and continuation");
 	const bool local = (*target)->kind == RegionEdgeKind::PrivateCall;
 	const bool iat = (*target)->source.kind == SourceEdgeKind::ImportCall;
-	const uint32_t target_rva = (*target)->source.target_rva;
-	const SourceValueId destination = iat || callback ? ReadOperand(instruction_->operands[0]) : ImageAddress(target_rva);
+	const bool finite = (*target)->source.kind == SourceEdgeKind::IndirectCall && (*target)->source.has_target;
+	std::vector<uint32_t> binding_targets;
+	if (finite) {
+		std::set<uint32_t> seen_targets;
+		for (const auto *edge : edges) {
+			if (edge->source.kind == SourceEdgeKind::CallContinuation)
+				continue;
+			RequireLift(edge->kind == RegionEdgeKind::ExternalCall && edge->source.has_target && edge->source.has_table_slot,
+				"The finite call must have only independently bound external targets");
+			if (seen_targets.insert(edge->source.target_rva).second)
+				binding_targets.push_back(edge->source.target_rva);
+		}
+	}
+	const uint32_t target_rva = finite ? 0 : (*target)->source.target_rva;
+	const SourceValueId destination = iat || callback || finite ? ReadOperand(instruction_->operands[0]) : ImageAddress(target_rva);
 	const SourceState call_state = state_;
 	Push(ImageAddress(call_continuations_.at(instruction_->rva)), 64);
 	if (local)
@@ -1358,6 +1371,7 @@ void LiftBuilder::LiftCall()
 	effect.address = destination;
 	effect.binding_rva = target_rva;
 	effect.binding_is_iat = iat;
+	effect.binding_targets = std::move(binding_targets);
 	effect.call_state = call_state;
 	effect.contract.may_reenter = true;
 	if (witness) {

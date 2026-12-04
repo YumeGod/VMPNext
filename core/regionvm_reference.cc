@@ -671,11 +671,22 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 	const auto unmodeled = SourceExecutionStatus::Unmodeled;
 	Require(input_.verified_calls && input_.call_bindings && input_.call_bindings->matched && input_.call_frames,
 		"Call boundary must be bound before source execution", unmodeled);
+	uint32_t binding_rva = effect.binding_rva;
+	if (!effect.binding_targets.empty()) {
+		const auto &address = Read(effect.address).bits;
+		Require(address.bits == 64 && address.defined_mask == WidthMask(64), "Call observes an undefined target address",
+			SourceExecutionStatus::UndefinedObservation);
+		Require(address.value >= input_.image_base && address.value - input_.image_base <= std::numeric_limits<uint32_t>::max(),
+			"The source call target is outside its original image", unmodeled);
+		binding_rva = static_cast<uint32_t>(address.value - input_.image_base);
+		Require(std::find(effect.binding_targets.begin(), effect.binding_targets.end(), binding_rva) != effect.binding_targets.end(),
+			"The source call target differs from its finite original target set", unmodeled);
+	}
 	const auto &proofs = *input_.verified_calls;
 	const auto matches_proof = [&](const VerifiedInterfaceContract &proof) {
 		return proof.source_region == region_.region_id && proof.source_effect == effect.id.index &&
 			proof.call_rva == effect.origin.instruction_rva && proof.source_target_is_iat == effect.binding_is_iat &&
-			proof.source_target_rva == effect.binding_rva;
+			proof.source_target_rva == binding_rva;
 	};
 	const auto proof = std::find_if(proofs.begin(), proofs.end(), matches_proof);
 	Require(proof != proofs.end() && std::find_if(std::next(proof), proofs.end(), matches_proof) == proofs.end(),
@@ -686,7 +697,7 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 	});
 	Require(site != sites.end() && site->has_continuation, "No admitted caller continuation is attached to this ABI", unmodeled);
 	const auto target = std::find_if(site->targets.begin(), site->targets.end(), [&](const BoundCallTarget &item) {
-		return item.descriptor_id == proof->descriptor_id && item.edge_target_rva == effect.binding_rva;
+		return item.descriptor_id == proof->descriptor_id && item.edge_target_rva == binding_rva;
 	});
 	Require(target != site->targets.end(), "The reviewed call has no bound source target", unmodeled);
 	const bool variadic = target->shape.variadic;

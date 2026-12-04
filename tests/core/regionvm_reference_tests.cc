@@ -272,6 +272,92 @@ TEST(RegionVMReferenceTest, ReviewedScalarCallReturnsOnlyDefinedBitsInXmm0)
 	}
 }
 
+TEST(RegionVMReferenceTest, FiniteCallUsesTheOriginalAddressToSelectItsReviewedTarget)
+{
+	constexpr uint32_t second_target = scalar_callee + 0x10;
+	constexpr uint64_t image_base = 0x100000;
+	constexpr uint64_t table_base = 0x4000;
+	constexpr uint64_t table_offset = 0x20;
+	auto fixture = ReviewedScalarCaller(cmMovss);
+	auto &call = fixture.source.instructions.at(scalar_call_rva);
+	call.bytes = {0x41, 0xff, 0x54, 0xc0, 0x20};
+	auto &operand = call.operands[0];
+	operand.native_kind = otMemory | otRegistr | otBaseRegistr | otValue;
+	operand.width = operand.address_width = 64;
+	operand.reg = regEAX;
+	operand.base_reg = regR8;
+	operand.scale_shift = 3;
+	operand.value = table_offset;
+	auto edge = std::find_if(fixture.ownership.edges.begin(), fixture.ownership.edges.end(), [](const RegionControlEdge &candidate) {
+		return candidate.kind == RegionEdgeKind::ExternalCall;
+	});
+	ASSERT_NE(fixture.ownership.edges.end(), edge);
+	edge->source.kind = SourceEdgeKind::IndirectCall;
+	edge->source.has_table_slot = true;
+	edge->source.table_slot_rva = static_cast<uint32_t>(table_base + table_offset);
+	RegionControlEdge alternate = *edge;
+	alternate.source.target_rva = second_target;
+	alternate.source.table_slot_rva += 8;
+	fixture.ownership.edges.push_back(alternate);
+	std::vector<SourceRegionIR> regions;
+	ProjectError error;
+	ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error, SourceLiftMode::ScalarXmm)) << error.detail;
+	const auto &region = regions.front();
+	const auto effect = std::find_if(region.effects.begin(), region.effects.end(), [](const SourceEffect &candidate) {
+		return candidate.kind == SourceEffectKind::UnboundCall;
+	});
+	ASSERT_NE(region.effects.end(), effect);
+	EXPECT_EQ((std::vector<uint32_t>{scalar_callee, second_target}), effect->binding_targets);
+	ReviewedScalarBinding binding(region, effect->id);
+	binding.contracts.push_back(binding.contracts.front());
+	binding.contracts.back().descriptor_id = "second";
+	binding.contracts.back().source_target_rva = second_target;
+	binding.frames.push_back(binding.frames.front());
+	binding.frames.back().descriptor_id = "second";
+	auto &targets = binding.bindings.sites[0].targets;
+	for (auto &target : targets) {
+		target.shape.returns = InterfaceType::I32;
+		target.shape.return_width = 32;
+	}
+	targets.push_back(targets.front());
+	targets.back().descriptor_id = "second";
+	targets.back().edge_target_rva = second_target;
+	struct FiniteEnvironment : ReviewedScalarEnvironment {
+		FiniteEnvironment(uint64_t table, uint64_t first, uint64_t second) :
+			ReviewedScalarEnvironment({32, 73, 0xffffffff}), table(table), first(first), second(second) {}
+		SourceEffectReply Perform(const SourceEffectRequest &request) override
+		{
+			auto reply = ReviewedScalarEnvironment::Perform(request);
+			if (request.effect->kind == SourceEffectKind::Load && (request.address == table || request.address == table + 8))
+				reply.results.front().value = request.address == table ? first : second;
+			if (request.effect->kind == SourceEffectKind::UnboundCall)
+				selected = request.reviewed_call->descriptor_id;
+			return reply;
+		}
+		uint64_t table;
+		uint64_t first;
+		uint64_t second;
+		std::string selected;
+	} environment(table_base + table_offset, image_base + scalar_callee, image_base + second_target);
+	auto input = Input(0);
+	input.image_base = image_base;
+	input.state.registers[regESP].value = stack_pointer + 8;
+	input.state.registers[regR8].value = table_base;
+	input.state.xmm[1].low = {64, 0, ~uint64_t(0)};
+	binding.Bind(input);
+	for (uint64_t index : {0u, 1u}) {
+		input.state.registers[regEAX].value = index;
+		const auto result = ExecuteSourceRegion(region, input, environment);
+		ASSERT_EQ(SourceExecutionStatus::Returned, result.status) << result.detail;
+		EXPECT_EQ(index ? "second" : "external", environment.selected);
+		EXPECT_EQ(73u, result.state.registers[regEAX].value);
+	}
+	environment.second += 1;
+	environment.selected.clear();
+	EXPECT_EQ(SourceExecutionStatus::Unmodeled, ExecuteSourceRegion(region, input, environment).status);
+	EXPECT_TRUE(environment.selected.empty());
+}
+
 TEST(RegionVMReferenceTest, ReviewedVariadicDoubleRequiresStaticAndDynamicRegisterCopies)
 {
 	const auto fixture = ReviewedScalarCaller(cmMovsd, 1, 2);

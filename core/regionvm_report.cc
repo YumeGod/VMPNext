@@ -589,6 +589,9 @@ std::string SourceOwnershipJson(const BuildResult &result, const std::string &id
 			",\"slot_size\":" + std::to_string(set.slot_size) + ",\"slots_only_proven_local\":" +
 			(set.slots_only_proven_local ? "true" : "false") + ",\"targets\":";
 		AppendRvas(text, set.targets);
+		if (set.table_base_definition_rva)
+			text += ",\"table_base_definition_rva\":" + std::to_string(set.table_base_definition_rva) +
+				",\"index_mask\":" + std::to_string(set.index_mask);
 		text += '}';
 	});
 	json += ",\n  \"cycles\":";
@@ -653,10 +656,14 @@ void AppendSourceEffect(std::string &json, const SourceEffect &effect)
 		",\"may_fault\":" + (effect.contract.may_fault ? "true" : "false") +
 		",\"fault_kind\":" + std::to_string(static_cast<unsigned>(effect.contract.fault)) +
 		",\"may_reenter\":" + (effect.contract.may_reenter ? "true" : "false") +
-		",\"native_binding_rva\":" + (effect.kind == SourceEffectKind::UnboundCall ? std::to_string(effect.binding_rva) : "null") +
+		",\"native_binding_rva\":" + (effect.kind == SourceEffectKind::UnboundCall && effect.binding_targets.empty() ? std::to_string(effect.binding_rva) : "null") +
 		",\"native_binding_is_iat\":" + (effect.kind == SourceEffectKind::UnboundCall ? (effect.binding_is_iat ? "true" : "false") : "null") +
 		",\"arguments\":";
 	AppendSourceIds(json, effect.arguments);
+	if (!effect.binding_targets.empty()) {
+		json += ",\"native_binding_targets\":";
+		AppendRvas(json, effect.binding_targets);
+	}
 	if (effect.kind == SourceEffectKind::UnboundCall && effect.call_state.xmm.front().low.valid()) {
 		json += ",\"call_state\":";
 		AppendSourceState(json, effect.call_state);
