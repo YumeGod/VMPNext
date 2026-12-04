@@ -1540,7 +1540,8 @@ bool WriteBuildResult(BuildResult &result, const std::string &root, std::string 
 bool WritePublicationReceipt(const BuildResult &result, std::string &error)
 {
 	const bool published = result.status == "published";
-	const bool rejected = result.stage == "publication" && result.status == "error" && result.reason == "regionvm-publish-failed" &&
+	const bool rejected = result.stage == "publication" && result.status == "error" &&
+		(result.reason == "regionvm-publish-failed" || result.reason == "regionvm-cancelled") &&
 		!result.detail.empty();
 	if ((!published && !rejected) || !result.staged_image_verified || !result.max_profile_verified ||
 		result.directory.empty() || result.run_id.empty() ||

@@ -1,6 +1,7 @@
 #ifndef CORE_H
 #define CORE_H
 
+#include <atomic>
 #include <memory>
 
 #include "../runtime/common.h"
@@ -465,6 +466,20 @@ class IFile;
 class IArchitecture;
 struct CompileOptions;
 
+// A cancellation request can precede compilation. Use a fresh token for each operation.
+class CompileCancellation
+{
+public:
+	enum class RequestResult { Accepted, AlreadyRequested, PublicationStarted };
+	RequestResult Request();
+
+private:
+	friend class Core;
+	enum class State { Running, Requested, Publishing };
+	std::atomic<State> state_{State::Running};
+	std::atomic<bool> started_{false};
+};
+
 class Core : public IObject
 {
 public:
@@ -475,6 +490,7 @@ public:
 	bool SaveAs(const std::string &file_name);
 	void Close();
 	bool Compile();
+	bool Compile(CompileCancellation *cancellation);
 	// Analyze the original RegionVM project, retaining source evidence without publishing an image.
 	bool AnalyzeRegionVMSource();
 	const regionvm::BuildResult &regionvm_result() const;
@@ -526,7 +542,8 @@ public:
 private:
 	friend class Script;
 	friend class regionvm::StagedOutputView;
-	bool RunRegionVMOperation(bool source_only);
+	bool RunRegionVMOperation(bool source_only, CompileCancellation *cancellation = nullptr);
+	void CheckRegionVMCancellation() const;
 	bool CompileProject(bool source_only = false);
 	HANDLE BeginCompileTransaction();
 	void EndCompileTransaction(HANDLE locked_file, bool commit);
@@ -571,6 +588,7 @@ private:
 	bool regionvm_report_enabled_ = false;
 	bool regionvm_report_attempted_ = false;
 	bool regionvm_collecting_hooks_ = false;
+	CompileCancellation *regionvm_cancellation_ = nullptr;
 
 	// no copy ctr or assignment op
 	Core(const Core &);

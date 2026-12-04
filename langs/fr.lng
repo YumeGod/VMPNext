@@ -62,6 +62,7 @@ WatermarkNotFound=Filigrane "%s" introuvables dans la liste des filigranes
 ProjectConfigurationError=Configuration de projet invalide
 RegionVMEmptySelection=RegionVM exige au moins une région contenant un membre
 RegionVMBackendNotReady=Le moteur RegionVM est indisponible
+RegionVMCompilationCancelled=La compilation RegionVM a été annulée
 
 [Translated]
 Information=True

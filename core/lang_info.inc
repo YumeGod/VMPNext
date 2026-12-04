@@ -65,4 +65,5 @@ static const struct {
 	{lsProjectConfigurationError, "ProjectConfigurationError"},
 	{lsRegionVMEmptySelection, "RegionVMEmptySelection"},
 	{lsRegionVMBackendNotReady, "RegionVMBackendNotReady"},
+	{lsRegionVMCompilationCancelled, "RegionVMCompilationCancelled"},
 };

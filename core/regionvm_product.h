@@ -42,6 +42,12 @@ struct BuildContext {
 		: project(project_config), selection(plan), project_directory(directory), build_seed(reported_seed),
 		  source_only(analyze_source_only) {}
 
+	void CheckCancellation() const
+	{
+		if (check_cancellation)
+			check_cancellation();
+	}
+
 	const ProjectConfig &project;
 	const SelectionPlan &selection;
 	const std::string project_directory;
@@ -73,6 +79,7 @@ struct BuildContext {
 	PackSectionObservations packing;
 	const char *stage = "before-compilation";
 	ProjectError error;
+	std::function<void()> check_cancellation;
 	std::function<bool(HANDLE, std::vector<VerifiedMemberLocation> &, std::string &)> verify_staged_image;
 	std::function<bool(HANDLE, std::string &)> verify_max_profile;
 };
@@ -83,7 +90,8 @@ bool CompileRegionVMArchitecture(IArchitecture &architecture, CompileOptions &op
 
 #ifdef _WIN32
 bool FinalizeStagedOutput(RegionVMTransaction &transaction, const std::function<void()> &close_writer,
-	const std::function<void()> &final_hook, const RegionVMTransaction::Validator &verify, std::string &error, BuildResult *report = nullptr);
+	const std::function<void()> &final_hook, const RegionVMTransaction::Validator &verify, std::string &error,
+	BuildResult *report = nullptr, const std::function<void()> &before_replace = {});
 void RecordPublishedOutput(BuildResult &report, Watermark *watermark, ILog *log);
 #endif
 

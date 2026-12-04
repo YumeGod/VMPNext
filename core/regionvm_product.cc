@@ -446,7 +446,8 @@ bool ReadFinalBundle(HANDLE file, const RegionPeBundleLocation &range, std::vect
 }
 
 bool VerifyFinalRegionImage(HANDLE file, const RegionPeArtifact &artifact, const std::vector<SourceRegionIR> &regions,
-	const std::vector<FrozenNativeRegion> &frozen, bool packed, std::vector<VerifiedMemberLocation> &locations, std::string &error)
+	const std::vector<FrozenNativeRegion> &frozen, bool packed, std::vector<VerifiedMemberLocation> &locations,
+	std::string &error, const std::function<void()> &check_cancellation)
 {
 	std::vector<RegionPeBundleLocation> actual_bundles;
 	if (!ObservePackedRegionPeArtifact(file, artifact, locations, actual_bundles, error, packed))
@@ -456,6 +457,8 @@ bool VerifyFinalRegionImage(HANDLE file, const RegionPeArtifact &artifact, const
 		return false;
 	}
 	for (size_t index = 0; index < regions.size(); ++index) {
+		if (check_cancellation)
+			check_cancellation();
 		const SourceRegionIR &source = regions[index];
 		const NativeRegionBundle &expected = frozen[index].bundle;
 		const auto range = std::find_if(actual_bundles.begin(), actual_bundles.end(), [&](const RegionPeBundleLocation &piece) {
@@ -508,26 +511,29 @@ bool WriteRegionImage(IArchitecture &architecture, const CompileOptions &options
 	{
 		std::vector<Win64HostRoutine> routines(regions.size());
 		for (size_t index = 0; index < regions.size(); ++index) {
+			build.CheckCancellation();
 			if (!SelectWin64LeafRoutine(image, regions[index], build.region_rewrites->at(index), seed,
 				frozen->at(index), routines[index], build.error))
 				return false;
 		}
+		build.CheckCancellation();
 		build.stage = "pe-assembly";
 		if (!AssembleRegionPeArtifact(build.source_image, image, *build.ownership_plan, routines, *artifact, build.error, options.section_name))
 			return false;
 	}
+	build.CheckCancellation();
 	if (!SaveWithOriginalPePolicy(architecture, options, build, *artifact))
 		return false;
 	const auto source_regions = build.source_regions;
 	const auto rewrites = build.region_rewrites;
 	const bool packed = (options.flags & cpPack) != 0;
-	build.verify_staged_image = [artifact, frozen, source_regions, rewrites, packed](HANDLE file, std::vector<VerifiedMemberLocation> &locations,
-		std::string &error) {
+	build.verify_staged_image = [artifact, frozen, source_regions, rewrites, packed, check_cancellation = build.check_cancellation](
+		HANDLE file, std::vector<VerifiedMemberLocation> &locations, std::string &error) {
 		if (rewrites->size() != source_regions->size()) {
 			error = "regionvm-final-candidate-count";
 			return false;
 		}
-		return VerifyFinalRegionImage(file, *artifact, *source_regions, *frozen, packed, locations, error);
+		return VerifyFinalRegionImage(file, *artifact, *source_regions, *frozen, packed, locations, error, check_cancellation);
 	};
 	return true;
 }
@@ -571,7 +577,8 @@ bool StagedOutputView::CompilePolicyOutput(IFile &output, CompileOptions &option
 
 #ifdef _WIN32
 bool FinalizeStagedOutput(RegionVMTransaction &transaction, const std::function<void()> &close_writer,
-	const std::function<void()> &final_hook, const RegionVMTransaction::Validator &verify, std::string &error, BuildResult *report)
+	const std::function<void()> &final_hook, const RegionVMTransaction::Validator &verify, std::string &error,
+	BuildResult *report, const std::function<void()> &before_replace)
 {
 	if (report)
 		report->original_target = transaction.original_target();
@@ -584,11 +591,11 @@ bool FinalizeStagedOutput(RegionVMTransaction &transaction, const std::function<
 	if (final_hook)
 		final_hook();
 	if (!report || !verify)
-		return transaction.Publish(verify, error);
+		return transaction.Publish(verify, error, before_replace);
 	bool verified = false;
 	if (transaction.Publish([&](HANDLE file, std::string &verify_error) {
 		return verified = verify(file, verify_error);
-	}, error))
+	}, error, before_replace))
 		return true;
 	report->transaction_failure = transaction.failure();
 	if (verified && report->status == "verified") {
@@ -634,8 +641,10 @@ bool AnalyzeRegionVMArchitecture(IArchitecture &architecture, const CompileOptio
 		return false;
 
 	const ScopedSelectionTracking tracking(*architecture.owner(), before);
+	build.CheckCancellation();
 	if (script)
 		script->DoBeforeCompilation();
+	build.CheckCancellation();
 	if (!ReconcileSelections(architecture, build.selection, before, build.frozen_members, build.error))
 		return false;
 
@@ -648,14 +657,17 @@ bool AnalyzeRegionVMArchitecture(IArchitecture &architecture, const CompileOptio
 		build.frozen_members, *build.source_analysis, build.error, exceptions))
 		return false;
 	build.source_analysis_complete = true;
+	build.CheckCancellation();
 	build.ownership_plan = std::make_shared<RegionOwnershipPlan>();
 	if (!BuildRegionOwnership(*build.source_analysis, build.selection, *build.ownership_plan, build.error, exceptions))
 		return false;
+	build.CheckCancellation();
 	build.stage = "source-lift";
 	build.source_regions = std::make_shared<std::vector<SourceRegionIR>>();
 	if (!LiftSourceRegions(*build.source_analysis, *build.ownership_plan, *build.source_regions, build.error, SourceLiftMode::ScalarXmm))
 		return false;
 	build.source_lift_complete = true;
+	build.CheckCancellation();
 	build.stage = "source-verification";
 	if (!RejectWin64StackObservations(*build.source_analysis, *build.ownership_plan, *build.source_regions, build.error))
 		return false;
@@ -667,11 +679,13 @@ bool AnalyzeRegionVMArchitecture(IArchitecture &architecture, const CompileOptio
 	if (!ProveWin64CallFrames(build.project, build.selection, *build.source_analysis, *build.ownership_plan, *build.interface_bindings, *build.call_frames, build.error))
 		return false;
 	build.call_frames_complete = true;
+	build.CheckCancellation();
 	build.interface_evidence = std::make_shared<std::vector<InterfaceEvidenceMatch>>();
 	if (!MatchInterfaceEvidence(build.project, build.project_directory, *build.source_analysis, *build.interface_bindings,
 		*build.call_frames, *build.interface_evidence, build.error))
 		return false;
 	build.interface_evidence_matched = true;
+	build.CheckCancellation();
 	build.verified_contracts = std::make_shared<std::vector<VerifiedInterfaceContract>>();
 	if (!VerifyReviewedInterfaces(build.project, *build.source_architecture, *build.source_analysis, *build.ownership_plan,
 		*build.interface_bindings, *build.call_frames, *build.interface_evidence, *build.verified_contracts, build.error) || !LinkReviewedCallEffects(build))
@@ -680,6 +694,7 @@ bool AnalyzeRegionVMArchitecture(IArchitecture &architecture, const CompileOptio
 	build.stage = "source-verification";
 	build.source_verifications = std::make_shared<std::vector<SourceVerification>>();
 	for (const SourceRegionIR &region : *build.source_regions) {
+		build.CheckCancellation();
 		build.source_verifications->push_back(VerifySourceStructure(region, *build.ownership_plan));
 		const SourceVerification &result = build.source_verifications->back();
 		if (result.status == SourceVerificationStatus::InvalidStructure) {
@@ -698,6 +713,7 @@ bool CompileRegionVMArchitecture(IArchitecture &architecture, CompileOptions &op
 		return false;
 	if (build.source_only)
 		return true;
+	build.CheckCancellation();
 	if (!CheckSourceExceptionBackend(build))
 		return false;
 
@@ -712,6 +728,7 @@ bool CompileRegionVMArchitecture(IArchitecture &architecture, CompileOptions &op
 	build.stage = "region-rewrite";
 	build.region_rewrites = std::make_shared<std::vector<RegionRewrite>>();
 	for (const SourceRegionIR &source : *build.source_regions) {
+		build.CheckCancellation();
 		RegionRewrite rewrite;
 		rewrite.region_id = source.region_id;
 		if (!PlanRegionCandidates(source, rewrite.candidates, build.error)) {

@@ -3,9 +3,11 @@
 import hashlib
 import json
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -154,6 +156,54 @@ class ConsoleTests(unittest.TestCase):
                 self.assertIn(reason, output)
                 self.assertEqual(output_path.read_bytes(), sentinel)
                 self.assertEqual(list(self.cwd.glob(".~regionvm-*")), [])
+
+    @unittest.skipUnless(sys.platform == "win32", "RegionVM console control events require Windows")
+    def test_regionvm_ctrl_break_cancels_staged_compile(self):
+        fixtures = Path(__file__).resolve().parents[1] / "fixtures"
+        shutil.copyfile(fixtures / "seh-x64", self.cwd / "app.exe")
+        project = self.cwd / "order.vmp"
+        project.write_text(
+            '<Document><Protection InputFileName="app.exe" VMBackend="regionvm">'
+            '<Regions><Region Id="order"><Member RVA="0x1000"/></Region></Regions>'
+            '</Protection><Script><![CDATA[function OnBeforeCompilation()\n'
+            '  assert(vmprotect.core():outputFileName():match("%.tmp$"))\n'
+            '  local marker = assert(io.open("hook-ready", "w"))\n'
+            '  marker:close()\n'
+            '  local deadline = os.clock() + 10\n'
+            '  repeat\n'
+            '    local ready = io.open("hook-release", "r")\n'
+            '    if ready then ready:close(); return end\n'
+            '  until os.clock() > deadline\n'
+            '  error("The control-event driver did not release the hook")\n'
+            'end]]></Script></Document>', encoding="utf-8",
+        )
+        output_path = self.cwd / "protected.exe"
+        output_path.write_bytes((self.cwd / "app.exe").read_bytes())
+        old_hash = hashlib.sha256(output_path.read_bytes()).hexdigest()
+        old_attributes = output_path.stat().st_file_attributes
+
+        # The driver owns a hidden console so the product receives a real control event
+        # even when unittest itself runs detached, and only the product receives it.
+        startup = subprocess.STARTUPINFO()
+        startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        driver = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--drive-ctrl-break", str(executable)],
+            cwd=self.cwd, creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=startup,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25,
+        )
+        self.assertEqual(driver.returncode, 0, driver.stderr)
+        result = json.loads(driver.stdout)
+        self.assertEqual(result, {"exit_code": 1, "cancellation_reported": True, "compiled": False})
+        self.assertEqual(hashlib.sha256(output_path.read_bytes()).hexdigest(), old_hash)
+        self.assertEqual(output_path.stat().st_file_attributes, old_attributes)
+        self.assertEqual(list(self.cwd.glob(".~regionvm-*.tmp")), [])
+        report, = (self.cwd / "regionvm-reports").glob("*/evidence.json")
+        evidence = json.loads(report.read_bytes())
+        self.assertEqual(evidence["observed_hooks"], ["top-level", "OnBeforeCompilation"])
+        self.assertEqual(evidence["stage"], "before-compilation")
+        self.assertEqual(evidence["status"], "error")
+        self.assertEqual(evidence["reason"], "regionvm-cancelled")
+        self.assertFalse((report.parent / "publication.json").exists())
 
     def test_regionvm_rejects_before_creating_stage_for_selection_conflicts(self):
         fixtures = Path(__file__).resolve().parents[1] / "fixtures"
@@ -407,7 +457,37 @@ class ConsoleTests(unittest.TestCase):
         self.assertFalse((self.cwd / "new.exe").exists())
 
 
+def drive_ctrl_break(console):
+    with subprocess.Popen(
+        [console, "order.vmp", "protected.exe", "-rvm-report", "regionvm-reports"],
+        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    ) as child:
+        try:
+            deadline = time.monotonic() + 10
+            while not Path("hook-ready").exists():
+                if child.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError("The product did not reach the staged compilation hook")
+                time.sleep(0.01)
+            child.send_signal(signal.CTRL_BREAK_EVENT)
+            # Windows dispatches console control events on another thread.
+            time.sleep(0.25)
+            Path("hook-release").touch()
+            output, _ = child.communicate(timeout=10)
+        finally:
+            if child.poll() is None:
+                child.kill()
+    print(json.dumps({
+        "exit_code": child.returncode,
+        "cancellation_reported": b"[regionvm-cancelled]" in output,
+        "compiled": b"Compiled" in output,
+    }))
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--drive-ctrl-break":
+        drive_ctrl_break(sys.argv[2])
+        sys.exit()
     if len(sys.argv) < 2:
         sys.exit("usage: python test_console.py PATH_TO_CONSOLE [unittest options]")
     executable = Path(sys.argv.pop(1)).resolve(strict=True)

@@ -62,3 +62,4 @@ WatermarkNotFound=Watermark "%s" not found in the watermark list
 ProjectConfigurationError=Invalid project configuration
 RegionVMEmptySelection=RegionVM requires at least one region with a member
 RegionVMBackendNotReady=The RegionVM backend is unavailable
+RegionVMCompilationCancelled=RegionVM compilation was cancelled

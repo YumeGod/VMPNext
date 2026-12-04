@@ -1922,11 +1922,32 @@ void Core::RequireMutableRegionVMProject()
 	}
 }
 
+CompileCancellation::RequestResult CompileCancellation::Request()
+{
+	State state = State::Running;
+	if (state_.compare_exchange_strong(state, State::Requested))
+		return RequestResult::Accepted;
+	return state == State::Publishing ? RequestResult::PublicationStarted : RequestResult::AlreadyRequested;
+}
+
+void Core::CheckRegionVMCancellation() const
+{
+	if (regionvm_cancellation_ && regionvm_cancellation_->state_.load() == CompileCancellation::State::Requested)
+		throw canceled_error(language[lsRegionVMCompilationCancelled]);
+}
+
 bool Core::Compile()
+{
+	return Compile(nullptr);
+}
+
+bool Core::Compile(CompileCancellation *cancellation)
 {
 	if (regionvm_config_->backend == regionvm::Backend::Legacy)
 		return CompileProject();
-	return RunRegionVMOperation(false);
+	if (cancellation && cancellation->started_.exchange(true))
+		throw std::invalid_argument("Reuse of a RegionVM compilation cancellation token");
+	return RunRegionVMOperation(false, cancellation);
 }
 
 bool Core::AnalyzeRegionVMSource()
@@ -1943,7 +1964,7 @@ bool Core::AnalyzeRegionVMSource()
 	return RunRegionVMOperation(true);
 }
 
-bool Core::RunRegionVMOperation(bool source_only)
+bool Core::RunRegionVMOperation(bool source_only, CompileCancellation *cancellation)
 {
 	regionvm::BuildResult &report = *regionvm_result_;
 	report.status.clear();
@@ -1988,11 +2009,14 @@ bool Core::RunRegionVMOperation(bool source_only)
 	}
 	regionvm_report_attempted_ = false;
 	regionvm_collecting_hooks_ = true;
+	regionvm_cancellation_ = cancellation;
 	std::unique_ptr<Core, void (*)(Core *)> stop_tracking(this, [](Core *core) {
 		core->regionvm_collecting_hooks_ = false;
+		core->regionvm_cancellation_ = nullptr;
 	});
 	report.stage = "input";
 	try {
+		CheckRegionVMCancellation();
 #ifdef _WIN32
 		const std::string effective_script = script_->need_compile() ? script_->text() : std::string();
 		if ((input_file_ && !regionvm::Sha256(*input_file_->stream(), report.input_sha256)) ||
@@ -2003,6 +2027,7 @@ bool Core::RunRegionVMOperation(bool source_only)
 			return false;
 		}
 #endif
+		CheckRegionVMCancellation();
 		const bool completed = CompileProject(source_only);
 		if (completed && source_only)
 			report.status = "analyzed";
@@ -2014,6 +2039,18 @@ bool Core::RunRegionVMOperation(bool source_only)
 		}
 		const bool report_written = WriteRegionVMReport();
 		return completed && report_written;
+	} catch (const canceled_error &error) {
+		SetRegionVMFailure("regionvm-cancelled", error.what());
+		Notify(mtError, NULL, "[regionvm-cancelled] " + report.detail);
+#ifdef _WIN32
+		if (!report.directory.empty()) {
+			std::string report_error;
+			if (!regionvm::WritePublicationReceipt(report, report_error))
+				Notify(mtError, NULL, "[regionvm-publication-evidence-failed] " + report_error);
+		}
+#endif
+		WriteRegionVMReport();
+		return false;
 	} catch (const std::runtime_error &error) {
 		const std::string detail = error.what();
 		if (report.reason.empty()) {
@@ -2105,6 +2142,7 @@ bool Core::CompileProject(bool source_only)
 			return false;
 		}
 #endif
+		CheckRegionVMCancellation();
 		regionvm_result_->stage = "project-script";
 		if (!regionvm::RunProjectScript(*input_file_->item(0), *script_, regionvm_build)) {
 			if (!regionvm_build.error.reason.empty())
@@ -2113,6 +2151,9 @@ bool Core::CompileProject(bool source_only)
 				SetRegionVMFailure("regionvm-script-error", "The project script failed before the output was staged");
 			return false;
 		}
+		CheckRegionVMCancellation();
+		if (regionvm_cancellation_)
+			regionvm_build.check_cancellation = [this]() { CheckRegionVMCancellation(); };
 	} else if (!script_->Compile()) {
 		return false;
 	}
@@ -2317,7 +2358,7 @@ bool Core::CompileRegionVM(CompileOptions &options)
 #ifdef _WIN32
 	regionvm::BuildResult &report = *regionvm_result_;
 	regionvm::BuildContext &build = *options.regionvm_build;
-	const auto record_analysis = [&](bool completed) {
+	const auto record_analysis = [&]() {
 		report.source_analysis = build.source_analysis;
 		report.ownership_plan = build.ownership_plan;
 		report.source_regions = build.source_regions;
@@ -2340,8 +2381,7 @@ bool Core::CompileRegionVM(CompileOptions &options)
 		report.effective_registered = (build.effective_flags & cpUnregisteredVersion) == 0;
 		report.packing = build.packing;
 		if (report.reason == "frozen-regionvm-config") {
-			Notify(mtError, NULL, "[frozen-regionvm-config] " + report.detail);
-			return false;
+			return;
 		}
 		if (!build.frozen_members.empty()) {
 			report.stage = build.stage;
@@ -2356,6 +2396,14 @@ bool Core::CompileRegionVM(CompileOptions &options)
 			log_->EndProgress();
 			log_->set_arch_name("");
 		}
+	};
+	const auto finish_analysis = [&](bool completed) {
+		record_analysis();
+		if (report.reason == "frozen-regionvm-config") {
+			Notify(mtError, NULL, "[frozen-regionvm-config] " + report.detail);
+			return false;
+		}
+		CheckRegionVMCancellation();
 		if (!completed) {
 			if (!build.error.reason.empty())
 				NotifyProjectError(project_file_name_, build.error);
@@ -2365,9 +2413,10 @@ bool Core::CompileRegionVM(CompileOptions &options)
 	};
 	if (build.source_only && (!options.script->need_compile() || options.script->text().empty())) {
 		report.stage = "before-compilation";
-		return record_analysis(regionvm::AnalyzeRegionVMArchitecture(*build.source_architecture, options, build));
+		return finish_analysis(regionvm::AnalyzeRegionVMArchitecture(*build.source_architecture, options, build));
 	}
 
+	CheckRegionVMCancellation();
 	report.stage = "staging";
 	regionvm::RegionVMTransaction transaction;
 	std::string error;
@@ -2399,8 +2448,15 @@ bool Core::CompileRegionVM(CompileOptions &options)
 	report.stage = "before-compilation";
 	// A script sees the same staged clone and source bytes as in a build. The analysis
 	// path skips PEFile's protection runtime setup and stops before candidate planning.
-	const bool completed = build.source_only ? stage->IFile::Compile(options) : stage->Compile(options);
-	if (!record_analysis(completed))
+	bool completed;
+	try {
+		completed = build.source_only ? stage->IFile::Compile(options) : stage->Compile(options);
+	} catch (const canceled_error &) {
+		record_analysis();
+		report.stage = build.stage;
+		throw;
+	}
+	if (!finish_analysis(completed))
 		return false;
 	if (build.source_only)
 		return true;
@@ -2417,15 +2473,19 @@ bool Core::CompileRegionVM(CompileOptions &options)
 		stage.reset();
 	};
 	const auto final_hook = [&]() {
+		CheckRegionVMCancellation();
 		report.stage = "after-compilation";
 		if (options.script)
 			options.script->DoAfterCompilation();
+		CheckRegionVMCancellation();
 		report.stage = "verification";
 	};
 	const auto verify_and_report = [&](HANDLE file, std::string &verification_error) {
+		CheckRegionVMCancellation();
 		std::vector<regionvm::VerifiedMemberLocation> locations;
 		if (!build.verify_staged_image(file, locations, verification_error))
 			return false;
+		CheckRegionVMCancellation();
 		if (!regionvm::Sha256(file, report.output_sha256)) {
 			verification_error = "regionvm-output-digest-failed";
 			return false;
@@ -2436,6 +2496,7 @@ bool Core::CompileRegionVM(CompileOptions &options)
 			return false;
 		}
 		report.stage = "structure-verification";
+		CheckRegionVMCancellation();
 		if (!build.verify_max_profile) {
 			verification_error = "unsupported-regionvm-structure-proof";
 			SetRegionVMFailure(verification_error, "The final native image has no complete finite projection proof for the requested max profile");
@@ -2443,12 +2504,22 @@ bool Core::CompileRegionVM(CompileOptions &options)
 		}
 		if (!build.verify_max_profile(file, verification_error))
 			return false;
+		CheckRegionVMCancellation();
 		report.max_profile_verified = true;
 		report.stage = "verification";
 		report.status = "verified";
 		return WriteRegionVMReport();
 	};
-	if (!regionvm::FinalizeStagedOutput(transaction, close_writer, final_hook, verify_and_report, error, &report)) {
+	const auto before_replace = [&]() {
+		if (!regionvm_cancellation_)
+			return;
+		CompileCancellation::State state = CompileCancellation::State::Running;
+		if (!regionvm_cancellation_->state_.compare_exchange_strong(state, CompileCancellation::State::Publishing)) {
+			report.stage = "publication";
+			throw canceled_error(language[lsRegionVMCompilationCancelled]);
+		}
+	};
+	if (!regionvm::FinalizeStagedOutput(transaction, close_writer, final_hook, verify_and_report, error, &report, before_replace)) {
 		Notify(mtError, NULL, (report.stage == "staging" ? "[regionvm-staging-failed] " : "[regionvm-publish-failed] ") + error);
 		return false;
 	}

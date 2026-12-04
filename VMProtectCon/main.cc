@@ -9,6 +9,55 @@
 #include "console.h"
 #include "main.h"
 
+#ifdef _WIN32
+namespace {
+
+SRWLOCK cancellation_lock = SRWLOCK_INIT;
+CompileCancellation *active_cancellation = nullptr;
+
+BOOL WINAPI HandleCompilationInterrupt(DWORD event)
+{
+	if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT)
+		return FALSE;
+	AcquireSRWLockShared(&cancellation_lock);
+	// A second interrupt can still stop a long-running operation before publication.
+	const BOOL handled = !active_cancellation ||
+		active_cancellation->Request() != CompileCancellation::RequestResult::AlreadyRequested;
+	ReleaseSRWLockShared(&cancellation_lock);
+	return handled;
+}
+
+class ScopedCompilationInterrupts
+{
+public:
+	~ScopedCompilationInterrupts()
+	{
+		if (!installed_)
+			return;
+		SetConsoleCtrlHandler(HandleCompilationInterrupt, FALSE);
+		AcquireSRWLockExclusive(&cancellation_lock);
+		active_cancellation = nullptr;
+		ReleaseSRWLockExclusive(&cancellation_lock);
+	}
+
+	CompileCancellation *Install()
+	{
+		AcquireSRWLockExclusive(&cancellation_lock);
+		installed_ = !active_cancellation && SetConsoleCtrlHandler(HandleCompilationInterrupt, TRUE);
+		if (installed_)
+			active_cancellation = &cancellation_;
+		ReleaseSRWLockExclusive(&cancellation_lock);
+		return installed_ ? &cancellation_ : nullptr;
+	}
+
+private:
+	CompileCancellation cancellation_;
+	bool installed_ = false;
+};
+
+} // namespace
+#endif
+
 #ifdef VMP_GNU
 int main(int argc, const char *argv[])
 #else
@@ -177,6 +226,9 @@ int ConsoleApplication::Run()
 	if (!regionvm_report_root.empty())
 		regionvm_report_root = os::CombinePaths(current_path.c_str(), regionvm_report_root.c_str());
 	core.SetRegionVMReportRoot(regionvm_report_root);
+#ifdef _WIN32
+	ScopedCompilationInterrupts interrupts;
+#endif
 	try {
 		if (!core.Open(input_file_name, project_file_name, licensing_params_file_name)) {
 			core.WriteRegionVMReport();
@@ -206,7 +258,12 @@ int ConsoleApplication::Run()
 		if (build_date)
 			core.licensing_manager()->set_build_date(build_date);
 
-		if (!core.Compile())
+		CompileCancellation *cancellation = nullptr;
+#ifdef _WIN32
+		if (core.regionvm_result().requested)
+			cancellation = interrupts.Install();
+#endif
+		if (!core.Compile(cancellation))
 			return 1;
 
 	} catch (abort_error & /*error*/) {

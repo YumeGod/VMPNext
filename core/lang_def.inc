@@ -62,4 +62,5 @@
 	default_values_[lsProjectConfigurationError] = replace_escape_chars("Invalid project configuration");
 	default_values_[lsRegionVMEmptySelection] = replace_escape_chars("RegionVM requires at least one region with a member");
 	default_values_[lsRegionVMBackendNotReady] = replace_escape_chars("The RegionVM backend is unavailable");
+	default_values_[lsRegionVMCompilationCancelled] = replace_escape_chars("RegionVM compilation was cancelled");
 };

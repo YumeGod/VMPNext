@@ -62,4 +62,5 @@ enum LangString {
 	lsProjectConfigurationError,
 	lsRegionVMEmptySelection,
 	lsRegionVMBackendNotReady,
+	lsRegionVMCompilationCancelled,
 lsCNT };
