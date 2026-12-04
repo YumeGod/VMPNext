@@ -494,7 +494,9 @@ bool VerifySynchronousCallback(const ProjectConfig &project, IArchitecture &imag
 	if (!caller || !pdb || !ReadWin64PdbSignature(*caller, pdb->resolved_path, pdb->sha256, callback->entry_rva, callback_type, failure) ||
 		!CompilerSignatureMatches(callback->shape, callback_type))
 		return false;
-	const uint32_t reentry_frame = windows.empty() && callee->synchronous.fixed_frame_bytes ?
+	// The wrapper owns its borrow windows across the call. The reentered public
+	// function still has its own frame and takes no borrowed pointer arguments.
+	const uint32_t reentry_frame = callee->synchronous.fixed_frame_bytes ?
 		SynchronousReentryFrame(source, ownership, site, target, *callback, frames) : 0;
 	SynchronousBodyEvidence body;
 	if (!reentry_frame)
