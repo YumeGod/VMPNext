@@ -375,6 +375,43 @@ bool CoversSynchronousBorrows(const SynchronousBodyEvidence &body, const std::ve
 	});
 }
 
+uint32_t SynchronousReentryFrame(const SourceAnalysis &source, const RegionOwnershipPlan &ownership,
+	const BoundCallSite &site, const BoundCallTarget &target, const BoundCallback &callback, const std::vector<Win64CallFrame> &frames)
+{
+	// Reentry uses the already selected body, including its original branch and import call.
+	// Keep this path within one PE function and one reviewed call interface.
+	const auto function = std::find_if(source.function_ranges.begin(), source.function_ranges.end(), [&](const auto &record) {
+		return record.begin_rva == callback.entry_rva && !record.unwind_flags && record.fixed_frame_bytes >= 40 &&
+			site.instruction_rva >= record.prologue_end_rva && site.instruction_rva < record.end_rva;
+	});
+	if (function == source.function_ranges.end() ||
+		std::any_of(callback.shape.arguments.begin(), callback.shape.arguments.end(), [](const auto &argument) {
+			return argument.type == InterfaceType::Pointer || argument.location == Win64ArgumentLocation::StackSlot;
+		}))
+		return 0;
+	for (const auto &entry : ownership.public_entries) {
+		if (entry.region_id == site.region_id && entry.rva != callback.entry_rva)
+			return 0;
+	}
+	for (const auto &item : ownership.instructions) {
+		if (item.second.region_id == site.region_id && (item.first < function->begin_rva || item.first >= function->end_rva))
+			return 0;
+	}
+	for (const auto &edge : ownership.edges) {
+		if (edge.source_region != site.region_id || edge.kind == RegionEdgeKind::PrivateControl || edge.kind == RegionEdgeKind::Return)
+			continue;
+		if (edge.kind != RegionEdgeKind::ExternalCall || edge.source.kind != SourceEdgeKind::ImportCall ||
+			edge.source.from_rva != site.instruction_rva || edge.source.target_rva != target.edge_target_rva)
+			return 0;
+	}
+	for (const auto &frame : frames) {
+		if (frame.descriptor_id == target.descriptor_id && frame.call_rva == site.instruction_rva &&
+			(frame.entry_rva != callback.entry_rva || frame.stack_offset != -static_cast<int64_t>(function->fixed_frame_bytes)))
+			return 0;
+	}
+	return function->fixed_frame_bytes;
+}
+
 bool VerifySynchronousCallback(const ProjectConfig &project, IArchitecture &image, const SourceAnalysis &source, const RegionOwnershipPlan &ownership,
 	const BoundCallSite &site, const BoundCallTarget &target, const CallDescriptor &call, const InterfaceBindingPlan &bindings,
 	const std::vector<Win64CallFrame> &frames, const std::vector<InterfaceEvidenceMatch> &matches, VerifiedInterfaceContract &contract)
@@ -457,7 +494,11 @@ bool VerifySynchronousCallback(const ProjectConfig &project, IArchitecture &imag
 	if (!caller || !pdb || !ReadWin64PdbSignature(*caller, pdb->resolved_path, pdb->sha256, callback->entry_rva, callback_type, failure) ||
 		!CompilerSignatureMatches(callback->shape, callback_type))
 		return false;
-	auto body = InspectSynchronousCallbackEntry(source, callback->entry_rva, callback->shape);
+	const uint32_t reentry_frame = windows.empty() && callee->synchronous.fixed_frame_bytes ?
+		SynchronousReentryFrame(source, ownership, site, target, *callback, frames) : 0;
+	SynchronousBodyEvidence body;
+	if (!reentry_frame)
+		body = InspectSynchronousCallbackEntry(source, callback->entry_rva, callback->shape);
 	std::vector<uint32_t> callback_extents(callback->shape.arguments.size());
 	for (const auto &record : callee->synchronous.callback_borrows) {
 		const auto &pointer = record.second;
@@ -465,7 +506,7 @@ bool VerifySynchronousCallback(const ProjectConfig &project, IArchitecture &imag
 			return false;
 		callback_extents[record.first] = extents[pointer.argument] - pointer.offset;
 	}
-	if (!body.source || !CoversSynchronousBorrows(body, callback_extents))
+	if (!reentry_frame && (!body.source || !CoversSynchronousBorrows(body, callback_extents)))
 		return false;
 	contract.id = "compiler-pdb/win64-synchronous-callback";
 	contract.version = 1;
@@ -484,6 +525,7 @@ bool VerifySynchronousCallback(const ProjectConfig &project, IArchitecture &imag
 	contract.callback_image_sha256 = source.input_sha256;
 	contract.synchronous_callee = callee->synchronous;
 	contract.synchronous_body = std::move(body);
+	contract.synchronous_reentry_frame_bytes = reentry_frame;
 	contract.synchronous_callback = true;
 	contract.synchronous_exception = windows.empty() && contract.synchronous_callee.fixed_frame_bytes && contract.synchronous_body.fixed_frame_bytes &&
 		!contract.synchronous_body.unwind_divides.empty();

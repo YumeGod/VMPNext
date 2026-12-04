@@ -313,6 +313,8 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 ## 源语义与外部调用
 
+C05-E 还覆盖了同一公开业务入口经外部 DLL 同步回调再次进入自己的情形。主仓 Debug 直接运行两份原生业务 DLL，再用相同输入回放。首份的五次公开返回均一致。另一份使用有界整数累加，重入 17 层和 300 层分别返回 2684 和 215500。逐层核对了 17 和 300 次重入的原返回续点，以及调用前后仍保留原值的局部栈槽。两个源模块共用回放预算。现覆盖一个已核对的外调接口及固定帧标量参数。已有的指针回调和跨 DLL 异常样例仍分别返回 `0x6677334466773344` 和 150。严格产品编译以 `backend-not-ready` 退出 1，保留旧 DLL。主仓证据见 `tmp/regionvm/win64-shared-source-dev-03/reentry-main.json`、`reentry-add-main.json`、`reentry-previous.json` 和 `reentry-strict/result.json`。
+
 双线程业务的原始 C、Windows 驱动和参考核对程序已进入标准夹具工程。主仓 `regionvm-fixtures.proj` 的 Debug x64 目标 `BuildSharedWorkers;ReplaySharedWorkers` 从空目录重建并运行，退出 0。本次生成的 `shared-workers-manifest.json` 记录两个业务入口和四个原子操作的原始字节及地址。`shared-workers-reference.json` 以散列关联当次清单和回放工具，并分别登记两次原生运行及仅参考执行的指令交错。见 `tmp/regionvm/win64-shared-source-dev-03/standard-workers/shared-workers/` 及同批 `standard-workers-build.json`。
 
 C05-E 的源回放可以让两个工作者使用各自的寄存器和栈，按原指令地址指定它们访问同一块内存的先后顺序。主仓 Debug 在原业务 DLL 上运行了两种顺序，每次都由两个实际 Windows 线程更新计数和发布标志。发布者先执行时，接收者读到标志 1、更新前计数 1。接收者先执行时，两项都是 0。两次最终计数均为 11，标志为 1。回放中的四个原子操作与原 DLL 返回的旧值逐项对应。另一个指令交错顺序仅在参考工具中重放，尚无该顺序的原生观测。指令地址不匹配、线程提前结束和试图读取另一线程的栈均结束回放并报错。逐步结果和构建测量见 `tmp/regionvm/win64-shared-source-dev-03/shared-workers/main/result.json` 和 `workers-metrics.json`。并发压力和受保护成品仍待统一验收。

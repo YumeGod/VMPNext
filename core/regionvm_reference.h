@@ -120,6 +120,7 @@ struct SourceCallbackTrace {
 	uint64_t wrapper_image_base = 0;
 	bool fault_unwound = false;
 	std::vector<SourceCallWindow> borrowed_windows;
+	bool reentered_entry = false;
 };
 
 struct SourceTraceEffect {

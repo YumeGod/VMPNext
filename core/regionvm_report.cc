@@ -1263,6 +1263,8 @@ std::string CallBindingJson(const BuildResult &result, const std::string &id)
 					",\"continuation_rva\":" + std::to_string(contract.synchronous_callee.continuation_rva) +
 					",\"rsp_offset_from_entry\":" + std::to_string(contract.synchronous_callee.stack_offset) + "}";
 			}
+			if (contract.synchronous_reentry_frame_bytes)
+				text += ",\"source_reentry_frame_bytes\":" + std::to_string(contract.synchronous_reentry_frame_bytes);
 			if (contract.synchronous_exception)
 				text += ",\"synchronous_callback_unwind\":{\"wrapper_frame_bytes\":" +
 					std::to_string(contract.synchronous_callee.fixed_frame_bytes) + ",\"callback_frame_bytes\":" +

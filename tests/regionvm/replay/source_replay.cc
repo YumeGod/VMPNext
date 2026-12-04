@@ -474,10 +474,38 @@ void PrintReplayBorrowWindows(const std::vector<SourceCallWindow> &windows)
 
 void PrintCallbackReplayEffects(const std::vector<SourceTraceEffect> &effects)
 {
-	const char *separator = "";
+	enum class Stage { Effect, AfterWrapper, AfterBody };
+	struct Frame {
+		const std::vector<SourceTraceEffect> &effects;
+		size_t index = 0;
+		Stage stage = Stage::Effect;
+	};
+	std::vector<Frame> frames{{effects}};
 	std::cout << '[';
-	for (const auto &effect : effects) {
-		std::cout << separator << "{\"rva\":" << effect.origin.instruction_rva << ",\"substep\":" << effect.origin.substep
+	while (!frames.empty()) {
+		auto &frame = frames.back();
+		if (frame.index == frame.effects.size()) {
+			std::cout << ']';
+			frames.pop_back();
+			continue;
+		}
+		const auto &effect = frame.effects[frame.index];
+		const auto &callback = effect.callback;
+		if (frame.stage == Stage::AfterWrapper) {
+			frame.stage = Stage::AfterBody;
+			std::cout << ",\"body_effects\":[";
+			frames.push_back({callback.body->effects});
+			continue;
+		}
+		if (frame.stage == Stage::AfterBody) {
+			frame.stage = Stage::Effect;
+			++frame.index;
+			std::cout << "}}";
+			continue;
+		}
+		if (frame.index)
+			std::cout << ',';
+		std::cout << "{\"rva\":" << effect.origin.instruction_rva << ",\"substep\":" << effect.origin.substep
 			<< ",\"kind\":" << static_cast<unsigned>(effect.kind) << ",\"outcome\":" << static_cast<unsigned>(effect.outcome)
 			<< ",\"width\":" << effect.contract.width << ",\"input_token\":" << effect.input_token
 			<< ",\"output_token\":" << effect.output_token << ",\"replay_address\":";
@@ -490,13 +518,23 @@ void PrintCallbackReplayEffects(const std::vector<SourceTraceEffect> &effects)
 		std::cout << ",\"results\":";
 		PrintReplayValues(effect.results);
 		PrintReplayBorrowWindows(effect.borrowed_windows);
-		const auto &callback = effect.callback;
 		if (callback.wrapper && callback.body) {
 			std::cout << ",\"callback\":{\"entry_rva\":" << callback.entry_rva
 				<< ",\"wrapper_call_rva\":" << callback.callee_call_rva
 				<< ",\"wrapper_continuation_rva\":" << callback.callee_continuation_rva << ",\"arguments\":";
 			PrintReplayValues(callback.arguments);
 			PrintReplayBorrowWindows(callback.borrowed_windows);
+			if (callback.reentered_entry) {
+				std::cout << ",\"reentered_entry\":true,\"entry_stack\":\"0x" << std::hex << callback.entry_stack << '"' << std::dec;
+				if (callback.body->status == SourceExecutionStatus::Returned) {
+					std::cout << ",\"callback_return\":";
+					PrintReplayValue(callback.body->destination);
+				}
+				if (callback.wrapper->status == SourceExecutionStatus::Returned) {
+					std::cout << ",\"wrapper_return\":";
+					PrintReplayValue(callback.wrapper->destination);
+				}
+			}
 			std::cout << ",\"result\":";
 			if (callback.body->status == SourceExecutionStatus::Returned)
 				PrintReplayValue(callback.result);
@@ -509,16 +547,14 @@ void PrintCallbackReplayEffects(const std::vector<SourceTraceEffect> &effects)
 					<< "\",\"wrapper_image_sha256\":\"" << callback.wrapper_image_sha256 << "\",\"wrapper_image_base\":\"0x"
 					<< callback.wrapper_image_base << "\"}" << std::dec;
 			}
-			std::cout << ",\"wrapper_effects\":";
-			PrintCallbackReplayEffects(callback.wrapper->effects);
-			std::cout << ",\"body_effects\":";
-			PrintCallbackReplayEffects(callback.body->effects);
-			std::cout << '}';
+			frame.stage = Stage::AfterWrapper;
+			std::cout << ",\"wrapper_effects\":[";
+			frames.push_back({callback.wrapper->effects});
+			continue;
 		}
 		std::cout << '}';
-		separator = ",";
+		++frame.index;
 	}
-	std::cout << ']';
 }
 
 SourceMachineState InitialState(const std::array<uint64_t, 4> &args, uint64_t flags)
