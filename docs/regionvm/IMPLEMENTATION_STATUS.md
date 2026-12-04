@@ -264,6 +264,10 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 ## M1.2 成员分派与输出事务
 
+同一个 Core 打开严格工程失败后会保留本次失败，直到调用方显式 `Close` 或再次 `Open`。此前，项目 XML 截断或成员不存在时，随后两个 `Compile` 重载竟都能返回成功并执行调用方设入的脚本，`AnalyzeRegionVMSource` 会覆盖原诊断，`SaveAs` 也会在未写出工程时返回成功。修复后，两种编译调用、源分析、`Save` 和 `SaveAs` 均返回失败，原报告 ID、旧输出和已有另存工程得以保全。成功重开严格工程或合法的纯脚本工程也已核对。主仓注册 Debug CLI 对上述两种打开失败均退出 1，分别报告 `invalid-project-xml` 和 `unresolved-member`。修前反例、主仓定向结果和普通 CLI 记录在 `tmp/regionvm/strict-request-state-dev-01/`。
+
+严格构建的 `coverage.json` 单独计数暂存 PE 布局。对同一份 `invoice.dll`，修前修后均因缺少最终结构证明退出 1，原目标字节一致，均无发布回执。旧报告把 1 个成员计入 `verified`。修复后 `staged_layout_verified` 为 1，`verified` 为空，保留已核对的入口和代码范围。只有最终结构验证通过的成员才计入 `verified`，文件实际发布仍需同次运行的 `publication.json`。前后报告见同目录 `ordinary-cli-comparison.json`。该项独立工作树的 Debug `-Target Test` 退出 1，有 1 个既有 XML 控制台用例先遇到未建模异常元数据，与期望的外调诊断不同。该差异已在改动前的 `45f3f16` 单独复现。第 7 组的统一回归仍待运行。
+
 严格 Win64 编译保留 `backend-not-ready` 原因码，并在控制台和报告中指出第一个不支持的区域入口或源操作。主仓 Debug 的同步回调工程指向第二个入口 `0x1008`，结构体工程指向 `0x1062` 的 64 位读取。两次拒绝都保全旧输出。同一 Core 在拒绝后成功分析原工程时，先前的失败位置已清空。记录见 `tmp/regionvm/backend-source-diagnostic-dev-01/`。
 
 `core/regionvm_selection.*` 在平台和资格筛选前取得原始选择，用实际映像、成员 RVA、Procedure、SDK 类型和 LockToKey 来源进行核对。严格请求经 Core、PE 克隆、IFile 和架构进入独立分支，架构钩子后的状态再次接受校验。区域成员发生删除、同址替换、类型或必要策略冲突时拒绝编译。`core/regionvm_transaction.*` 在正式目标所在目录取得暂存文件，校验通过后使用同一文件对象发布。现阶段的真实严格请求到达 `backend-not-ready` 即终止。[选择测试](../../tests/core/regionvm_selection_tests.cc) · [事务测试](../../tests/core/regionvm_transaction_tests.cc)

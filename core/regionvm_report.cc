@@ -299,7 +299,12 @@ std::string CoverageJson(const BuildResult &result, const std::string &id)
 	const size_t resolved = std::count_if(result.members.begin(), result.members.end(), [](const ReportMember &member) { return member.resolved; });
 	const size_t frozen = std::count_if(result.members.begin(), result.members.end(), [](const ReportMember &member) { return member.frozen; });
 	const auto quantity = [&result](size_t count) { return result.declarations_captured ? std::to_string(count) : "null"; };
-	const std::string verified = result.staged_image_verified ? quantity(result.members.size()) : "null";
+	const auto has_staged_layout = [&result](const ReportMember &member) {
+		return result.staged_image_verified && member.native.entry_rva != 0;
+	};
+	const std::string staged_layout = result.staged_image_verified ?
+		quantity(std::count_if(result.members.begin(), result.members.end(), has_staged_layout)) : "null";
+	const std::string verified = result.max_profile_verified ? staged_layout : "null";
 	const BuildSeed &seed = result.build_seed;
 	const bool seed_available = seed.mode != BuildSeedMode::Unavailable;
 	const ReportMember *failed_member = result.reason.empty() ? nullptr : FindDiagnosticMember(result);
@@ -310,23 +315,27 @@ std::string CoverageJson(const BuildResult &result, const std::string &id)
 		",\n  \"build_seed_mode\": " + (seed_available ? JsonString(seed.mode == BuildSeedMode::Fixed ? "fixed" : "random") : "null") +
 		",\n  \"product_pe_sha256\": " + StringValue(result.status == "published" ? result.output_sha256 : std::string()) +
 		",\n  \"verified_staged_pe_sha256\": " + StringValue(result.staged_image_verified ? result.output_sha256 : std::string()) +
+		",\n  \"publication_file\": " + (result.max_profile_verified ? "\"publication.json\"" : "null") +
 		",\n  \"requested_regions\": " + quantity(result.requested_regions) +
 		",\n  \"denominator\": {\"requested\": " + quantity(result.members.size()) +
 		", \"parsed\": " + quantity(parsed) +
 		", \"resolved\": " + quantity(resolved) +
 		", \"frozen\": " + quantity(frozen) +
-		", \"materialized\": " + verified + ", \"linked\": " + verified + ", \"verified\": " + verified + "},\n  \"records\": [";
+		", \"materialized\": " + staged_layout + ", \"linked\": " + staged_layout +
+		", \"staged_layout_verified\": " + staged_layout + ", \"verified\": " + verified + "},\n  \"records\": [";
 	const char *separator = "";
 	for (const auto &member : result.members) {
+		const bool staged = has_staged_layout(member);
 		json += std::string(separator) + "\n    {\"region_id\": " + StringValue(member.region_id) +
 			", \"input_selector\": " + StringValue(member.input_selector) +
 			", \"member\": " + StringValue(member.member) +
 			", \"parsed\": " + (member.parsed ? "true" : "false") +
 			", \"source_rva\": " + (member.resolved ? std::to_string(member.source_rva) : "null") +
-			", \"stage\": " + (member.native.entry_rva ? "\"verification\"" : (member.frozen ? "\"freeze\"" : (member.resolved ? "\"resolve\"" : "\"request\""))) +
-			", \"status\": " + (member.native.entry_rva ? "\"verified\"" : (member.frozen ? "\"frozen\"" : (member.resolved ? "\"resolved\"" : "\"requested\""))) +
-			", \"execution_status\": \"not_run\", \"selected_backend\": " + (member.native.entry_rva ? "\"regionvm\"" : "null") +
-			", \"installed_entry_rva\": " + (member.native.entry_rva ? std::to_string(member.native.entry_rva) : "null") +
+			", \"stage\": " + (staged ? "\"verification\"" : (member.frozen ? "\"freeze\"" : (member.resolved ? "\"resolve\"" : "\"request\""))) +
+			", \"status\": " + (staged ? (result.max_profile_verified ? "\"verified\"" : "\"staged-layout-verified\"") :
+				(member.frozen ? "\"frozen\"" : (member.resolved ? "\"resolved\"" : "\"requested\""))) +
+			", \"execution_status\": \"not_run\", \"selected_backend\": " + (staged ? "\"regionvm\"" : "null") +
+			", \"installed_entry_rva\": " + (staged ? std::to_string(member.native.entry_rva) : "null") +
 			", \"native_code\": [";
 		const char *range_separator = "";
 		for (const VerifiedCodeRange &range : member.native.code) {

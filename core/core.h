@@ -585,6 +585,7 @@ private:
 	std::string regionvm_staged_path_;
 	std::unique_ptr<regionvm::BuildResult> regionvm_result_;
 	std::string regionvm_report_root_;
+	bool regionvm_open_failed_ = false;
 	bool regionvm_report_enabled_ = false;
 	bool regionvm_report_attempted_ = false;
 	bool regionvm_collecting_hooks_ = false;

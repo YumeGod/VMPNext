@@ -4,6 +4,7 @@
 #include "../../core/core.h"
 #include "../../core/osutils.h"
 #include "../../core/regionvm_report.h"
+#include "../../core/script.h"
 
 #include <fstream>
 #include <iterator>
@@ -16,6 +17,8 @@ public:
 	{
 		if (type == mtError)
 			error = message;
+		if (type == mtScript)
+			script_messages.push_back(message);
 	}
 	void StartProgress(const std::string &, unsigned long long) override {}
 	void StepProgress(unsigned long long, bool) override {}
@@ -23,6 +26,7 @@ public:
 	void set_warnings_as_errors(bool) override {}
 	void set_arch_name(const std::string &) override {}
 	std::string error;
+	std::vector<std::string> script_messages;
 };
 
 void WriteProjectFile(const std::string &path, const std::string &contents)
@@ -211,23 +215,112 @@ TEST(RegionVMConfigTest, FailedOpenAndReopenClearStrictSelection)
 	const std::string strict = std::string(project_directory) + "/random.vmp";
 	const std::string broken = std::string(project_directory) + "/broken.vmp";
 	const std::string legacy = std::string(project_directory) + "/legacy.vmp";
+	const std::string script_only = std::string(project_directory) + "/script-only.vmp";
 	WriteProjectFile(strict, ProjectXml("VMBackend=\"regionvm\"", member));
 	WriteProjectFile(broken, ProjectXml("VMBackend=\"regionvm\" RegionVMSeed=\" random\"", member));
 	WriteProjectFile(legacy, "[ProjectInfo]\nVersion=2\nInputFileName=../win64-app-msvc-amd64\nOptions=0\nCount=0\n");
+	WriteProjectFile(script_only, "<Document Version=\"2\"><Protection/>"
+		"<Script>print('legacy script executed')</Script></Document>");
 	ProjectLog log;
 	Core core(&log);
 	ASSERT_TRUE(core.Open(strict)) << log.error;
 	ASSERT_TRUE(core.Save());
 	EXPECT_NE(ReadProjectFile(strict).find("RegionVMSeed=\"random\""), std::string::npos);
+	core.Close();
+	EXPECT_TRUE(core.Compile());
 	EXPECT_FALSE(core.Open(broken));
 	EXPECT_NE(log.error.find("invalid-regionvm-seed"), std::string::npos);
 	EXPECT_TRUE(core.project_file_name().empty());
 	EXPECT_EQ(static_cast<IFile *>(NULL), core.input_file());
+	ASSERT_TRUE(core.Open(strict)) << log.error;
+	CompileCancellation cancellation;
+	ASSERT_EQ(CompileCancellation::RequestResult::Accepted, cancellation.Request());
+	EXPECT_FALSE(core.Compile(&cancellation));
+	EXPECT_EQ("regionvm-cancelled", core.regionvm_result().reason);
+	EXPECT_FALSE(core.Open(broken));
 	ASSERT_TRUE(core.Open(legacy)) << log.error;
 	ASSERT_TRUE(core.Save());
 	EXPECT_EQ(ReadProjectFile(legacy).find("VMBackend"), std::string::npos);
+	EXPECT_FALSE(core.Open(broken));
+	ASSERT_TRUE(core.Open(script_only)) << log.error;
+	ASSERT_EQ(nullptr, core.input_file());
+	EXPECT_TRUE(core.Compile());
+	EXPECT_EQ((std::vector<std::string>{"legacy script executed"}), log.script_messages);
 	core.Close();
 	EXPECT_TRUE(core.Compile());
+}
+
+TEST(RegionVMConfigTest, RejectedStrictOpenPreservesDiagnosticAndReport)
+{
+	ASSERT_TRUE(os::PathCreate(project_directory));
+	const std::string directory = project_directory;
+	const std::string project = directory + "/rejected-open.vmp";
+	const std::string target = directory + "/kept.dll";
+	const std::string existing_project = directory + "/rejected-copy.vmp";
+	const std::string existing_xml = "<Document Version=\"2\"><Protection/></Document>";
+	const std::string original = ReadProjectFile("test-binaries/win32-dll-test1-i386");
+	ASSERT_FALSE(original.empty());
+	WriteProjectFile(target, original);
+	WriteProjectFile(existing_project, existing_xml);
+	const std::string attributes = "VMBackend=\"regionvm\" OutputFileName=\"kept.dll\"";
+	const struct {
+		std::string xml;
+		const char *stage;
+		const char *reason;
+	} cases[] = {
+		{"<Document><Protection " + attributes + ">", "configuration", "invalid-project-xml"},
+		{ProjectXml(attributes, "<Regions><Region Id=\"missing\"><Member MapAddress=\"missing-test-member\"/>"
+			"</Region></Regions>"), "selection", "unresolved-member"},
+	};
+	for (const auto &test : cases) {
+		SCOPED_TRACE(test.stage);
+		WriteProjectFile(project, test.xml);
+		ProjectLog log;
+		Core core(&log);
+#ifdef _WIN32
+		core.SetRegionVMReportRoot(directory + "/rejected-open-reports");
+#endif
+		ASSERT_FALSE(core.Open(project));
+		ASSERT_EQ(nullptr, core.input_file());
+		ASSERT_TRUE(core.regionvm_result().requested);
+		ASSERT_EQ(test.reason, core.regionvm_result().reason) << log.error;
+#ifdef _WIN32
+		ASSERT_TRUE(core.WriteRegionVMReport());
+		ASSERT_FALSE(core.regionvm_result().run_id.empty());
+		ASSERT_FALSE(core.regionvm_result().project_sha256.empty());
+#endif
+		const auto rejected = core.regionvm_result();
+		const std::string original_error = log.error;
+		core.script()->set_text("print('unexpected script execution')");
+		EXPECT_FALSE(core.Compile());
+		EXPECT_FALSE(core.Save());
+		EXPECT_FALSE(core.SaveAs(existing_project));
+		EXPECT_TRUE(core.project_file_name().empty());
+		EXPECT_EQ(existing_xml, ReadProjectFile(existing_project));
+		EXPECT_EQ(test.xml, ReadProjectFile(project));
+		CompileCancellation cancellation;
+		EXPECT_EQ(CompileCancellation::RequestResult::Accepted, cancellation.Request());
+		EXPECT_FALSE(core.Compile(&cancellation));
+		EXPECT_FALSE(core.AnalyzeRegionVMSource());
+		EXPECT_TRUE(log.script_messages.empty());
+		EXPECT_EQ(original_error, log.error);
+		const auto &result = core.regionvm_result();
+		EXPECT_TRUE(result.requested);
+		EXPECT_EQ(rejected.status, result.status);
+		EXPECT_EQ(test.stage, result.stage);
+		EXPECT_EQ(test.reason, result.reason);
+		EXPECT_EQ(rejected.detail, result.detail);
+		EXPECT_EQ(rejected.diagnostic_selector, result.diagnostic_selector);
+		EXPECT_EQ(rejected.members.size(), result.members.size());
+		EXPECT_EQ(rejected.project_sha256, result.project_sha256);
+		EXPECT_TRUE(core.WriteRegionVMReport());
+		EXPECT_EQ(rejected.run_id, result.run_id);
+		EXPECT_EQ(rejected.directory, result.directory);
+		EXPECT_EQ(original, ReadProjectFile(target));
+		core.Close();
+		EXPECT_EQ(rejected.run_id, core.regionvm_result().run_id);
+		EXPECT_TRUE(core.Compile());
+	}
 }
 
 TEST(RegionVMConfigTest, RejectMalformedProjectDeclarations)

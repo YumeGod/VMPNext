@@ -585,7 +585,10 @@ bool Core::Open(const std::string &file_name, const std::string &user_project_fi
 	*regionvm_result_ = BuildResult();
 	regionvm_result_->stage = "configuration";
 	regionvm_report_attempted_ = false;
-	std::unique_ptr<Core, void (*)(Core *)> close_failed(this, [](Core *core) { core->Close(); });
+	std::unique_ptr<Core, void (*)(Core *)> close_failed(this, [](Core *core) {
+		core->Close();
+		core->regionvm_open_failed_ = core->regionvm_result_->requested;
+	});
 	ProjectConfig config;
 	TiXmlDocument document;
 	ProjectError project_error;
@@ -1312,6 +1315,9 @@ bool Core::Save()
 
 bool Core::SaveProject(const std::string &source_project, const regionvm::ProjectConfig &config)
 {
+	if (regionvm_open_failed_)
+		return false;
+
 	const bool is_regionvm = config.backend == regionvm::Backend::RegionVM;
 	TiXmlDocument doc;
 	if (is_regionvm) {
@@ -1849,6 +1855,7 @@ bool Core::SaveProject(const std::string &source_project, const regionvm::Projec
 
 void Core::Close()
 {
+	regionvm_open_failed_ = false;
 	*regionvm_config_ = regionvm::ProjectConfig();
 	*regionvm_selection_ = regionvm::SelectionPlan();
 	regionvm_staged_path_.clear();
@@ -1943,6 +1950,8 @@ bool Core::Compile()
 
 bool Core::Compile(CompileCancellation *cancellation)
 {
+	if (regionvm_open_failed_)
+		return false;
 	if (regionvm_config_->backend == regionvm::Backend::Legacy)
 		return CompileProject();
 	if (cancellation && cancellation->started_.exchange(true))
@@ -1952,6 +1961,8 @@ bool Core::Compile(CompileCancellation *cancellation)
 
 bool Core::AnalyzeRegionVMSource()
 {
+	if (regionvm_open_failed_)
+		return false;
 	if (regionvm_config_->backend != regionvm::Backend::RegionVM) {
 		*regionvm_result_ = regionvm::BuildResult();
 		regionvm_report_attempted_ = false;
