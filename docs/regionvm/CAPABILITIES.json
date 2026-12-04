@@ -231,7 +231,8 @@
         "tmp/regionvm/win64-private-unwind-dev-04/recursive-main.json",
         "tmp/regionvm/win64-private-unwind-dev-04/cli-comparison-main/result.json",
         "tmp/regionvm/win64-private-unwind-dev-04/large-main.json",
-        "tmp/regionvm/win64-private-unwind-dev-04/cli-large-main/result.json"
+        "tmp/regionvm/win64-private-unwind-dev-04/cli-large-main/result.json",
+        "tmp/regionvm/win64-unwind-registers-dev-05/pe-frames-main.json"
       ],
       "product_evidence": []
     },

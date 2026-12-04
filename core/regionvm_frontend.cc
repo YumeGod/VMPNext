@@ -856,7 +856,7 @@ public:
 	}
 
 	void ReadCompleteTargetSets(const std::set<uint32_t> &relocated_slots);
-	bool HasFixedAllocationPrefix(uint32_t begin, uint32_t allocation) const;
+	bool PreservesFixedFrame(uint32_t begin, uint32_t end, uint16_t saved_registers = 0) const;
 
 private:
 	bool ReadDispatchSequence(uint32_t dispatch, std::vector<uint32_t> &sequence) const;
@@ -1096,8 +1096,30 @@ bool IsStackAdjustment(const SourceInstruction &instruction, IntelCommandType op
 		((amount.value_width == 8 && bytes <= INT8_MAX) || (amount.value_width == 32 && bytes <= INT32_MAX));
 }
 
-uint32_t ReadStackAllocation(const ImageView &image, const FileRange &info, uint8_t flags, uint32_t prologue_size,
-	unsigned trailing_slots)
+struct StackAllocation {
+	uint32_t bytes = 0;
+	unsigned slots = 0;
+};
+
+StackAllocation ReadStackAllocationCode(const ImageView &image, uint64_t code, unsigned available_slots)
+{
+	const auto operation = image.Byte(code + 1);
+	const unsigned operation_info = operation >> 4;
+	if ((operation & 15) == UWOP_ALLOC_SMALL)
+		return {(operation_info + 1) * 8, 1};
+	if ((operation & 15) != UWOP_ALLOC_LARGE)
+		return {};
+	if (operation_info == 0 && available_slots >= 2)
+		return {uint32_t(image.Word(code + 2)) * 8, 2};
+	if (operation_info == 1 && available_slots >= 3) {
+		const uint32_t bytes = image.Dword(code + 2);
+		if (!(bytes & 7))
+			return {bytes, 3};
+	}
+	return {};
+}
+
+uint32_t ReadStackAllocation(const ImageView &image, const FileRange &info, uint8_t flags, uint32_t prologue_size, unsigned trailing_slots)
 {
 	if (info.available < 8 || !prologue_size || image.Byte(info.offset) != (1 | (flags << 3)) ||
 		image.Byte(info.offset + 1) != prologue_size || image.Byte(info.offset + 3) || image.Byte(info.offset + 4) != prologue_size)
@@ -1106,26 +1128,20 @@ uint32_t ReadStackAllocation(const ImageView &image, const FileRange &info, uint
 	if (slots <= trailing_slots || info.available < 4 + ((slots + 1) & ~1u) * 2)
 		return 0;
 	const unsigned allocation_slots = slots - trailing_slots;
-	const auto operation = image.Byte(info.offset + 5);
-	const unsigned operation_info = operation >> 4;
-	if ((operation & 15) == UWOP_ALLOC_SMALL && allocation_slots == 1)
-		return (operation_info + 1) * 8;
-	if ((operation & 15) != UWOP_ALLOC_LARGE)
-		return 0;
-	if (operation_info == 0 && allocation_slots == 2)
-		return uint32_t(image.Word(info.offset + 6)) * 8;
-	if (operation_info == 1 && allocation_slots == 3) {
-		const uint32_t bytes = image.Dword(info.offset + 6);
-		return bytes & 7 ? 0 : bytes;
-	}
-	return 0;
+	const auto allocation = ReadStackAllocationCode(image, info.offset + 4, allocation_slots);
+	return allocation.slots == allocation_slots ? allocation.bytes : 0;
 }
 
-bool ControlReader::HasFixedAllocationPrefix(uint32_t begin, uint32_t allocation) const
+bool IsSavedWin64Gpr(uint8_t reg)
+{
+	return reg == regEBX || (reg >= regEBP && reg <= regEDI) || (reg >= regR12 && reg <= regR15);
+}
+
+bool ControlReader::PreservesFixedFrame(uint32_t begin, uint32_t end, uint16_t saved_registers) const
 {
 	IntelCommandInfoList access(osQWord);
-	while (begin < allocation) {
-		const auto *instruction = NextSourceInstruction(analysis_, begin, allocation);
+	while (begin < end) {
+		const auto *instruction = NextSourceInstruction(analysis_, begin, end);
 		if (!instruction)
 			return false;
 		const auto opcode = static_cast<IntelCommandType>(instruction->opcode);
@@ -1139,8 +1155,8 @@ bool ControlReader::HasFixedAllocationPrefix(uint32_t begin, uint32_t allocation
 		if (!native.GetCommandInfo(access) || access.GetInfo(atWrite, otBaseRegistr, regEIP) ||
 			access.GetInfo(atWrite, otRegistr, regESP))
 			return false;
-		for (const auto reg : {regEBX, regEBP, regESI, regEDI, regR12, regR13, regR14, regR15}) {
-			if (access.GetInfo(atWrite, otRegistr, reg))
+		for (uint8_t reg = regEBX; reg <= regR15; ++reg) {
+			if (IsSavedWin64Gpr(reg) && !(saved_registers & (1u << reg)) && access.GetInfo(atWrite, otRegistr, reg))
 				return false;
 		}
 		for (uint8_t reg = 6; reg < 16; ++reg) {
@@ -1149,6 +1165,122 @@ bool ControlReader::HasFixedAllocationPrefix(uint32_t begin, uint32_t allocation
 		}
 	}
 	return true;
+}
+
+struct SavedGprUnwindCode {
+	uint32_t end_rva = 0;
+	uint32_t bytes = 0;
+	uint8_t operation = 0;
+	uint8_t reg = 0;
+};
+
+bool MatchesSavedGprStore(const SourceInstruction &instruction, uint8_t reg, uint32_t depth, uint32_t frame_bytes, uint32_t slot_offset)
+{
+	const auto &destination = instruction.operands[0];
+	const auto address_kind = destination.native_kind & ~otValue;
+	const bool rsp = (address_kind == (otMemory | otBaseRegistr) && destination.base_reg == regESP) ||
+		(address_kind == (otMemory | otRegistr) && destination.reg == regESP && !destination.scale_shift);
+	const uint64_t displacement = destination.native_kind & otValue ? destination.value : 0;
+	return instruction.opcode == cmMov && IsFrameRegister(instruction.operands[1], reg) && rsp && destination.width == 64 &&
+		destination.address_width == 64 && !destination.has_relocation && instruction.segment != segFS && instruction.segment != segGS &&
+		displacement <= INT32_MAX && (destination.value_width != 8 || displacement <= INT8_MAX) &&
+		uint64_t(frame_bytes - depth) + displacement == slot_offset;
+}
+
+SavedGprFrame ReadSavedGprFrame(const ImageView &image, const SourceAnalysis &analysis, const ControlReader &decoder,
+	const std::set<uint32_t> &relocations, const SourceFunctionRange &range, const FileRange &info, uint8_t prologue_size)
+{
+	if (range.unwind_flags || !prologue_size || prologue_size >= range.end_rva - range.begin_rva ||
+		image.Byte(info.offset) != 1 || image.Byte(info.offset + 3) || !image.IsReadOnly(range.unwind_rva) || !image.IsReadOnly(range.record_rva))
+		return {};
+	const unsigned slots = image.Byte(info.offset + 2);
+	const unsigned unwind_bytes = 4 + ((slots + 1) & ~1u) * 2;
+	const uint32_t end = range.begin_rva + prologue_size;
+	if (info.available < unwind_bytes || !NoRelocations(relocations, range.unwind_rva, uint64_t(range.unwind_rva) + unwind_bytes) ||
+		!NoRelocations(relocations, range.record_rva, uint64_t(range.record_rva) + 12) || !NoRelocations(relocations, range.begin_rva, end))
+		return {};
+
+	std::vector<SavedGprUnwindCode> codes;
+	uint64_t frame_bytes = 0;
+	uint16_t registers = 0;
+	bool has_allocation = false;
+	unsigned previous_offset = prologue_size + 1;
+	for (unsigned index = 0; index < slots;) {
+		const uint64_t code = info.offset + 4 + index * 2;
+		const unsigned offset = image.Byte(code);
+		if (!offset || offset >= previous_offset)
+			return {};
+		previous_offset = offset;
+		const auto operation = image.Byte(code + 1);
+		SavedGprUnwindCode step{range.begin_rva + offset, 0, uint8_t(operation & 15), uint8_t(operation >> 4)};
+		if (step.operation == UWOP_ALLOC_SMALL || step.operation == UWOP_ALLOC_LARGE) {
+			const auto allocation = ReadStackAllocationCode(image, code, slots - index);
+			if (has_allocation || !allocation.bytes)
+				return {};
+			has_allocation = true;
+			step.bytes = allocation.bytes;
+			frame_bytes += allocation.bytes;
+			index += allocation.slots;
+		} else {
+			if (!IsSavedWin64Gpr(step.reg) || (registers & (1u << step.reg)))
+				return {};
+			registers |= 1u << step.reg;
+			if (step.operation == UWOP_PUSH_NONVOL) {
+				frame_bytes += 8;
+				++index;
+			} else if (step.operation == UWOP_SAVE_NONVOL && slots - index >= 2) {
+				step.bytes = uint32_t(image.Word(code + 2)) * 8;
+				index += 2;
+			} else {
+				return {};
+			}
+		}
+		codes.push_back(step);
+	}
+	if (!registers || frame_bytes > UINT32_MAX)
+		return {};
+
+	SavedGprFrame frame;
+	frame.stack_bytes = static_cast<uint32_t>(frame_bytes);
+	frame.prologue_end_rva = end;
+	std::set<uint32_t> occupied;
+	uint32_t depth = 0;
+	uint32_t pc = range.begin_rva;
+	uint16_t saved_registers = 0;
+	for (auto step = codes.rbegin(); step != codes.rend(); ++step) {
+		uint32_t instruction_end = step->end_rva;
+		const auto last = analysis.instructions.lower_bound(instruction_end);
+		if (last == analysis.instructions.begin())
+			return {};
+		const auto &instruction = std::prev(last)->second;
+		if (instruction.rva < pc || uint64_t(instruction.rva) + instruction.bytes.size() != instruction_end ||
+			!decoder.PreservesFixedFrame(pc, instruction.rva, saved_registers))
+			return {};
+		pc = instruction_end;
+		if (step->operation == UWOP_ALLOC_SMALL || step->operation == UWOP_ALLOC_LARGE) {
+			if (!IsStackAdjustment(instruction, cmSub, step->bytes))
+				return {};
+			depth += step->bytes;
+			continue;
+		}
+		uint32_t offset = step->bytes;
+		if (step->operation == UWOP_PUSH_NONVOL) {
+			if (instruction.opcode != cmPush || !IsFrameRegister(instruction.operands[0], step->reg))
+				return {};
+			depth += 8;
+			offset = frame.stack_bytes - depth;
+		} else if (!MatchesSavedGprStore(instruction, step->reg, depth, frame.stack_bytes, offset)) {
+			return {};
+		}
+		// The saved register may use its own stack or one of the four incoming
+		// home slots. The original return address and incoming arguments are separate.
+		if ((offset >= frame.stack_bytes && !(offset > frame.stack_bytes && offset - frame.stack_bytes <= 32)) ||
+			!occupied.insert(offset).second)
+			return {};
+		saved_registers |= 1u << step->reg;
+		frame.slots.push_back({step->reg, offset, instruction.rva});
+	}
+	return decoder.PreservesFixedFrame(pc, end, saved_registers) ? frame : SavedGprFrame();
 }
 
 void ReadFixedStackFrames(const ImageView &image, SourceAnalysis &analysis, const ControlReader &decoder, const std::set<uint32_t> &slots)
@@ -1161,7 +1293,11 @@ void ReadFixedStackFrames(const ImageView &image, SourceAnalysis &analysis, cons
 			continue;
 		const auto prologue_size = image.Byte(info.offset + 1);
 		const uint32_t frame_bytes = ReadStackAllocation(image, info, range.unwind_flags, prologue_size, 0);
-		if (!frame_bytes || prologue_size >= range.end_rva - range.begin_rva)
+		if (!frame_bytes) {
+			range.fixed_saved_gpr_frame = ReadSavedGprFrame(image, analysis, decoder, slots, range, info, prologue_size);
+			continue;
+		}
+		if (prologue_size >= range.end_rva - range.begin_rva)
 			continue;
 		const uint32_t end = range.begin_rva + prologue_size;
 		const auto next = analysis.instructions.lower_bound(end);
@@ -1170,7 +1306,7 @@ void ReadFixedStackFrames(const ImageView &image, SourceAnalysis &analysis, cons
 		const auto &adjust = std::prev(next)->second;
 		const bool large = (image.Byte(info.offset + 5) & 15) == UWOP_ALLOC_LARGE;
 		if (adjust.rva >= range.begin_rva && uint64_t(adjust.rva) + adjust.bytes.size() == end && IsStackAdjustment(adjust, cmSub, frame_bytes) &&
-			(!large || decoder.HasFixedAllocationPrefix(range.begin_rva, adjust.rva))) {
+			(!large || decoder.PreservesFixedFrame(range.begin_rva, adjust.rva))) {
 			range.fixed_frame_bytes = frame_bytes;
 			range.prologue_end_rva = end;
 		}

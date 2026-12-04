@@ -529,6 +529,16 @@ std::string SourceOwnershipJson(const BuildResult &result, const std::string &id
 		if (range.fixed_frame_bytes)
 			text += ",\"fixed_frame_bytes\":" + std::to_string(range.fixed_frame_bytes) +
 				",\"prologue_end_rva\":" + std::to_string(range.prologue_end_rva);
+		const auto &saved = range.fixed_saved_gpr_frame;
+		if (!saved.slots.empty()) {
+			text += ",\"fixed_saved_gpr_frame\":{\"stack_bytes\":" + std::to_string(saved.stack_bytes) +
+				",\"prologue_end_rva\":" + std::to_string(saved.prologue_end_rva) + ",\"slots\":";
+			AppendArray(text, saved.slots, [](std::string &row, const SavedGprSlot &slot) {
+				row += "{\"register_index\":" + std::to_string(slot.reg) + ",\"offset_from_final_rsp\":" +
+					std::to_string(slot.offset) + ",\"save_rva\":" + std::to_string(slot.save_rva) + "}";
+			});
+			text += '}';
+		}
 		text += '}';
 	});
 	if (!source.exception_handlers.empty()) {

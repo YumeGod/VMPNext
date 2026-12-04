@@ -77,6 +77,18 @@ struct SourceInstruction {
 	std::vector<uint8_t> FormPrefixes() const;
 };
 
+struct SavedGprSlot {
+	uint8_t reg = 0;
+	uint32_t offset = 0; // Relative to the original RSP at the end of the prologue.
+	uint32_t save_rva = 0;
+};
+
+struct SavedGprFrame {
+	uint32_t stack_bytes = 0;
+	uint32_t prologue_end_rva = 0;
+	std::vector<SavedGprSlot> slots;
+};
+
 struct SourceFunctionRange {
 	uint32_t begin_rva = 0;
 	uint32_t end_rva = 0;
@@ -86,6 +98,7 @@ struct SourceFunctionRange {
 	uint32_t chained_unwind_rva = 0;
 	uint32_t fixed_frame_bytes = 0;
 	uint32_t prologue_end_rva = 0;
+	SavedGprFrame fixed_saved_gpr_frame;
 };
 
 enum class SourceExceptionScopeKind { Filter, CatchAll, Finally };
