@@ -114,6 +114,7 @@ struct Verification {
 	const SourceState &IncomingState(const SourceEdge &edge) const;
 	void CheckValue(const SourceValue &value, SourceValueId id) const;
 	void CheckEffect(const SourceEffect &effect, const SourceBlock &block, SourceValueId &token);
+	void CheckEffectContract(const SourceEffect &effect, const SourceBlock &block) const;
 	void CheckLocalCatch(const SourceEffect &effect, const SourceEffectOutcome &outcome,
 		const SourceBlock &block, const LocalSourceCatch &witness) const;
 	void CheckLocalCleanup(const SourceBlock &block) const;
@@ -401,9 +402,6 @@ bool Verification::IsMemoryShiftLoad(const SourceEffect &effect, const SourceBlo
 void Verification::CheckIntegerDivide(const SourceEffect &effect) const
 {
 	const auto &contract = effect.contract;
-	Require(effect.arguments.size() == 3 && ScalarWidth(contract.width) &&
-		contract.fault == SourceFaultKind::DivideError && !contract.reads_memory && !contract.writes_memory && !effect.address.valid(),
-		"source-divide-contract", "An integer divide must use one double-width dividend, divisor and arithmetic fault");
 	const auto normal = std::find_if(effect.outcomes.begin(), effect.outcomes.end(), [](const SourceEffectOutcome &outcome) {
 		return outcome.kind == SourceOutcome::Normal;
 	});
@@ -427,6 +425,62 @@ void Verification::CheckIntegerDivide(const SourceEffect &effect) const
 		"source-divide-contract", "The divide guard, quotient and remainder must use the same operands and signedness");
 }
 
+void Verification::CheckEffectContract(const SourceEffect &effect, const SourceBlock &block) const
+{
+	const auto &contract = effect.contract;
+	const bool load = effect.kind == SourceEffectKind::Load;
+	const bool store = effect.kind == SourceEffectKind::Store;
+	const bool fence = effect.kind == SourceEffectKind::Fence;
+	const bool divide = effect.kind == SourceEffectKind::IntegerDivide;
+	const bool call = effect.kind == SourceEffectKind::UnboundCall;
+	const bool compare_exchange = effect.kind == SourceEffectKind::AtomicCompareExchange;
+	const bool atomic = effect.kind == SourceEffectKind::AtomicExchange || compare_exchange ||
+		SourceAtomicBinaryOp(effect.kind) != SourceOp::Undefined;
+	const bool reads = load || atomic;
+	const bool writes = store || atomic;
+	const bool memory = reads || writes;
+	Require(memory || fence || divide || call, "source-effect-contract", "Unknown source effect kind");
+	Require(contract.reads_memory == reads && contract.writes_memory == writes,
+		"source-effect-contract", "The declared memory access direction must match the source effect kind");
+	Require(effect.address.valid() == (memory || call) && (memory || divide ? ScalarWidth(contract.width) : contract.width == 0) &&
+		contract.requires_write_access == (writes || (load && IsMemoryShiftLoad(effect, block))) && contract.may_reenter == call,
+		"source-effect-contract", "The source effect has incompatible access, address, width or reentry information");
+	Require((contract.order == SourceMemoryOrder::Locked) == atomic &&
+		contract.conditional_byte_replacement == compare_exchange && (!atomic || block.effects.size() == 1),
+		"source-atomic-contract", "A locked instruction requires one ordered read-modify-write effect with the specified replacement rule");
+	const bool fence_order = contract.order == SourceMemoryOrder::LoadFence || contract.order == SourceMemoryOrder::StoreFence ||
+		contract.order == SourceMemoryOrder::FullFence;
+	Require(fence ? fence_order : atomic || contract.order == SourceMemoryOrder::ProgramOrder,
+		"source-effect-contract", "The memory order must match the source effect kind");
+	SourceFaultKind fault = SourceFaultKind::None;
+	if (memory)
+		fault = SourceFaultKind::Memory;
+	else if (divide)
+		fault = SourceFaultKind::DivideError;
+	else if (call && effect.binding_is_iat && ownership.callback_catch_sites.count(effect.origin.instruction_rva))
+		fault = SourceFaultKind::External;
+	Require(contract.fault == fault && contract.may_fault == (fault != SourceFaultKind::None),
+		"source-fault-contract", "The fault class and capability must match the source effect");
+
+	size_t argument_count = store ? 1 : 0;
+	const char *argument_diagnostic = "source-effect-contract";
+	if (atomic) {
+		argument_count = compare_exchange ? 2 : 1;
+		argument_diagnostic = "source-atomic-contract";
+	} else if (divide) {
+		argument_count = 3;
+		argument_diagnostic = "source-divide-contract";
+	}
+	Require(effect.arguments.size() == argument_count, argument_diagnostic,
+		"The argument count must match the source effect kind");
+	if (effect.address.valid())
+		CheckDominates(effect.address, effect.point, SourceValueKind::Bits, 64);
+	for (const auto id : effect.arguments)
+		CheckDominates(id, effect.point, SourceValueKind::Bits, contract.width);
+	if (divide)
+		CheckIntegerDivide(effect);
+}
+
 void Verification::CheckEffect(const SourceEffect &effect, const SourceBlock &block, SourceValueId &token)
 {
 	const auto &contract = effect.contract;
@@ -434,11 +488,10 @@ void Verification::CheckEffect(const SourceEffect &effect, const SourceBlock &bl
 		"source-effect-provenance", "A source effect belongs to a different instruction");
 	Require(effect.input_token == token, "source-effect-order", "The effect input token is not its predecessor's normal token");
 	CheckDominates(token, effect.point, SourceValueKind::EffectToken);
-	const bool memory = contract.reads_memory || contract.writes_memory;
-	const bool compare_exchange = effect.kind == SourceEffectKind::AtomicCompareExchange;
-	const bool atomic = effect.kind == SourceEffectKind::AtomicExchange || compare_exchange ||
-		SourceAtomicBinaryOp(effect.kind) != SourceOp::Undefined;
-	if (effect.kind == SourceEffectKind::UnboundCall) {
+	CheckEffectContract(effect, block);
+	const bool divide = effect.kind == SourceEffectKind::IntegerDivide;
+	const bool call = effect.kind == SourceEffectKind::UnboundCall;
+	if (call) {
 		CheckState(effect.call_state);
 		for (const auto reg : effect.call_state.registers)
 			CheckDominates(reg, effect.point, SourceValueKind::Bits, 64);
@@ -453,23 +506,13 @@ void Verification::CheckEffect(const SourceEffect &effect, const SourceBlock &bl
 			}
 		}
 	}
-	if (effect.kind == SourceEffectKind::IntegerDivide)
-		CheckIntegerDivide(effect);
-	Require(!memory || (ScalarWidth(contract.width) && effect.address.valid() && contract.fault == SourceFaultKind::Memory &&
-		contract.requires_write_access == (contract.writes_memory || IsMemoryShiftLoad(effect, block))),
-		"source-effect-contract", "A memory effect has incompatible access, fault or width information");
-	Require((contract.order == SourceMemoryOrder::Locked) == atomic && (!atomic || (contract.reads_memory && contract.writes_memory &&
-		contract.requires_write_access && contract.conditional_byte_replacement == compare_exchange && block.effects.size() == 1 &&
-		effect.arguments.size() == (compare_exchange ? 2u : 1u))),
-		"source-atomic-contract", "A locked instruction requires exactly one ordered read-modify-write effect");
-	Require(contract.may_fault == (contract.fault != SourceFaultKind::None), "source-fault-contract",
-		"A source effect declares inconsistent fault capability");
-	if (effect.address.valid())
-		CheckDominates(effect.address, effect.point, SourceValueKind::Bits, 64);
-	for (const auto id : effect.arguments)
-		CheckDominates(id, effect.point, SourceValueKind::Bits, memory ? contract.width : 0);
-
 	std::set<SourceOutcome> outcomes;
+	const auto check_result = [&](SourceValueId id, uint16_t width) {
+		const auto &returned = ir.values.at(id.index);
+		Require(returned.point.block == block.id && returned.kind == SourceValueKind::Bits && returned.bits == width &&
+			(divide || (returned.operation == SourceOp::EffectResult && returned.point.position == effect.point.position)),
+			"source-effect-result", "An effect result must have its originating effect and declared width");
+	};
 	SourceValueId next;
 	for (const auto &outcome : effect.outcomes) {
 		Require(outcomes.insert(outcome.kind).second, "source-effect-outcome", "A source effect has duplicate outcome classes");
@@ -503,17 +546,31 @@ void Verification::CheckEffect(const SourceEffect &effect, const SourceBlock &bl
 			continue;
 		}
 		next = outcome.token;
-		const bool pending = outcome.kind == SourceOutcome::Unbound;
-		Require((edge.role == SourceEdgeRole::Unbound) == pending &&
-			(pending ? effect.kind == SourceEffectKind::UnboundCall : edge.role == SourceEdgeRole::EffectNormal),
+		Require(outcome.kind == (call ? SourceOutcome::Unbound : SourceOutcome::Normal) &&
+			edge.role == (call ? SourceEdgeRole::Unbound : SourceEdgeRole::EffectNormal),
 			"source-effect-outcome", "Normal and unresolved effects have incompatible continuations");
-		if (!pending)
+		if (call) {
+			size_t index = 0;
+			std::set<SourceValueId> defined;
+			ForMachinePort(block.output, ir.tracks_xmm, [&](MachinePort port) {
+				if (port.kind == MachinePort::Token)
+					return;
+				const auto value = port.Value(block.output);
+				Require(index < outcome.results.size() && outcome.results[index] == value && defined.insert(value).second,
+					"source-effect-result", "A pending call must return one distinct result for each machine-state port");
+				check_result(value, port.kind == MachinePort::Flag ? 1 : 64);
+				++index;
+			});
+			Require(index == outcome.results.size(), "source-effect-result", "A pending call returns additional results");
+		} else {
 			Require(edge.from.position == effect.point.position, "source-effect-position", "Effect and normal continuation disagree on the source position");
-		Require(!atomic || outcome.results.size() == 1, "source-atomic-contract", "A locked effect must return its one old memory value");
-		for (const auto id : outcome.results) {
-			const auto &returned = ir.values.at(id.index);
-			Require(returned.point.block == block.id && returned.kind == SourceValueKind::Bits &&
-				(!memory || returned.bits == contract.width), "source-effect-result", "An effect result has the wrong scope or width");
+			if (!divide) {
+				const char *result_diagnostic = contract.order == SourceMemoryOrder::Locked ? "source-atomic-contract" : "source-effect-result";
+				Require(outcome.results.size() == size_t(contract.reads_memory), result_diagnostic,
+					"The result count must match the source effect kind");
+			}
+			for (const auto id : outcome.results)
+				check_result(id, contract.width);
 		}
 	}
 	Require(next.valid() && (outcomes.count(SourceOutcome::Fault) != 0) == contract.may_fault,

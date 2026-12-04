@@ -322,6 +322,8 @@ Windows 严格 CLI 收到第一次 Ctrl+C 或 Ctrl+Break 后，会在下一个�
 
 ## 源程序归属的工程验证
 
+M3.2 现从操作种类核对访存方向和故障类别，并核对参数与结果。旧版把真实加载或存储的访问标志清零、反转均可通过，清零后源回放会把原本的访存故障判为环境错误。三个新增用例在旧版均失败，现均通过。主仓 Debug 定向检查共 53 项通过，其中包括独立检出因工作目录缺夹具而失败的 16 项。对原始业务 DLL 的两次源回放共经过 3 次外调和 1 次回调重入，公开结果及外调记录与原生观测一致。两份报告对尚待证明的外部边界均保留 `unresolved-boundary`。旧版反例、本次实测和构建耗时见 `tmp/regionvm/whole-source-obligations-dev-01/contracts-baseline.xml`、同目录 `integrated-main.xml`、`reviewed-calls/result.json` 和 `integrated-build.json`。
+
 M3.2 的源结构核对现在从原程序的指令归属清单出发，要求每条指令恰有一个主块，每个已声明的副作用恰好进入所属块的执行顺序一次。原始 Debug DLL 有两个各含 5 条指令的例程。旧版对每个例程都放行了两种错误：重复一个原地址并遗漏另一个地址，或者登记一次没有进入执行顺序的存储。修复后两个原图均通过，四个改坏的图均在对应 RVA 被拒绝。注册 Debug CLI 另在一个工程同时读取复制、填充两例程，分别核对 14 和 8 条原始指令、7 和 4 次已登记效果。两条 REP 指令各自的额外子步只计入源块数。原始机器码、旧版记录及本次运行见 `tmp/regionvm/whole-source-obligations-dev-01/original-pe/`、`domain-fixed-probe.log`、`domain-cli/result.json`。两区域均通过源结构检查，严格编译随后因后端未就绪保留旧输出。整区域行为等价仍待实现。
 
 结构校验器现在逐项核对故障出口上的寄存器、标志、XMM 和效果令牌。此前一次同宽错接把故障时的 RAX 从 17 换成 28672，旧校验器仍接受该图。主仓 Debug 的两个定向用例确认错接被拒，也确认了重复复制和返回指令的故障现场：第二次复制写入失败时保留第一次写入，返回地址读取失败时 RSP 保持原值。记录见 `tmp/regionvm/source-fault-port-state-debug-01/two-cases.xml`。

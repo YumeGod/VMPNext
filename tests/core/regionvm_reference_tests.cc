@@ -886,6 +886,132 @@ TEST(RegionVMReferenceTest, ValidatesMemoryFaultDirectionRangeAndOutcome)
 	EXPECT_EQ(SourceMemoryAccess::Write, preflight.memory_fault.access);
 }
 
+TEST(RegionVMReferenceTest, StructuralCheckRejectsMisreportedMemoryAccess)
+{
+	constexpr uint64_t base = 0x7000;
+	for (bool write : {false, true}) {
+		SCOPED_TRACE(write ? "store" : "load");
+		const LeafFixture fixture(MemoryMove(write));
+		std::vector<SourceRegionIR> regions;
+		ProjectError error;
+		ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
+		const auto &source = regions.front();
+		ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(source, fixture.ownership).status);
+		ReportedMemoryFault environment({write ? SourceMemoryAccess::Write : SourceMemoryAccess::Read, true, base});
+		ASSERT_EQ(SourceExecutionStatus::Fault, ExecuteSourceRegion(source, Input(base), environment).status);
+
+		auto altered = source;
+		auto &contract = altered.effects.front().contract;
+		contract.reads_memory = contract.writes_memory = contract.requires_write_access = false;
+		const auto hidden = ExecuteSourceRegion(altered, Input(base), environment);
+		EXPECT_EQ(SourceExecutionStatus::InvalidEnvironment, hidden.status) << hidden.detail;
+		const auto hidden_access = VerifySourceStructure(altered, fixture.ownership);
+		EXPECT_EQ(SourceVerificationStatus::InvalidStructure, hidden_access.status);
+		EXPECT_EQ("source-effect-contract", hidden_access.reason);
+
+		contract.reads_memory = write;
+		contract.writes_memory = contract.requires_write_access = !write;
+		const auto reversed_access = VerifySourceStructure(altered, fixture.ownership);
+		EXPECT_EQ(SourceVerificationStatus::InvalidStructure, reversed_access.status);
+		EXPECT_EQ("source-effect-contract", reversed_access.reason);
+
+		altered = source;
+		auto &effect = altered.effects.front();
+		const auto input = source.blocks.at(effect.point.block.index).input.registers[regEAX];
+		effect.arguments = write ? std::vector<SourceValueId>{} : std::vector<SourceValueId>{input};
+		EXPECT_EQ(SourceVerificationStatus::InvalidStructure, VerifySourceStructure(altered, fixture.ownership).status);
+		effect.arguments = source.effects.front().arguments;
+		effect.outcomes.front().results = write ? std::vector<SourceValueId>{input} : std::vector<SourceValueId>{};
+		EXPECT_EQ(SourceVerificationStatus::InvalidStructure, VerifySourceStructure(altered, fixture.ownership).status);
+		if (!write) {
+			effect.outcomes.front().results = {input};
+			EXPECT_EQ(SourceVerificationStatus::InvalidStructure, VerifySourceStructure(altered, fixture.ownership).status);
+		}
+	}
+}
+
+TEST(RegionVMReferenceTest, StructuralCheckValidatesLockedAndFenceEffects)
+{
+	auto compare_exchange = MemoryMove(true);
+	compare_exchange.opcode = cmCmpxchg;
+	compare_exchange.options = roLockPrefix;
+	compare_exchange.bytes = {0xf0, 0x48, 0x0f, 0xb1, 0x01};
+	compare_exchange.opcode_offset = 2;
+	compare_exchange.operands[1].reg = regEDX;
+	const LeafFixture locked(compare_exchange);
+	std::vector<SourceRegionIR> regions;
+	ProjectError error;
+	ASSERT_TRUE(LiftSourceRegions(locked.source, locked.ownership, regions, error)) << error.detail;
+	const auto atomic = regions.front();
+	ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(atomic, locked.ownership).status);
+	ASSERT_EQ(SourceEffectKind::AtomicCompareExchange, atomic.effects.front().kind);
+	auto wrong_atomic = atomic;
+	wrong_atomic.effects.front().contract.conditional_byte_replacement = false;
+	EXPECT_EQ(SourceVerificationStatus::InvalidStructure, VerifySourceStructure(wrong_atomic, locked.ownership).status);
+	wrong_atomic = atomic;
+	wrong_atomic.effects.front().outcomes.front().results = {atomic.effects.front().arguments.front()};
+	EXPECT_EQ(SourceVerificationStatus::InvalidStructure, VerifySourceStructure(wrong_atomic, locked.ownership).status);
+
+	const std::pair<IntelCommandType, uint8_t> fences[] = {{cmLfence, 0xe8}, {cmSfence, 0xf8}, {cmMfence, 0xf0}};
+	for (const auto &form : fences) {
+		SCOPED_TRACE(form.first);
+		SourceInstruction fence;
+		fence.rva = entry_rva;
+		fence.opcode = form.first;
+		fence.bytes = {0x0f, 0xae, form.second};
+		const LeafFixture fixture(fence);
+		ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
+		const auto &source = regions.front();
+		ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(source, fixture.ownership).status);
+		auto altered = source;
+		auto &effect = altered.effects.front();
+		const auto input = source.blocks.at(effect.point.block.index).input.registers[regEAX];
+		effect.contract.order = SourceMemoryOrder::ProgramOrder;
+		EXPECT_EQ(SourceVerificationStatus::InvalidStructure, VerifySourceStructure(altered, fixture.ownership).status);
+		effect.contract.order = source.effects.front().contract.order;
+		effect.address = input;
+		EXPECT_EQ(SourceVerificationStatus::InvalidStructure, VerifySourceStructure(altered, fixture.ownership).status);
+		effect.address = {};
+		effect.arguments = {input};
+		EXPECT_EQ(SourceVerificationStatus::InvalidStructure, VerifySourceStructure(altered, fixture.ownership).status);
+		effect.arguments.clear();
+		effect.outcomes.front().results = {input};
+		EXPECT_EQ(SourceVerificationStatus::InvalidStructure, VerifySourceStructure(altered, fixture.ownership).status);
+		effect.outcomes.front().results.clear();
+		effect.kind = static_cast<SourceEffectKind>(255);
+		EXPECT_EQ(SourceVerificationStatus::InvalidStructure, VerifySourceStructure(altered, fixture.ownership).status);
+	}
+}
+
+TEST(RegionVMReferenceTest, StructuralCheckValidatesUnboundCallResults)
+{
+	const auto fixture = ReviewedScalarCaller(cmMovss);
+	std::vector<SourceRegionIR> regions;
+	ProjectError error;
+	ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error, SourceLiftMode::ScalarXmm)) << error.detail;
+	const auto &source = regions.front();
+	ASSERT_EQ(SourceVerificationStatus::UnresolvedBoundary, VerifySourceStructure(source, fixture.ownership).status);
+	auto altered = source;
+	const auto effect = std::find_if(altered.effects.begin(), altered.effects.end(), [](const SourceEffect &effect) {
+		return effect.kind == SourceEffectKind::UnboundCall;
+	});
+	ASSERT_NE(altered.effects.end(), effect);
+	ASSERT_EQ(SourceOutcome::Unbound, effect->outcomes.front().kind);
+	auto &results = effect->outcomes.front().results;
+	const auto original = results;
+	results.pop_back();
+	EXPECT_EQ(SourceVerificationStatus::InvalidStructure, VerifySourceStructure(altered, fixture.ownership).status);
+	results = original;
+	results.push_back(results.front());
+	EXPECT_EQ(SourceVerificationStatus::InvalidStructure, VerifySourceStructure(altered, fixture.ownership).status);
+	results = original;
+	results.front() = results.back();
+	EXPECT_EQ(SourceVerificationStatus::InvalidStructure, VerifySourceStructure(altered, fixture.ownership).status);
+	results = original;
+	effect->arguments = {effect->address};
+	EXPECT_EQ(SourceVerificationStatus::InvalidStructure, VerifySourceStructure(altered, fixture.ownership).status);
+}
+
 TEST(RegionVMReferenceTest, StructuralCheckRejectsFaultExitPortSubstitutions)
 {
 	auto load = MemoryMove(false);

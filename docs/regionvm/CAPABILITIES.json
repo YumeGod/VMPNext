@@ -109,10 +109,10 @@
       "required_negative_cases": [
         "C04-R"
       ],
-      "implementation": ["core/regionvm_source_ir.cc", "core/regionvm_reference.cc"],
+      "implementation": ["core/regionvm_source_ir.cc", "core/regionvm_reference.cc", "core/regionvm_verify.cc"],
       "positive_tests": ["tests/regionvm/replay/verify_native.py", "tests/regionvm/replay/verify_repeat_move.py"],
       "negative_tests": ["tests/core/regionvm_reference_tests.cc", "tests/regionvm/replay/verify_native.py"],
-      "source_analysis_evidence": ["tmp/regionvm/source-reference-integrated-main/evidence.json", "tmp/regionvm/source-memory-fault-detail-dev-01/result.json"],
+      "source_analysis_evidence": ["tmp/regionvm/source-reference-integrated-main/evidence.json", "tmp/regionvm/source-memory-fault-detail-dev-01/result.json", "tmp/regionvm/whole-source-obligations-dev-01/integrated-main.xml", "tmp/regionvm/whole-source-obligations-dev-01/reviewed-calls/result.json"],
       "product_evidence": []
     },
     {
