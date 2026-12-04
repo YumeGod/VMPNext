@@ -318,6 +318,69 @@ TEST(PEFileTest, Compile_DLL)
 	remove(file_name.c_str());
 }
 
+TEST(PEFileTest, CompileDLLWithExportAlias)
+{
+	PEFile fixture;
+	ASSERT_EQ(fixture.Open("test-binaries/win32-dll-test1-i386", foRead | foHeaderOnly), osSuccess);
+	PEArchitecture &arch = *fixture.arch_pe();
+	const uint64_t image_base = arch.image_base();
+	const PEDirectory *directory = arch.command_list()->GetCommandByType(IMAGE_DIRECTORY_ENTRY_EXPORT);
+	ASSERT_TRUE(directory && arch.AddressSeek(directory->address()));
+	const uint64_t directory_offset = arch.Tell();
+	IMAGE_EXPORT_DIRECTORY header;
+	arch.Read(&header, sizeof(header));
+	ASSERT_GE(header.NumberOfNames, 2u);
+	ASSERT_TRUE(arch.AddressSeek(image_base + header.AddressOfNames));
+	const uint32_t primary_rva = arch.ReadDWord();
+	const uint32_t alias_rva = arch.ReadDWord();
+	ASSERT_TRUE(arch.AddressSeek(image_base + primary_rva));
+	const std::string primary_name = arch.ReadString();
+	ASSERT_TRUE(arch.AddressSeek(image_base + alias_rva));
+	const std::string alias_name = arch.ReadString();
+	ASSERT_NE(primary_name, alias_name);
+	ASSERT_TRUE(arch.AddressSeek(image_base + header.AddressOfNameOrdinals));
+	const uint64_t name_ordinals_offset = arch.Tell();
+	const uint16_t first_ordinal_index = arch.ReadWord();
+	ASSERT_LT(first_ordinal_index, header.NumberOfFunctions);
+
+	// Keep the first named export and point both names at its only ordinal slot.
+	header.Base += first_ordinal_index;
+	header.AddressOfFunctions += first_ordinal_index * sizeof(uint32_t);
+	header.NumberOfFunctions = 1;
+	header.NumberOfNames = 2;
+	std::vector<uint8_t> input(static_cast<size_t>(fixture.size()));
+	fixture.Seek(0);
+	ASSERT_EQ(fixture.Read(input.data(), input.size()), input.size());
+	memcpy(input.data() + directory_offset, &header, sizeof(header));
+	memset(input.data() + name_ordinals_offset, 0, 2 * sizeof(uint16_t));
+
+	PEFile source;
+	ASSERT_TRUE(source.OpenResource(input.data(), input.size(), false));
+	MemoryStream *output = new MemoryStream();
+	std::unique_ptr<PEFile> copy(source.Clone("export-alias.dll", std::unique_ptr<AbstractStream>(output)));
+	PEExportList &exports = *copy->arch_pe()->export_list();
+	const BaseExportList &base_exports = exports;
+	ASSERT_EQ(exports.count(), 1u);
+	EXPECT_EQ(exports.item(0)->name(), primary_name);
+	EXPECT_EQ(base_exports.GetExportByName(alias_name), exports.item(0));
+	const std::string renamed = "zExportAliasPrimary";
+	exports.item(0)->set_name(renamed);
+	CompileOptions options;
+	options.section_name = ".vmp";
+	ASSERT_TRUE(copy->Compile(options));
+
+	const std::vector<uint8_t> saved = output->data();
+	PEFile reopened;
+	ASSERT_TRUE(reopened.OpenResource(saved.data(), saved.size(), false));
+	PEExportList &saved_exports = *reopened.arch_pe()->export_list();
+	ASSERT_EQ(saved_exports.count(), 1u);
+	PEExport *entry = saved_exports.item(0);
+	EXPECT_EQ(entry->ordinal(), header.Base);
+	EXPECT_EQ(entry->name(), alias_name);
+	EXPECT_EQ(saved_exports.GetExportByName(renamed), entry);
+	EXPECT_EQ(saved_exports.GetExportByName(primary_name), nullptr);
+}
+
 TEST(PEFileTest, Compile_x64)
 {
 	PEFile pf(NULL);

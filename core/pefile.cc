@@ -1144,6 +1144,7 @@ PEExport::PEExport(PEExportList *owner, const PEExport &src)
 	address_ = src.address_;
 	ordinal_ = src.ordinal_;
 	name_ = src.name_;
+	name_aliases_ = src.name_aliases_;
 	forwarded_name_ = src.forwarded_name_;
 	address_of_name_ = src.address_of_name_;
 }
@@ -1164,20 +1165,33 @@ int PEExport::CompareWith(const IObject &obj) const
 	return 0;
 }
 
-void PEExport::ReadFromFile(PEArchitecture &file, uint64_t address_of_name, bool is_forwarded)
+size_t PEExport::NameMatchCount(const std::string &name) const
 {
-	address_of_name_  = address_of_name;
-	if (address_of_name_) {
-		if (!file.AddressSeek(address_of_name_))
-			throw std::runtime_error("Format error");
-		name_ = file.ReadString();
+	size_t matches = name_ == name ? 1 : 0;
+	for (size_t i = 0; i < name_aliases_.size(); i++) {
+		if (name_aliases_[i].name == name)
+			++matches;
 	}
+	return matches;
+}
 
-	if (is_forwarded) {
-		if (!file.AddressSeek(address_))
-			throw std::runtime_error("Format error");
-		forwarded_name_ = file.ReadString();
+void PEExport::ReadNameFromFile(PEArchitecture &file, uint64_t address)
+{
+	if (!file.AddressSeek(address))
+		throw std::runtime_error("Format error");
+	if (!address_of_name_) {
+		name_ = file.ReadString();
+		address_of_name_ = address;
+	} else {
+		name_aliases_.push_back({address, file.ReadString()});
 	}
+}
+
+void PEExport::ReadForwardedNameFromFile(PEArchitecture &file)
+{
+	if (!file.AddressSeek(address_))
+		throw std::runtime_error("Format error");
+	forwarded_name_ = file.ReadString();
 }
 
 void PEExport::FreeByManager(MemoryManager &manager)
@@ -1187,6 +1201,8 @@ void PEExport::FreeByManager(MemoryManager &manager)
 
 	if (address_of_name_)
 		manager.Add(address_of_name_, name_.size() + 1);
+	for (size_t i = 0; i < name_aliases_.size(); i++)
+		manager.Add(name_aliases_[i].address, name_aliases_[i].name.size() + 1);
 }
 
 void PEExport::Rebase(uint64_t delta_base)
@@ -1195,6 +1211,8 @@ void PEExport::Rebase(uint64_t delta_base)
 		address_ += delta_base;
 	if (address_of_name_)
 		address_of_name_ += delta_base;
+	for (size_t i = 0; i < name_aliases_.size(); i++)
+		name_aliases_[i].address += delta_base;
 }
 
 std::string PEExport::display_name(bool show_ret) const
@@ -1208,7 +1226,7 @@ std::string PEExport::display_name(bool show_ret) const
 
 PEExportList::PEExportList(PEArchitecture *owner)
 	: BaseExportList(owner), address_(0), name_address_(0), characteristics_(0), time_date_stamp_(0), major_version_(0), minor_version_(0),
-	number_of_functions_(0), address_of_functions_(0), number_of_names_(0), address_of_names_(0), address_of_name_ordinals_(0)
+	ordinal_base_(0), number_of_functions_(0), address_of_functions_(0), number_of_names_(0), address_of_names_(0), address_of_name_ordinals_(0)
 {
 
 }
@@ -1223,6 +1241,7 @@ PEExportList::PEExportList(PEArchitecture *owner, const PEExportList &src)
 	major_version_ = src.major_version_;
 	minor_version_ = src.minor_version_;
 	name_ = src.name_;
+	ordinal_base_ = src.ordinal_base_;
 	number_of_functions_ = src.number_of_functions_;
 	address_of_functions_ = src.address_of_functions_;
 	number_of_names_ = src.number_of_names_;
@@ -1239,6 +1258,16 @@ PEExportList *PEExportList::Clone(PEArchitecture *owner) const
 PEExport *PEExportList::item(size_t index) const 
 { 
 	return reinterpret_cast<PEExport *>(IExportList::item(index));
+}
+
+PEExport *PEExportList::GetExportByName(const std::string &name) const
+{
+	for (size_t i = 0; i < count(); i++) {
+		PEExport *exp = item(i);
+		if (exp->NameMatchCount(name))
+			return exp;
+	}
+	return NULL;
 }
 
 PEExport *PEExportList::Add(uint64_t address, uint32_t ordinal)
@@ -1276,24 +1305,9 @@ void PEExportList::AddAntidebug()
 	exp->set_name(name);
 }
 
-PEExport *PEExportList::GetExportByOrdinal(uint32_t ordinal)
-{
-	for (size_t i = 0; i < count(); i++) {
-		PEExport *exp = item(i);
-		if (exp->ordinal() == ordinal)
-			return exp;
-	}
-
-	return NULL;
-}
-
 void PEExportList::ReadFromFile(PEArchitecture &file, PEDirectory &dir)
 {
 	IMAGE_EXPORT_DIRECTORY export_directory;
-	uint32_t i;
-	uint32_t rva;
-	PEExport *export_function;
-	std::vector<NameInfo> name_info_list;
 
 	if (!dir.address())
 		return;
@@ -1316,15 +1330,16 @@ void PEExportList::ReadFromFile(PEArchitecture &file, PEDirectory &dir)
 		name_ = file.ReadString();
 	}
 
+	ordinal_base_ = export_directory.Base;
 	number_of_functions_ = export_directory.NumberOfFunctions;
+	std::vector<PEExport *> functions_by_index;
 	if (number_of_functions_) {
 		address_of_functions_ = export_directory.AddressOfFunctions + file.image_base();
 		if (!file.AddressSeek(address_of_functions_))
 			throw std::runtime_error("Format error");
-		for (i = 0; i < number_of_functions_; i++) {
-			rva = file.ReadDWord();
-			if (rva)
-				Add(rva + file.image_base(), export_directory.Base + i);
+		for (uint32_t i = 0; i < number_of_functions_; i++) {
+			uint32_t rva = file.ReadDWord();
+			functions_by_index.push_back(rva ? Add(rva + file.image_base(), ordinal_base_ + i) : NULL);
 		}
 	}
 
@@ -1334,27 +1349,28 @@ void PEExportList::ReadFromFile(PEArchitecture &file, PEDirectory &dir)
 		if (!file.AddressSeek(address_of_names_))
 			throw std::runtime_error("Format error");
 
-		for (i = 0; i < number_of_names_; i++) {
-			NameInfo name_info;
-			name_info.address_of_name = file.ReadDWord();
-			name_info.ordinal_index = 0;
-			name_info_list.push_back(name_info);
-		}
+		std::vector<uint32_t> name_rvas;
+		for (uint32_t i = 0; i < number_of_names_; i++)
+			name_rvas.push_back(file.ReadDWord());
 
 		address_of_name_ordinals_ = export_directory.AddressOfNameOrdinals + file.image_base();
 		if (!file.AddressSeek(address_of_name_ordinals_))
 			throw std::runtime_error("Format error");
-		for (i = 0; i < number_of_names_; i++) {
-			name_info_list[i].ordinal_index = export_directory.Base + file.ReadWord();
+		std::vector<uint16_t> name_ordinals;
+		for (uint32_t i = 0; i < number_of_names_; i++)
+			name_ordinals.push_back(file.ReadWord());
+
+		for (uint32_t i = 0; i < number_of_names_; i++) {
+			uint16_t index = name_ordinals[i];
+			if (index < functions_by_index.size() && functions_by_index[index])
+				functions_by_index[index]->ReadNameFromFile(file, name_rvas[i] + file.image_base());
 		}
 	}
 
-	for (i = 0; i < count(); i++) {
-		export_function = item(i);
-
-		std::vector<NameInfo>::iterator it = std::find(name_info_list.begin(), name_info_list.end(), export_function->ordinal());
-		export_function->ReadFromFile(file, (it == name_info_list.end()) ? 0 : it->address_of_name + file.image_base(), 
-										(export_function->address() >= dir.address() && export_function->address() < dir.address() + dir.size()));
+	for (size_t i = 0; i < count(); i++) {
+		PEExport *export_function = item(i);
+		if (export_function->address() >= dir.address() && export_function->address() < dir.address() + dir.size())
+			export_function->ReadForwardedNameFromFile(file);
 	}
 }
 
@@ -1438,6 +1454,8 @@ uint32_t PEExportList::WriteToData(IFunction &data, uint64_t image_base)
 	Sort();
 	size_t start_index = func.count();
 	uint32_t ordinal_base = item(0)->ordinal();
+	if (number_of_functions_)
+		ordinal_base = std::min(ordinal_base, ordinal_base_);
 
 	func.AddCommand(osDWord, characteristics_); 
 	func.AddCommand(osDWord, time_date_stamp_); 
@@ -1465,23 +1483,28 @@ uint32_t PEExportList::WriteToData(IFunction &data, uint64_t image_base)
 
 	// create ordinals
 	size_t index = func.count();
-	uint32_t last_ordinal = ordinal_base;
+	uint64_t next_ordinal = ordinal_base;
 	std::vector<ExportInfo> export_name_list;
 	PEExport *export_function;
 	IntelCommand *command;
 	size_t i, j;
 	for (i = 0; i < count(); i++) {
 		export_function = item(i);
-		if (!export_function->name().empty())
-			export_name_list.push_back(ExportInfo(export_function));
-		for (j = last_ordinal; j < export_function->ordinal(); j++) {
+		if (!export_function->name_.empty())
+			export_name_list.push_back({&export_function->name_, export_function->ordinal()});
+		for (j = 0; j < export_function->name_aliases_.size(); j++)
+			export_name_list.push_back({&export_function->name_aliases_[j].name, export_function->ordinal()});
+		for (; next_ordinal < export_function->ordinal(); ++next_ordinal) {
 			func.AddCommand(osDWord, 0);
 		}
 		command = func.AddCommand(osDWord, export_function->address() ? export_function->address() - image_base : 0);
 		if (!export_function->forwarded_name().empty())
 			command->AddLink(0, ltOffset);
-		last_ordinal = export_function->ordinal() + 1;
+		next_ordinal = static_cast<uint64_t>(export_function->ordinal()) + 1;
 	}
+	const uint64_t original_ordinal_end = static_cast<uint64_t>(ordinal_base_) + number_of_functions_;
+	for (; next_ordinal < original_ordinal_end; ++next_ordinal)
+		func.AddCommand(osDWord, 0);
 	address_table->link()->set_to_command(func.item(index));
 	functions_count->set_operand_value(0, func.count() - index);
 
@@ -1501,10 +1524,8 @@ uint32_t PEExportList::WriteToData(IFunction &data, uint64_t image_base)
 
 		// create ordinal table
 		index = func.count();
-		for (i = 0; i < export_name_list.size(); i++) {
-			export_function = export_name_list[i].export_function;
-			func.AddCommand(osWord, export_function->ordinal() - ordinal_base);
-		}
+		for (i = 0; i < export_name_list.size(); i++)
+			func.AddCommand(osWord, export_name_list[i].ordinal - ordinal_base);
 		name_pointers_count->set_operand_value(0, export_name_list.size());
 		ordinal_table->link()->set_to_command(func.item(index));
 
@@ -1515,8 +1536,7 @@ uint32_t PEExportList::WriteToData(IFunction &data, uint64_t image_base)
 			command->AddLink(0, ltOffset);
 		}
 		for (i = 0; i < export_name_list.size(); i++) {
-			export_function = export_name_list[i].export_function;
-			command = func.AddCommand(export_function->name());
+			command = func.AddCommand(*export_name_list[i].name);
 			func.item(index + i)->link()->set_to_command(command);
 		}
 		name_pointers->link()->set_to_command(func.item(index));

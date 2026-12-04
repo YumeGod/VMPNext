@@ -274,6 +274,12 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 同一 Debug CLI 使用注册配置，从 M0 冻结的原生输入分别生成 Virtualization、Ultra、Mutation，各产物 23/23 项实跑通过。实物及资源数据在 `tmp/regionvm/m12-debug-final-legacy/`，工程证据和三份关联报告在 `tmp/regionvm/m12-debug-final/`。六项事务单测直接验证校验句柄、发布文件身份、替换前的旧文件、目标占用和换件拒绝。它们未运行 RegionVM 机器码；正常 RegionVM PE 的发布、全部写入故障与跨进程矩阵在 M5/M6 验收。独立保护强度仍为 `not_run`。
 
+## M5.1–M5.2 DLL 的公开名称与序号
+
+Windows PE 允许多个公开名称指向同一个导出序号。原读写器只保存其中一个名称。对同一份 Win64 计价 DLL 运行普通 Debug CLI 打包，修复前命令返回成功，但 Windows 已无法通过第二个名字 `InvoiceTotalAlias` 调用函数。修复后，按 `InvoiceTotal`、`InvoiceTotalAlias` 和序号 10 查到同一地址；输入 789，两个名称均返回 5986。仅按序号 13 调用的函数返回 23，公开数据读得 2026，转发函数返回当前进程号，空序号 12 仍查不到。独立的带首尾空槽 DLL 也保住了从 9 开始的全部 11 个序号位置。更改主名称、清除主名称和删除整个导出项在重写后仍有各自原有的效果。
+
+实现位于 `core/pefile.cc` 和 `core/pefile.h`。普通 PE 名称查询、克隆及写出均保留别名。记录在 `tmp/regionvm/public-export-abi-dev-07/` 下的 `ordinary-before/result.json`、`ordinary-main/result.json` 和 `writer-independent/`。复现时用 `.\build.bat -Target Console -Configuration Debug` 构建 CLI，再对 `input/check_public_export_in_cli.py` 依次传入该 CLI、`input/invoice.dll`、新的结果目录。主仓的 `PEFileTest.CompileDLLWithExportAlias` 还通过真实 PE 保存后重新打开，核对名字与序号。
+
 ## M6.2 输出文件并发修改
 
 主仓 Windows Debug 命令行在 Ctrl+Break 取消后，用同一项目和同一输出路径再次编译。重试成功取得输出锁，生成了有 SHA-256 记录的暂存 PE，随后在最终结构验证阶段返回 `unsupported-regionvm-structure-proof`。此版本尚未提供 `verify_max_profile` 的实现。旧目标的 SHA-256 保持一致，目录中没有遗留暂存文件或发布回执。实际重试记录见 `tmp/regionvm/publication-workflow-dev-06/retry-main.json`。

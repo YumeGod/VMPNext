@@ -513,7 +513,7 @@ public:
 	explicit BaseExportList(IArchitecture *owner, const BaseExportList &src);
 	virtual uint64_t GetAddressByType(APIType type) const;
 	IExport *GetExportByAddress(uint64_t address) const;
-	IExport *GetExportByName(const std::string &name) const;
+	virtual IExport *GetExportByName(const std::string &name) const;
 	virtual void ReadFromBuffer(Buffer &buffer, IArchitecture &file);
 	virtual void Rebase(uint64_t delta_base);
 	virtual IArchitecture *owner() const { return owner_; } 

@@ -292,18 +292,28 @@ public:
 	virtual std::string forwarded_name() const { return forwarded_name_; }
 	virtual std::string display_name(bool show_ret = true) const;
 	uint32_t ordinal() const { return ordinal_; }
+	size_t NameMatchCount(const std::string &name) const;
 	void set_name(const std::string &name) { name_ = name; }
 	void set_forwarded_name(const std::string &forwarded_name) { forwarded_name_ = forwarded_name; }
 	virtual PEExport *Clone(IExportList *owner) const;
 	/*virtual*/ int CompareWith(const IObject &obj) const;
 	void FreeByManager(MemoryManager &manager);
-	void ReadFromFile(PEArchitecture &file, uint64_t address_of_name, bool is_forwarded);
 	virtual void Rebase(uint64_t delta_base);
 private:
+	friend class PEExportList;
+	void ReadNameFromFile(PEArchitecture &file, uint64_t address);
+	void ReadForwardedNameFromFile(PEArchitecture &file);
+
+	struct NameAlias {
+		uint64_t address;
+		std::string name;
+	};
+
 	uint64_t address_;
 	uint32_t ordinal_;
 	uint64_t address_of_name_;
 	std::string name_;
+	std::vector<NameAlias> name_aliases_;
 	std::string forwarded_name_;
 };
 
@@ -320,6 +330,7 @@ public:
 	uint16_t major_version() const { return major_version_; }
 	uint16_t minor_version() const { return minor_version_; }
 	PEExport *item(size_t index) const;
+	PEExport *GetExportByName(const std::string &name) const override;
 	void ReadFromFile(PEArchitecture &arch, PEDirectory &dir);
 	void FreeByManager(MemoryManager &manager);
 	virtual void ReadFromBuffer(Buffer &buffer, IArchitecture &file);
@@ -329,7 +340,6 @@ protected:
 	virtual PEExport *Add(uint64_t address) { return Add(address, 0); }
 private:
 	PEExport *Add(uint64_t address, uint32_t ordinal);
-	PEExport *GetExportByOrdinal(uint32_t ordinal);
 
 	uint64_t address_;
 	uint64_t name_address_;
@@ -338,27 +348,19 @@ private:
 	uint16_t major_version_;
 	uint16_t minor_version_;
 	std::string name_;
+	uint32_t ordinal_base_;
 	uint32_t number_of_functions_;
 	uint64_t address_of_functions_;
 	uint32_t number_of_names_;
 	uint64_t address_of_names_;
 	uint64_t address_of_name_ordinals_;
 
-	struct NameInfo {
-		uint32_t ordinal_index;
-		uint32_t address_of_name;
-		bool operator == (uint16_t ordinal_index_) const
-		{
-			return (ordinal_index == ordinal_index_);
-		}
-	};
-
 	struct ExportInfo {
-		PEExport *export_function;
-		ExportInfo(PEExport *export_function_) : export_function(export_function_) {}
+		const std::string *name;
+		uint32_t ordinal;
 		bool operator< (const ExportInfo &obj) const
 		{
-			return (export_function->name().compare(obj.export_function->name()) < 0);
+			return *name < *obj.name;
 		}
 	};
 

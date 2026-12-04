@@ -1128,14 +1128,15 @@ uint32_t MatchImportedExport(const Json &callee, const SourceImport &import, con
 	size_t matches = 0;
 	for (size_t index = 0; index < exports->count(); ++index) {
 		const PEExport &entry = *exports->item(index);
-		if (import.by_ordinal ? entry.ordinal() != import.ordinal : entry.name() != import.name)
+		const size_t entry_matches = import.by_ordinal ? entry.ordinal() == import.ordinal : entry.NameMatchCount(import.name);
+		if (!entry_matches)
 			continue;
 		const ISection *code = architecture->segment_list()->GetSectionByAddress(entry.address());
 		Require(entry.forwarded_name().empty() && code && (code->memory_type() & mtExecutable) &&
 			entry.address() >= code->address() && entry.address() - code->address() < code->physical_size() &&
 			entry.address() >= architecture->image_base() && entry.address() - architecture->image_base() == expected_rva,
 			"Evidence target does not match the actual executable callee export");
-		++matches;
+		matches += entry_matches;
 	}
 	Require(matches == 1, "Evidence callee export is absent or ambiguous");
 	const InterfaceArtifactDigest *pdb = nullptr;
