@@ -148,6 +148,94 @@ SourceRuntimeBits ResultFlag(SourceFlag flag, const SourceRuntimeBits &result)
 	}
 }
 
+bool RepeatedArithmeticOperand(const SourceValue &node)
+{
+	return node.operands.size() >= 2 && node.operands[0].valid() && node.operands[0] == node.operands[1];
+}
+
+unsigned BitPossibilities(const SourceRuntimeBits &value, uint64_t bit)
+{
+	return value.defined_mask & bit ? 1u << ((value.value & bit) != 0) : 3u;
+}
+
+bool SingleBitPossibility(unsigned possibilities)
+{
+	return possibilities == 1 || possibilities == 2;
+}
+
+struct ArithmeticDefinedness {
+	uint64_t result_mask = 0;
+	unsigned flag_mask = 0;
+};
+
+ArithmeticDefinedness AnalyzeArithmetic(bool subtract, const SourceRuntimeBits &a, const SourceRuntimeBits &b,
+	const SourceRuntimeBits &carry, bool repeated_operand)
+{
+	ArithmeticDefinedness defined;
+	const auto record_flag = [&](SourceFlag flag, unsigned possibilities) {
+		if (SingleBitPossibility(possibilities))
+			defined.flag_mask |= 1u << static_cast<unsigned>(flag);
+	};
+	unsigned incoming = BitPossibilities(carry, 1);
+	// Keep zero prefixes and low-byte parity grouped by their carry or borrow.
+	unsigned zero_prefix = incoming;
+	bool nonzero_possible = false;
+	std::array<unsigned, 2> parity{{incoming & 1, incoming >> 1}};
+	for (unsigned index = 0; index < a.bits; ++index) {
+		const uint64_t bit = uint64_t(1) << index;
+		const unsigned left = BitPossibilities(a, bit);
+		const unsigned right = BitPossibilities(b, bit);
+		unsigned outgoing = 0;
+		unsigned next_zero_prefix = 0;
+		std::array<unsigned, 2> next_parity{};
+		unsigned result_bit = 0;
+		unsigned overflow = 0;
+		for (int lhs = 0; lhs < 2; ++lhs) {
+			if (!(left & (1u << lhs)))
+				continue;
+			for (int rhs = 0; rhs < 2; ++rhs) {
+				if (!(right & (1u << rhs)) || (repeated_operand && lhs != rhs))
+					continue;
+				for (int in = 0; in < 2; ++in) {
+					if (!(incoming & (1u << in)))
+						continue;
+					const int digit = subtract ? lhs - rhs - in : lhs + rhs + in;
+					const unsigned result = static_cast<unsigned>(digit) & 1;
+					const unsigned out = subtract ? digit < 0 : digit >= 2;
+					outgoing |= 1u << out;
+					result_bit |= 1u << result;
+					if (result == 0)
+						next_zero_prefix |= (zero_prefix >> in & 1u) << out;
+					if (index < 8) {
+						const unsigned prefix_parity = parity[in];
+						next_parity[out] |= result ? ((prefix_parity & 1u) << 1) | (prefix_parity >> 1) : prefix_parity;
+					}
+					// At the sign bit, differing input and output carries (or borrows) mean signed overflow.
+					overflow |= 1u << (in ^ out);
+				}
+			}
+		}
+		if (SingleBitPossibility(result_bit))
+			defined.result_mask |= bit;
+		nonzero_possible |= (result_bit & 2u) != 0;
+		incoming = outgoing;
+		zero_prefix = next_zero_prefix;
+		parity = next_parity;
+		if (index == 3)
+			record_flag(SourceFlag::Auxiliary, outgoing);
+		if (index + 1 == std::min<unsigned>(8, a.bits))
+			record_flag(SourceFlag::Parity, parity[0] | parity[1]);
+		if (index + 1 == a.bits) {
+			record_flag(SourceFlag::Sign, result_bit);
+			record_flag(SourceFlag::Overflow, overflow);
+		}
+	}
+	record_flag(SourceFlag::Carry, incoming);
+	if (!nonzero_possible || !zero_prefix)
+		defined.flag_mask |= 1u << static_cast<unsigned>(SourceFlag::Zero);
+	return defined;
+}
+
 bool ArithmeticFlag(const SourceValue &node, const std::vector<SourceRuntimeBits> &args, uint64_t choice, SourceRuntimeBits &res)
 {
 	if (args.size() != 4 || args[0].bits != args[1].bits || args[0].bits != args[2].bits || args[3].bits != 1)
@@ -155,7 +243,7 @@ bool ArithmeticFlag(const SourceValue &node, const std::vector<SourceRuntimeBits
 	const auto flag = static_cast<SourceFlag>(node.immediate & 0xff);
 	const auto formula = static_cast<SourceArithmetic>(node.immediate >> 8);
 	res = ResultFlag(flag, args[2]);
-	if (res.bits)
+	if (res.bits && (res.defined_mask || formula == SourceArithmetic::Logic))
 		return true;
 	const unsigned width = args[0].bits;
 	const uint64_t mask = Mask(width);
@@ -174,23 +262,32 @@ bool ArithmeticFlag(const SourceValue &node, const std::vector<SourceRuntimeBits
 			return false;
 		return true;
 	}
-	switch (flag) {
-	case SourceFlag::Carry:
-		res = {1, subtract ? (lhs < rhs || (carry && lhs == rhs)) : (lhs > mask - rhs || (carry && lhs == mask - rhs)),
-			(known & mask) == mask && FullyDefined(args[3])};
-		return true;
-	case SourceFlag::Auxiliary:
-		res = {1, ((lhs ^ rhs ^ output) & 0x10) != 0, (known & 0xf) == 0xf && FullyDefined(args[3])};
-		return width >= 8;
-	case SourceFlag::Overflow: {
-		const uint64_t unequal = lhs ^ rhs;
-		res = {1, (((subtract ? unequal : ~unequal) & (lhs ^ output)) & Sign(width)) != 0,
-			(known & Sign(width)) != 0 && (args[2].defined_mask & Sign(width)) != 0};
-		return true;
+	if (!res.bits) {
+		switch (flag) {
+		case SourceFlag::Carry:
+			res = {1, subtract ? (lhs < rhs || (carry && lhs == rhs)) : (lhs > mask - rhs || (carry && lhs == mask - rhs)),
+				(known & mask) == mask && FullyDefined(args[3])};
+			break;
+		case SourceFlag::Auxiliary:
+			if (width < 8)
+				return false;
+			res = {1, ((lhs ^ rhs ^ output) & 0x10) != 0, (known & 0xf) == 0xf && FullyDefined(args[3])};
+			break;
+		case SourceFlag::Overflow: {
+			const uint64_t unequal = lhs ^ rhs;
+			res = {1, (((subtract ? unequal : ~unequal) & (lhs ^ output)) & Sign(width)) != 0,
+				(known & Sign(width)) != 0 && (args[2].defined_mask & Sign(width)) != 0};
+			break;
+		}
+		default:
+			return false;
+		}
 	}
-	default:
-		return false;
+	if (!res.defined_mask) {
+		const auto defined = AnalyzeArithmetic(subtract, args[0], args[1], args[3], RepeatedArithmeticOperand(node));
+		res.defined_mask = (defined.flag_mask >> static_cast<unsigned>(flag)) & 1u;
 	}
+	return true;
 }
 
 bool ShiftFlag(const SourceValue &node, const std::vector<SourceRuntimeBits> &args, uint64_t choice, SourceRuntimeBits &res)
@@ -448,11 +545,13 @@ bool EvaluateSourceValue(const SourceValue &node, const std::vector<SourceRuntim
 	case SourceOp::Subtract: {
 		if (args.size() == 3 && args[2].bits != 1)
 			return false;
-		const uint64_t carry = args.size() == 3 ? args[2].value & 1 : 0;
-		const bool known_carry = args.size() == 2 || FullyDefined(args[2]);
-		const uint64_t unknown = ~both & mask;
-		const uint64_t known = unknown ? (unknown & (~unknown + 1)) - 1 : mask;
-		return done(node.operation == SourceOp::Add ? a.value + b.value + carry : a.value - b.value - carry, known_carry ? known : 0);
+		const auto carry = args.size() == 3 ? args[2] : SourceRuntimeBits(1, 0, 1);
+		const uint64_t carry_bit = carry.value & 1;
+		const bool subtract = node.operation == SourceOp::Subtract;
+		const uint64_t value = subtract ? a.value - b.value - carry_bit : a.value + b.value + carry_bit;
+		const uint64_t known = both == mask && FullyDefined(carry) ? mask :
+			AnalyzeArithmetic(subtract, a, b, carry, RepeatedArithmeticOperand(node)).result_mask;
+		return done(value, known);
 	}
 	case SourceOp::And: return args.size() == 2 && done(a.value & b.value, both | (a.defined_mask & ~a.value) | (b.defined_mask & ~b.value));
 	case SourceOp::Or: return args.size() == 2 && done(a.value | b.value, both | (a.defined_mask & a.value) | (b.defined_mask & b.value));
@@ -1094,6 +1193,8 @@ void LiftBuilder::Arithmetic(IntelCommandType opcode)
 		destination.width == operand.width && destination.reg == operand.reg;
 	if ((opcode == cmSub || opcode == cmCmp) && same_register)
 		rhs = lhs = Constant(width, 0);
+	else if (same_register && (opcode == cmAdd || opcode == cmAdc || opcode == cmSbb))
+		rhs = lhs;
 	SourceValueId result;
 	if (formula == SourceArithmetic::Logic)
 		result = opcode == cmXor && same_register ? Constant(width, 0) : Value(operation, width, {lhs, rhs});

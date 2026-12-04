@@ -1,4 +1,5 @@
 #include "../../core/regionvm_source_ir.h"
+#include "../../core/regionvm_reference.h"
 #include "../../core/regionvm_verify.h"
 #include "../../core/regionvm_project_xml.h"
 #include "../../runtime/common.h"
@@ -67,6 +68,217 @@ TEST(RegionVMSourceIRTest, CarryBorrowAndUndefinedLogicalAuxiliary)
 	const auto undefined = Evaluate(SourceOp::ArithmeticFlag, 1, FlagCode(SourceArithmetic::Logic, SourceFlag::Auxiliary), add, 1);
 	EXPECT_EQ(0u, undefined.defined_mask);
 	EXPECT_EQ(1u, undefined.value);
+}
+
+struct ConcreteArithmetic {
+	uint64_t value;
+	std::array<bool, static_cast<size_t>(SourceFlag::Direction)> flags;
+};
+
+ConcreteArithmetic ArithmeticOracle(uint16_t width, SourceOp operation, uint64_t lhs, uint64_t rhs, uint64_t carry)
+{
+	const bool subtract = operation == SourceOp::Subtract;
+	const auto calculate = [&](int64_t left, int64_t right, int64_t input) {
+		return subtract ? left - right - input : left + right + input;
+	};
+	// Half-width digits leave room for the exact mathematical signed and unsigned sums in int64_t.
+	const unsigned half = width / 2;
+	const int64_t base = int64_t(1) << half;
+	const uint64_t digit_mask = base - 1;
+	const int64_t low = calculate(lhs & digit_mask, rhs & digit_mask, carry);
+	const int64_t high_adjustment = int64_t(low >= base) - int64_t(low < 0);
+	const int64_t high = calculate(lhs >> half, rhs >> half, 0) + high_adjustment;
+	const auto signed_high = [&](uint64_t word) {
+		const auto digit = static_cast<int64_t>(word >> half);
+		return digit >= base / 2 ? digit - base : digit;
+	};
+	const int64_t high_signed = calculate(signed_high(lhs), signed_high(rhs), 0) + high_adjustment;
+	const uint64_t value = ((uint64_t(high) & digit_mask) << half) | (uint64_t(low) & digit_mask);
+	const int64_t nibble = calculate(lhs & 15, rhs & 15, carry);
+	unsigned low_byte_ones = 0;
+	for (unsigned bit = 0; bit < 8; ++bit)
+		low_byte_ones += (value >> bit) & 1;
+	return {value, {{high < 0 || high >= base, low_byte_ones % 2 == 0, nibble < 0 || nibble >= 16,
+		value == 0, (value >> (width - 1)) != 0, high_signed < -base / 2 || high_signed >= base / 2}}};
+}
+
+std::vector<uint64_t> ArithmeticCompletions(const SourceRuntimeBits &input)
+{
+	const uint64_t mask = ~uint64_t(0) >> (64 - input.bits);
+	const uint64_t free_bits = mask & ~input.defined_mask;
+	std::vector<uint64_t> completions;
+	for (uint64_t choice = free_bits;; choice = (choice - 1) & free_bits) {
+		completions.push_back((input.value & input.defined_mask & mask) | choice);
+		if (!choice)
+			return completions;
+	}
+}
+
+TEST(RegionVMSourceIRTest, ArithmeticDefinednessMatchesConcreteCompletions)
+{
+	for (const uint16_t width : {8, 16, 32, 64}) {
+		const uint64_t sign = uint64_t(1) << (width - 1);
+		const uint64_t mask = sign | (sign - 1);
+		const auto word = [&](uint64_t value, uint64_t unknown = 0) { return SourceRuntimeBits(width, value, mask ^ unknown); };
+		const std::array<SourceRuntimeBits, 3> cases[] = {
+			{word(0), word(0), {1, 0, 0}},
+			{word(1), word(0), {1, 1, 0}}, // ADD produces 1 or 2 with the same parity and nonzero result.
+			{word(mask), word(0), {1, 1, 0}},
+			{word(sign - 1), word(0), {1, 0, 0}},
+			{word(sign), word(0), {1, 1, 0}},
+			{word(6, 1), word(1), {1, 0, 1}}, // A carry can vary across bit 3 and settle at a later bit.
+			{word(15, 1), word(1), {1, 0, 1}},
+			{word(15, 32), word(1, 64), {1, 0, 1}},
+			{word(sign, sign), word(2), {1, 0, 1}},
+			{word(sign, sign | 15), word(sign, sign | 9), {1, 1, 0}},
+			{word(1, 1), word(1, 1), {1, 0, 1}}, // Matching representatives and masks still have independent choices.
+			{word(sign - 1), word(1), {1, 0, 1}},
+			{word(sign), word(1), {1, 1, 1}},
+		};
+		for (const auto operation : {SourceOp::Add, SourceOp::Subtract}) {
+			const auto formula = operation == SourceOp::Add ? SourceArithmetic::Add : SourceArithmetic::Subtract;
+			for (size_t i = 0; i < std::size(cases); ++i) {
+				SCOPED_TRACE(::testing::Message() << "width=" << width << " operation=" << static_cast<int>(operation) << " case=" << i);
+				const auto &input = cases[i];
+				const auto concrete = ArithmeticOracle(width, operation, input[0].value, input[1].value, input[2].value);
+				uint64_t known_result = mask;
+				auto known_flags = concrete.flags;
+				known_flags.fill(true);
+				for (const auto lhs : ArithmeticCompletions(input[0])) {
+					for (const auto rhs : ArithmeticCompletions(input[1])) {
+						for (const auto carry : ArithmeticCompletions(input[2])) {
+							const auto witness = ArithmeticOracle(width, operation, lhs, rhs, carry);
+							known_result &= ~(concrete.value ^ witness.value);
+							for (size_t j = 0; j < known_flags.size(); ++j)
+								known_flags[j] &= concrete.flags[j] == witness.flags[j];
+						}
+					}
+				}
+				std::vector<SourceRuntimeBits> operands{input[0], input[1]};
+				if (input[2].value || !input[2].defined_mask)
+					operands.push_back(input[2]);
+				const auto result = Evaluate(operation, width, 0, operands);
+				EXPECT_EQ(concrete.value, result.value);
+				EXPECT_EQ(known_result, result.defined_mask);
+				for (size_t j = 0; j < known_flags.size(); ++j) {
+					SCOPED_TRACE(j);
+					const auto flag = Evaluate(SourceOp::ArithmeticFlag, 1, FlagCode(formula, static_cast<SourceFlag>(j)),
+						{input[0], input[1], result, input[2]});
+					EXPECT_EQ(uint64_t(concrete.flags[j]), flag.value);
+					EXPECT_EQ(uint64_t(known_flags[j]), flag.defined_mask);
+				}
+			}
+		}
+	}
+}
+
+TEST(RegionVMSourceIRTest, LiftedArithmeticSharesOnlyIdenticalRegisterOperands)
+{
+	constexpr uint32_t entry = 0x1000;
+	constexpr uint64_t stack = 0x5000;
+	constexpr uint64_t full_mask = ~uint64_t(0);
+	struct ReturnStack : SourceEnvironment {
+		SourceEffectReply Perform(const SourceEffectRequest &request) override
+		{
+			EXPECT_EQ(SourceEffectKind::Load, request.effect->kind);
+			EXPECT_EQ(0x5000u, request.address);
+			SourceEffectReply reply;
+			reply.outcome = SourceOutcome::Normal;
+			reply.results.emplace_back(64, 0x2000, ~uint64_t(0));
+			return reply;
+		}
+	} environment;
+	struct Form {
+		IntelCommandType opcode;
+		uint8_t encoding;
+		uint16_t width;
+	};
+	const Form forms[] = {{cmAdd, 0x01, 16}, {cmAdc, 0x11, 32}, {cmSbb, 0x19, 32}};
+	for (const auto &form : forms) {
+		for (bool same_register : {true, false}) {
+			SCOPED_TRACE(::testing::Message() << "opcode=" << form.opcode << " same register=" << same_register);
+			SourceInstruction cmp;
+			cmp.rva = entry;
+			cmp.opcode = cmCmp;
+			cmp.bytes = {0x39, 0xd1};
+			cmp.operands[0].native_kind = cmp.operands[1].native_kind = otRegistr;
+			cmp.operands[0].width = cmp.operands[1].width = 32;
+			cmp.operands[0].reg = regECX;
+			cmp.operands[1].reg = regEDX;
+			SourceInstruction arithmetic;
+			arithmetic.rva = entry + static_cast<uint32_t>(cmp.bytes.size());
+			arithmetic.opcode = form.opcode;
+			arithmetic.bytes = {form.encoding, same_register ? uint8_t(0xc0) : uint8_t(0xd8)};
+			if (form.width == 16) {
+				arithmetic.bytes.insert(arithmetic.bytes.begin(), 0x66);
+				arithmetic.opcode_offset = 1;
+			}
+			arithmetic.operands[0].native_kind = arithmetic.operands[1].native_kind = otRegistr;
+			arithmetic.operands[0].width = arithmetic.operands[1].width = form.width;
+			arithmetic.operands[0].reg = regEAX;
+			arithmetic.operands[1].reg = same_register ? regEAX : regEBX;
+			SourceInstruction ret;
+			ret.rva = arithmetic.rva + static_cast<uint32_t>(arithmetic.bytes.size());
+			ret.opcode = cmRet;
+			ret.bytes = {0xc3};
+			SourceAnalysis source;
+			RegionOwnershipPlan ownership;
+			ownership.accepted = true;
+			for (const auto *instruction : {&cmp, &arithmetic, &ret}) {
+				source.instructions.emplace(instruction->rva, *instruction);
+				ownership.instructions.emplace(instruction->rva, OwnedSourceInstruction{"arithmetic", {entry}});
+			}
+			ownership.public_entries.push_back({"arithmetic", entry});
+			ownership.edges.push_back({{cmp.rva, arithmetic.rva, true, SourceEdgeKind::Fallthrough},
+				RegionEdgeKind::PrivateControl, "arithmetic", "arithmetic"});
+			ownership.edges.push_back({{arithmetic.rva, ret.rva, true, SourceEdgeKind::Fallthrough},
+				RegionEdgeKind::PrivateControl, "arithmetic", "arithmetic"});
+			ownership.edges.push_back({{ret.rva, 0, false, SourceEdgeKind::Return}, RegionEdgeKind::Return, "arithmetic", {}});
+			ProjectError error;
+			std::vector<SourceRegionIR> regions;
+			ASSERT_TRUE(LiftSourceRegions(source, ownership, regions, error)) << error.detail;
+			ASSERT_EQ(1u, regions.size());
+			const auto &region = regions.front();
+			ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(region, ownership).status);
+			SourceExecutionInput input;
+			input.entry_rva = entry;
+			input.state.registers.fill({64, 0, full_mask});
+			input.state.flags.fill({1, 0, 1});
+			input.state.rflags_rest = {64, 0x202, full_mask};
+			input.state.registers[regESP].value = stack;
+			input.state.registers[regEDX].value = 1;
+			input.state.registers[regEAX] = input.state.registers[regEBX] = {64, 1, 0};
+			const uint64_t mask = full_mask >> (64 - form.width);
+			const bool subtract = form.opcode == cmSbb;
+			const uint64_t expected = subtract ? mask : form.opcode == cmAdc ? 3 : 2;
+			const uint64_t upper_defined = form.width == 32 ? ~mask : 0;
+			const uint64_t lower_defined = same_register ? (subtract ? mask : 1) : 0;
+			const auto execution = ExecuteSourceRegion(region, input, environment);
+			ASSERT_EQ(SourceExecutionStatus::Returned, execution.status) << execution.detail;
+			const auto &rax = execution.state.registers[regEAX];
+			EXPECT_EQ(expected, rax.value);
+			EXPECT_EQ(upper_defined | lower_defined, rax.defined_mask);
+			if (subtract) {
+				const auto check_sbb_flags = [&](const SourceExecutionResult &result, bool known_carry) {
+					const auto witness = ArithmeticOracle(form.width, SourceOp::Subtract, 1, 1, 1);
+					for (size_t i = 0; i < witness.flags.size(); ++i) {
+						const auto flag = static_cast<SourceFlag>(i);
+						const bool defined = same_register && (known_carry || flag == SourceFlag::Parity || flag == SourceFlag::Overflow);
+						SCOPED_TRACE(i);
+						EXPECT_EQ(uint64_t(witness.flags[i]), result.state.flags[i].value);
+						EXPECT_EQ(uint64_t(defined), result.state.flags[i].defined_mask);
+					}
+				};
+				check_sbb_flags(execution, true);
+				input.state.registers[regECX].defined_mask &= ~uint64_t(1);
+				const auto uncertain = ExecuteSourceRegion(region, input, environment);
+				ASSERT_EQ(SourceExecutionStatus::Returned, uncertain.status) << uncertain.detail;
+				EXPECT_EQ(mask, uncertain.state.registers[regEAX].value);
+				EXPECT_EQ(upper_defined, uncertain.state.registers[regEAX].defined_mask);
+				check_sbb_flags(uncertain, false);
+			}
+		}
+	}
 }
 
 TEST(RegionVMSourceIRTest, MaskedShiftsPreserveFlagsAtZeroAndMarkUndefinedAtWideCounts)
