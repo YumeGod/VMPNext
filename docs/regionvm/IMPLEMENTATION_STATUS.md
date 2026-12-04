@@ -314,6 +314,8 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 ## 源语义与外部调用
 
+普通的严格 Debug CLI 已与源分析入口共用 Win64 C 异常作用域的读取和调用绑定。同一份跨 DLL 回调工程的源分析、源 IR 和外调绑定报告，除本次运行 ID 外逐字段相同。原 DLL 与回放在正常和除零输入分别返回 142、150。正式编译在后端报告 `unsupported-backend-win64-eh`，给出成员 `FixtureSync`、原作用域 `[0x1058, 0x109d)` 和记录 `0x2240`，保全既有文件。移除外调证据在 `0x106e` 的调用绑定阶段被拒，未建模的过滤器、清理及 GS 处理器仍在源分析阶段被拒。这一变化更新了下文较早版本的普通 CLI 停点。主仓原始报告和构建记录见 `tmp/regionvm/win64-private-unwind-dev-04/cli-comparison-main/result.json`、`cli-private-before/result.json`、`cli-private-main/result.json` 和 `cli-source-metrics.json`。
+
 C06-E 的私有递归现在按每次实际调用保留调用者的现场。在同一条指令反复调用自己时，除零可以越过多个已验证的固定栈帧，到达外层 C 调用者的原处理块。主仓 Debug 直接运行原 DLL 和源回放，五组输入的公开返回分别为 46、134、100、153、234。深度 9 的故障从 `0x1049` 回到 `0x10cc`，轨迹含九次递归调用的 `0x1064/0x1069` 及外层的 `0x10b9/0x10be`。较早的单层调用也实跑返回 130。此例覆盖同一二进制内、共享一个原处理器的私有固定帧。输入散列、复现命令、实际续点和构建测量见 `tmp/regionvm/win64-private-unwind-dev-04/recursive-main.json`、`recursive-main.log`、`recursive-before.json`、`recursive-prior.log` 和 `recursive-metrics.json`。
 
 M3.1 可在普通 `--reviewed … call` 入口按首选基址读取原 PE 中经过核对的只读函数表。主仓 Debug 用两份正常 C 项目实跑，分别从两个、四个表项中取出原始指针，按实际地址认出外部函数，再按原指令完成调用处后续的加法。环境输入取自直接运行对应外部函数得到的整数结果。四目标样例的四次公开返回依次为 25、−12、18 和 28，均与直接运行调用方 DLL 一致。将实际选中的 `Credit` 标成 `Debit` 会退出 4。这里核对的是由相同外部返回驱动的调用方，外部函数的全局计数另由原生 DLL 观测。定参整数应答不能表达通过指针写回内存。原 DLL 将 5 改为 22 并返回 25 的指针用例，现会在这一应答模式退出 4。见 `tmp/regionvm/win64-shared-source-dev-03/finite-source-two.json`、`finite-source-quad.json`、`finite-source-pointer-before.json`、`finite-source-pointer-final.json` 和 `finite-source-final-metrics.json`。

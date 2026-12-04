@@ -228,7 +228,8 @@
         "tmp/regionvm/win64-call-development-02/invoice-original-main.json",
         "tmp/regionvm/win64-call-development-02/invoice-repeated-main.json",
         "tmp/regionvm/win64-call-development-02/callback-fault-count-main.json",
-        "tmp/regionvm/win64-private-unwind-dev-04/recursive-main.json"
+        "tmp/regionvm/win64-private-unwind-dev-04/recursive-main.json",
+        "tmp/regionvm/win64-private-unwind-dev-04/cli-comparison-main/result.json"
       ],
       "product_evidence": []
     },

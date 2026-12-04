@@ -62,6 +62,42 @@ bool LinkReviewedCallEffects(BuildContext &build)
 	return true;
 }
 
+bool CheckSourceExceptionBackend(BuildContext &build)
+{
+	const auto &catches = build.ownership_plan->local_catches;
+	if (catches.empty())
+		return true;
+	const auto direct = std::find_if(catches.begin(), catches.end(), [](const auto &site) {
+		return !site.second.callee_rva;
+	});
+	const auto &site = direct == catches.end() ? *catches.begin() : *direct;
+	const auto &witness = site.second;
+	const auto &owner = build.ownership_plan->instructions.at(site.first);
+	const auto member = std::find_if(build.selection.members.begin(), build.selection.members.end(), [&](const SelectedMember &item) {
+		return item.rva == witness.function_rva && item.region_id == owner.region_id;
+	});
+	std::string selector = "Region=" + owner.region_id;
+	if (member != build.selection.members.end()) {
+		selector += ", " + member->selector.raw;
+		build.error.member_declaration = member->selector.location;
+	}
+	selector += ", RVA=" + project_xml::FormatRva(site.first) + ", Scope record RVA=" + project_xml::FormatRva(witness.scope_rva);
+	for (const auto &handler : build.source_analysis->exception_handlers) {
+		if (handler.function_begin_rva != witness.function_rva)
+			continue;
+		const auto scope = std::find_if(handler.scopes.begin(), handler.scopes.end(), [&](const SourceExceptionScope &item) {
+			return item.record_rva == witness.scope_rva;
+		});
+		if (scope != handler.scopes.end())
+			selector += ", Scope=[" + project_xml::FormatRva(scope->begin_rva) + ", " + project_xml::FormatRva(scope->end_rva) + ")";
+		break;
+	}
+	build.stage = "backend";
+	build.error.source.SetSite(owner.region_id, site.first);
+	return project_xml::Fail(build.error, SourceLocation(), "unsupported-backend-win64-eh",
+		"The RegionVM backend cannot emit the original Win64 C exception scope", selector);
+}
+
 #ifdef _WIN32
 bool CheckNativePolicy(const IArchitecture &architecture, const CompileOptions &options, BuildContext &build)
 {
@@ -606,7 +642,7 @@ bool AnalyzeRegionVMArchitecture(IArchitecture &architecture, const CompileOptio
 	build.stage = "source-analysis";
 	if (!build.source_architecture)
 		return project_xml::Fail(build.error, SourceLocation(), "missing-source-snapshot", "The build has no original input snapshot");
-	const auto exceptions = build.source_only ? SourceExceptionMode::LocalReplay : SourceExceptionMode::MetadataOnly;
+	constexpr auto exceptions = SourceExceptionMode::LocalReplay;
 	build.source_analysis = std::make_shared<SourceAnalysis>();
 	if (!AnalyzeSourceImage(*build.source_architecture, build.source_image, build.selection,
 		build.frozen_members, *build.source_analysis, build.error, exceptions))
@@ -662,6 +698,8 @@ bool CompileRegionVMArchitecture(IArchitecture &architecture, CompileOptions &op
 		return false;
 	if (build.source_only)
 		return true;
+	if (!CheckSourceExceptionBackend(build))
+		return false;
 
 	for (const SourceRegionIR &region : *build.source_regions) {
 		if (region.tracks_xmm) {

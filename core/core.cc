@@ -486,8 +486,8 @@ static std::string FindAssociatedProject(const std::string &exe_file_name)
 
 static std::string ProjectErrorMessage(const std::string &file_name, const regionvm::ProjectError &error)
 {
-	if (error.reason == "backend-not-ready")
-		return "[backend-not-ready] " + error.detail + (error.selector.empty() ? "" : " [" + error.selector + "]");
+	if (error.reason == "backend-not-ready" || error.reason == "unsupported-backend-win64-eh")
+		return "[" + error.reason + "] " + error.detail + (error.selector.empty() ? "" : " [" + error.selector + "]");
 	std::string message = "[" + error.reason + "] " + language[lsProjectConfigurationError] + " " + file_name;
 	if (error.location.row > 0)
 		message += string_format("(%d,%d)", error.location.row, error.location.column);
