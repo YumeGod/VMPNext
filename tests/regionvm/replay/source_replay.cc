@@ -4,6 +4,7 @@
 #include "../../../core/streams.h"
 #include "../../../core/files.h"
 #include "../../../core/pefile.h"
+#include "../../../core/regionvm_call_binding.h"
 #include "../../../core/regionvm_project_xml.h"
 #include "../../../core/regionvm_reference.h"
 #include "../../../core/regionvm_report.h"
@@ -63,9 +64,35 @@ struct AddressRange {
 	}
 };
 
+std::map<uint64_t, uint32_t> ReviewedCallSlots(const SourceAnalysis &source, const InterfaceBindingPlan &bindings)
+{
+	std::map<uint64_t, uint32_t> slots;
+	for (const auto &table : source.complete_target_sets) {
+		if (!table.index_mask || table.slot_size != 8)
+			continue;
+		const auto site = std::find_if(bindings.sites.begin(), bindings.sites.end(), [&](const BoundCallSite &site) {
+			return site.instruction_rva == table.dispatch_rva;
+		});
+		if (site == bindings.sites.end() || !std::all_of(table.targets.begin(), table.targets.end(), [&](uint32_t rva) {
+			return std::any_of(site->targets.begin(), site->targets.end(), [rva](const BoundCallTarget &target) {
+				return target.has_table_slot && target.transport == CallTransport::ImportThunk && target.edge_target_rva == rva;
+			});
+		}))
+			continue;
+		for (size_t index = 0; index < table.targets.size(); ++index) {
+			const uint64_t address = source.preferred_image_base + table.table_rva + index * table.slot_size;
+			const auto entry = slots.emplace(address, table.targets[index]);
+			if (!entry.second && entry.first->second != table.targets[index])
+				throw std::runtime_error("The same original call table slot has conflicting targets");
+		}
+	}
+	return slots;
+}
+
 class FixtureImageMemory {
 public:
-	FixtureImageMemory(const PEArchitecture &image, const SourceImageSnapshot &snapshot, const SourceAnalysis &source)
+	FixtureImageMemory(const PEArchitecture &image, const SourceImageSnapshot &snapshot, const SourceAnalysis &source,
+		const InterfaceBindingPlan *finite_calls = nullptr)
 		: bytes_(snapshot.bytes)
 	{
 		auto *segments = image.segment_list();
@@ -97,19 +124,42 @@ public:
 			Exclude(library->bound_iat(), table_bytes);
 			Exclude(library->unload_iat(), table_bytes);
 		}
-		auto *fixups = image.fixup_list();
-		for (size_t index = 0; index < fixups->count(); ++index) {
-			const auto *fixup = fixups->item(index);
-			const bool word = fixup->type() == ftHigh || fixup->type() == ftLow;
-			Exclude(fixup->address(), word ? 2 : OperandSizeToValue(fixup->size()));
-		}
 		Exclude(image.tls_directory()->address_of_index(), 4);
 		Exclude(image.load_config_directory()->security_cookie(), 8);
 		Exclude(image.load_config_directory()->cfg_check_function(), 8);
+
+		const auto call_slots = finite_calls ? ReviewedCallSlots(source, *finite_calls) : std::map<uint64_t, uint32_t>();
+		std::set<uint64_t> call_relocations;
+		auto *fixups = image.fixup_list();
+		for (size_t index = 0; index < fixups->count(); ++index) {
+			const auto *fixup = fixups->item(index);
+			if (fixup->type() == ftHighLow && fixup->size() == osQWord && call_slots.count(fixup->address()) &&
+				call_relocations.insert(fixup->address()).second)
+				continue;
+			const bool word = fixup->type() == ftHigh || fixup->type() == ftLow;
+			Exclude(fixup->address(), word ? 2 : OperandSizeToValue(fixup->size()));
+		}
+		for (const auto &slot : call_slots) {
+			SourceRuntimeBits raw;
+			if (!call_relocations.count(slot.first) || !Read(slot.first, 64, raw) ||
+				raw.value < source.preferred_image_base || raw.value - source.preferred_image_base != slot.second)
+				throw std::runtime_error("The captured read-only call table differs from the original relocation proof");
+			// The source image runs at its preferred base. Preserve the original
+			// DIR64 value for this pointer load while excluding partial reads.
+			reviewed_slots_.emplace(slot.first, raw);
+			Exclude(slot.first, 8);
+		}
 	}
 
 	bool Read(uint64_t address, uint16_t width, SourceRuntimeBits &result) const
 	{
+		if (width == 64) {
+			const auto slot = reviewed_slots_.find(address);
+			if (slot != reviewed_slots_.end()) {
+				result = slot->second;
+				return true;
+			}
+		}
 		const uint64_t length = width / 8;
 		constexpr uint32_t readable_data = IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_INITIALIZED_DATA;
 		constexpr uint32_t unsuitable = IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_DISCARDABLE;
@@ -157,6 +207,7 @@ private:
 	const std::vector<uint8_t> &bytes_;
 	std::vector<Region> regions_;
 	std::vector<AddressRange> excluded_;
+	std::map<uint64_t, SourceRuntimeBits> reviewed_slots_;
 };
 
 class FixtureEnvironment : public SourceEnvironment {
@@ -313,8 +364,9 @@ struct CallbackReplayImport {
 	uint64_t target = 0;
 };
 
-struct CallbackReplayLayout {
-	explicit CallbackReplayLayout(const BuildResult &build)
+struct ReviewedReplayLayout {
+	ReviewedReplayLayout(const BuildResult &build, bool explicit_returns)
+		: finite_calls(explicit_returns ? build.interface_bindings.get() : nullptr)
 	{
 		const SourceAnalysis &original = *build.source_analysis;
 		const AddressRange source{original.preferred_image_base, original.image_size};
@@ -355,7 +407,7 @@ struct CallbackReplayLayout {
 				installed.first->second.image.image_sha256 != binding.image.image_sha256))
 				throw std::runtime_error("The same replay IAT slot has conflicting authenticated targets");
 		}
-		if (imports.empty())
+		if (imports.empty() && !finite_calls)
 			throw std::runtime_error("The project has no reviewed scalar synchronous callback import");
 		stack = {reserve(0x10000), 0x10000};
 		entry_stack = stack.begin + 0xc008;
@@ -363,6 +415,7 @@ struct CallbackReplayLayout {
 	}
 
 	std::map<uint64_t, CallbackReplayImport> imports;
+	const InterfaceBindingPlan *finite_calls;
 	AddressRange stack{};
 	uint64_t entry_stack = 0;
 	uint64_t return_port = 0;
@@ -373,9 +426,22 @@ private:
 	uint64_t next = 0x10000;
 };
 
-class CallbackReplayEnvironment final : public FixtureEnvironment {
+struct ReplayCallResponse {
+	uint32_t call_rva;
+	std::string descriptor_id;
+	uint64_t value;
+	const VerifiedInterfaceContract *contract = nullptr;
+	SourceRuntimeBits returned;
+};
+
+bool IsReplayInteger(InterfaceType type)
+{
+	return type >= InterfaceType::I8 && type <= InterfaceType::U64;
+}
+
+class ReviewedReplayEnvironment final : public FixtureEnvironment {
 public:
-	CallbackReplayEnvironment(const FixtureImageMemory &image, const CallbackReplayLayout &layout)
+	ReviewedReplayEnvironment(const FixtureImageMemory &image, const ReviewedReplayLayout &layout)
 		: FixtureEnvironment(image), layout_(layout)
 	{
 		for (uint64_t offset = 0; offset < layout_.stack.size; ++offset)
@@ -409,7 +475,7 @@ public:
 	SourceEffectReply Perform(const SourceEffectRequest &request) override
 	{
 		if (request.reviewed_call)
-			return {};
+			return ReplyToCall(request);
 		if (!request.has_address)
 			return FixtureEnvironment::Perform(request);
 		const uint16_t width = request.effect->contract.width;
@@ -427,8 +493,51 @@ public:
 		return reply;
 	}
 
+	std::vector<ReplayCallResponse> responses;
+	size_t used_responses = 0;
+
 private:
-	const CallbackReplayLayout &layout_;
+	SourceEffectReply ReplyToCall(const SourceEffectRequest &request)
+	{
+		const auto &proof = *request.reviewed_call;
+		if (!layout_.finite_calls || request.effect->binding_targets.empty() || proof.synchronous_callback ||
+			!proof.borrowed_stack.empty())
+			return {};
+		const auto &sites = layout_.finite_calls->sites;
+		const auto site = std::find_if(sites.begin(), sites.end(), [&](const BoundCallSite &site) {
+			return site.instruction_rva == proof.call_rva && site.region_id == proof.source_region;
+		});
+		if (site == sites.end())
+			return {};
+		const auto target = std::find_if(site->targets.begin(), site->targets.end(), [&](const BoundCallTarget &target) {
+			return target.edge_target_rva == proof.source_target_rva && target.descriptor_id == proof.descriptor_id;
+		});
+		if (target == site->targets.end() || target->transport != CallTransport::ImportThunk)
+			return {};
+		const auto &shape = target->shape;
+		if (shape.variadic || !IsReplayInteger(shape.returns) ||
+			!std::all_of(shape.arguments.begin(), shape.arguments.end(), [](const Win64Argument &argument) {
+				return IsReplayInteger(argument.type);
+			}))
+			throw std::runtime_error("Explicit returns require fixed integer arguments and an integer result");
+		if (used_responses == responses.size())
+			throw std::runtime_error("Missing explicit return for the selected finite call target");
+		auto &response = responses[used_responses];
+		if (response.call_rva != proof.call_rva || response.descriptor_id != proof.descriptor_id)
+			throw std::runtime_error("Explicit return does not match the selected finite call target");
+		const auto width = shape.return_width;
+		if (response.value & ~Mask(width))
+			throw std::runtime_error("Explicit return exceeds the selected call's reviewed return width");
+		response.contract = &proof;
+		response.returned = Known(width, response.value);
+		++used_responses;
+		SourceEffectReply reply;
+		reply.outcome = SourceOutcome::Normal;
+		reply.results.push_back(response.returned);
+		return reply;
+	}
+
+	const ReviewedReplayLayout &layout_;
 };
 
 bool ParseReplayWord(const std::string &text, uint64_t &value)
@@ -444,6 +553,35 @@ void PrintReplayValue(const SourceRuntimeBits &value)
 {
 	std::cout << "{\"bits\":" << value.bits << ",\"value\":\"0x" << std::hex << value.value
 		<< "\",\"defined_mask\":\"0x" << value.defined_mask << "\"}" << std::dec;
+}
+
+bool ReadReplayCallResponses(std::istringstream &row, std::vector<ReplayCallResponse> &responses)
+{
+	std::string site, descriptor, result;
+	while (row >> site) {
+		uint64_t rva, value;
+		if (!(row >> descriptor >> result) || !ParseReplayWord(site, rva) || rva > UINT32_MAX ||
+			!ParseReplayWord(result, value) || std::any_of(descriptor.begin(), descriptor.end(), [](unsigned char byte) { return byte < 0x20; }))
+			return false;
+		responses.push_back({static_cast<uint32_t>(rva), descriptor, value});
+	}
+	return !responses.empty();
+}
+
+void PrintReplayCallResponses(const std::vector<ReplayCallResponse> &responses)
+{
+	const char *separator = "";
+	std::cout << '[';
+	for (const auto &response : responses) {
+		const auto &proof = *response.contract;
+		std::cout << separator << "{\"call_rva\":" << proof.call_rva << ",\"descriptor_id\":" << std::quoted(proof.descriptor_id)
+			<< ",\"source_target_rva\":" << proof.source_target_rva << ",\"callee_sha256\":\"" << proof.callee_sha256
+			<< "\",\"return\":";
+		PrintReplayValue(response.returned);
+		std::cout << '}';
+		separator = ",";
+	}
+	std::cout << ']';
 }
 
 void PrintReplayValues(const std::vector<SourceRuntimeBits> &values)
@@ -854,17 +992,18 @@ bool PrintSourceProofGraph(const SourceAnalysis &image, const SourceRegionIR &so
 
 } // namespace
 
-int RunCallbackReplay(IArchitecture &architecture, const regionvm::BuildResult &build)
+int RunReviewedEntryReplay(IArchitecture &architecture, const regionvm::BuildResult &build, bool explicit_returns)
 {
 	try {
 		const auto *caller = dynamic_cast<const PEArchitecture *>(&architecture);
 		SourceImageSnapshot snapshot;
 		ProjectError error;
-		if (!caller || !build.source_analysis || !CaptureSourceImage(architecture, snapshot, error) ||
+		if (!caller || !build.source_analysis || caller->image_base() != build.source_analysis->preferred_image_base ||
+			!CaptureSourceImage(architecture, snapshot, error) ||
 			snapshot.input_sha256 != build.source_analysis->input_sha256)
 			throw std::runtime_error("Cannot bind the replay memory to the original caller PE");
-		const FixtureImageMemory memory(*caller, snapshot, *build.source_analysis);
-		const CallbackReplayLayout layout(build);
+		const ReviewedReplayLayout layout(build, explicit_returns);
+		const FixtureImageMemory memory(*caller, snapshot, *build.source_analysis, layout.finite_calls);
 
 		std::string line;
 		while (std::getline(std::cin, line)) {
@@ -881,14 +1020,14 @@ int RunCallbackReplay(IArchitecture &architecture, const regionvm::BuildResult &
 					if (entry.rva != rva)
 						continue;
 					if (region)
-						throw std::runtime_error("The reviewed callback replay entry RVA is ambiguous");
+						throw std::runtime_error("The reviewed replay entry RVA is ambiguous");
 					region = &candidate;
 				}
 			}
 			if (!region)
-				throw std::runtime_error("The reviewed callback replay RVA is not an admitted source entry");
+				throw std::runtime_error("The reviewed replay RVA is not an admitted source entry");
 
-			CallbackReplayEnvironment environment(memory, layout);
+			ReviewedReplayEnvironment environment(memory, layout);
 			SourceExecutionInput input;
 			input.entry_rva = static_cast<uint32_t>(rva);
 			input.image_base = build.source_analysis->preferred_image_base;
@@ -904,6 +1043,13 @@ int RunCallbackReplay(IArchitecture &architecture, const regionvm::BuildResult &
 			input.state.registers[4] = Known(64, layout.entry_stack);
 			const unsigned argument_registers[] = {1, 2, 8, 9};
 			for (size_t index = 0; row >> word; ++index) {
+				if (explicit_returns && word == "->") {
+					if (!ReadReplayCallResponses(row, environment.responses)) {
+						std::cerr << "Expected -> followed by hexadecimal call RVA, descriptor ID, and hexadecimal return value triples\n";
+						return 2;
+					}
+					break;
+				}
 				uint64_t value;
 				if (!ParseReplayWord(word, value) || (index >= 4 &&
 					!layout.stack.Contains(layout.entry_stack + 40 + (index - 4) * 8, 8))) {
@@ -917,12 +1063,15 @@ int RunCallbackReplay(IArchitecture &architecture, const regionvm::BuildResult &
 			}
 			const auto result = ExecuteSourceRegion(*region, input, environment);
 			if (result.status != SourceExecutionStatus::Returned || result.destination.value != layout.return_port) {
-				std::cerr << std::hex << result.origin.instruction_rva << " Reviewed callback did not return to the replay caller";
+				std::cerr << std::hex << result.origin.instruction_rva << " Reviewed " << (explicit_returns ? "call" : "callback")
+					<< " did not return to the replay caller";
 				if (!result.detail.empty())
 					std::cerr << ": " << result.detail;
 				std::cerr << '\n';
 				return 4;
 			}
+			if (environment.used_responses != environment.responses.size())
+				throw std::runtime_error("The reviewed replay did not consume every explicit return");
 			std::cout << "{\"entry_rva\":" << rva << ",\"caller_sha256\":\"" << snapshot.input_sha256 << "\",\"rax\":";
 			PrintReplayValue(result.state.registers[0]);
 			std::cout << ",\"replay_imports\":[";
@@ -936,6 +1085,10 @@ int RunCallbackReplay(IArchitecture &architecture, const regionvm::BuildResult &
 			}
 			std::cout << "],\"effects\":";
 			PrintCallbackReplayEffects(result.effects);
+			if (explicit_returns) {
+				std::cout << ",\"external_responses\":";
+				PrintReplayCallResponses(environment.responses);
+			}
 			if (!result.caught_faults.empty()) {
 				std::cout << ",\"caught_faults\":[";
 				const char *separator = "";

@@ -314,6 +314,8 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 ## 源语义与外部调用
 
+M3.1 可在普通 `--reviewed … call` 入口按首选基址读取原 PE 中经过核对的只读函数表。主仓 Debug 用两份正常 C 项目实跑，分别从两个、四个表项中取出原始指针，按实际地址认出外部函数，再按原指令完成调用处后续的加法。环境输入取自直接运行对应外部函数得到的整数结果。四目标样例的四次公开返回依次为 25、−12、18 和 28，均与直接运行调用方 DLL 一致。将实际选中的 `Credit` 标成 `Debit` 会退出 4。这里核对的是由相同外部返回驱动的调用方，外部函数的全局计数另由原生 DLL 观测。定参整数应答不能表达通过指针写回内存。原 DLL 将 5 改为 22 并返回 25 的指针用例，现会在这一应答模式退出 4。见 `tmp/regionvm/win64-shared-source-dev-03/finite-source-two.json`、`finite-source-quad.json`、`finite-source-pointer-before.json`、`finite-source-pointer-final.json` 和 `finite-source-final-metrics.json`。
+
 C03-E 已将重叠栈借用和同一公开入口同步重入放进同一次业务调用。普通 C 包装函数先写入外层 4 字节局部，再回调原入口，最后经 `p+2` 写入 2 字节。主仓 Debug 直接运行原 DLL 并从相同映像回放，深度 0、1、3 的返回逐项一致。深度 3 的三个包装调用都在各自的原局部地址上先写 `0x11223344`、后写高半字 `0x6677`，调用者读回 `44 33 77 66`。四个公开入口栈帧的局部地址各不相同。尾窗口声明缩为 1 字节时，调用绑定仍报 `unverified-effect-claim`。本次覆盖重入入口接收标量参数。严格产品请求报 `backend-not-ready` 并保全原输出。记录见 `tmp/regionvm/win64-shared-source-dev-03/combined-main.json`、`combined-main.jsonl`、`combined-before.json`、`combined-narrow.json`、`combined-strict.json` 和 `combined-metrics.json`。
 
 M2.3 的普通 C 项目可从只读函数指针表中选定一个业务函数调用。主仓 Debug 从原指令、重定位和只读表确认两项或四项完整目标，再逐项核对外调声明和 PDB。四目标原 DLL 用同一业务输入 5 分别返回 25、−3、18 和 28，每次只有对应函数的计数增加一次。缺少目标声明或目标 ABI 不一致会在调用绑定阶段失败，可写表和不明函数指针在源分析阶段失败。两个正向严格工程均在后端报告 `backend-not-ready`，保留原输出。直接覆盖调用目标选择和导入跳板的两个核心用例均已执行通过。原生命令、源分析、错误和构建记录见 `tmp/regionvm/win64-shared-source-dev-03/finite-main/result.json`、`finite-four-main/result.json`、`finite-main.xml` 和 `finite-metrics.json`。

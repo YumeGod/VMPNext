@@ -15,7 +15,7 @@
 #include <sstream>
 #include <stdexcept>
 
-int RunCallbackReplay(IArchitecture &architecture, const regionvm::BuildResult &build);
+int RunReviewedEntryReplay(IArchitecture &architecture, const regionvm::BuildResult &build, bool explicit_returns);
 
 namespace {
 
@@ -453,13 +453,14 @@ int RunAbiReplay(int argc, char **argv)
 	}
 	const auto &build = core.regionvm_result();
 	const std::string mode = argv[4];
+	const bool entry_replay = mode == "callback" || mode == "call";
 	if (!analyzed || !build.interface_contracts_verified || !build.verified_contracts || !build.source_regions ||
-		(mode != "callback" && build.source_regions->size() != 1) || !build.call_frames || !build.interface_bindings) {
+		(!entry_replay && build.source_regions->size() != 1) || !build.call_frames || !build.interface_bindings) {
 		std::cerr << build.stage << ' ' << build.reason << ' ' << build.diagnostic_selector << '\n';
 		return 3;
 	}
-	if (mode == "callback")
-		return RunCallbackReplay(*core.input_file()->item(0), build);
+	if (entry_replay)
+		return RunReviewedEntryReplay(*core.input_file()->item(0), build, mode == "call");
 	uint64_t supplied = 0;
 	if (mode == "business-mini" || mode == "business-batch") {
 		std::string line;
