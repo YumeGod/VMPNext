@@ -63,6 +63,7 @@
     <ClCompile Include="..\tests\core\regionvm_reference_tests.cc" />
     <ClCompile Include="..\tests\core\regionvm_regions_tests.cc" />
     <ClCompile Include="..\tests\core\regionvm_report_tests.cc" />
+    <ClCompile Include="..\VMProtectCon\console.cc" />
     <ClCompile Include="..\tests\core\regionvm_selection_tests.cc" />
     <ClCompile Include="..\tests\core\regionvm_source_ir_tests.cc" />
     <ClCompile Include="..\tests\core\regionvm_transaction_tests.cc" />

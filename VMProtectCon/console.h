@@ -6,6 +6,7 @@ class ConsoleLog : public ILog
 public:
 	ConsoleLog();
 	virtual void Notify(MessageType type, IObject *sender, const std::string &message = "");
+	void NotifyNonFatalWarning(const std::string &message) override;
 	virtual void StartProgress(const std::string &caption, unsigned long long max);
 	virtual void StepProgress(unsigned long long value, bool is_project);
 	virtual void EndProgress();
@@ -17,6 +18,7 @@ private:
 	enum {
 		NEED_PRINT_PERCENT = (size_t)-1
 	};
+	void Notify(MessageType type, IObject *sender, const std::string &message, bool warnings_as_errors);
 	void PrintArch();
 	void PrintPercent();
 	unsigned long long pos_;

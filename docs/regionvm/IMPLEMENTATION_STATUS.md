@@ -276,6 +276,8 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 ## M6.2 输出文件并发修改
 
+在正式文件已经完成原子替换后，写发布回执失败会显示警告。修复前，CLI 的 `-we` 会把该警告提升为异常，导致文件已经换新、命令却报失败，水印使用次数也漏记。现在已提交结果保持成功，缺失的回执仍报告失败，进程内使用次数增加一次。发布前的普通警告继续适用 `-we`。定向检查使用真实同卷替换、真实控制台日志和受控文件，覆盖可写回执及人为占用回执路径，未使用通过最终结构门的 RegionVM 成品。水印通知抛出标准异常时也已核对进程内计数；真实用户配置的写盘结果未实测。主仓报告和 Lua 的 15 项定向用例通过，另一个配置往返用例在基线和本次均先遇到原 C++ 异常元数据，旧断言失败。见 `tmp/regionvm/publication-workflow-dev-06/receipt-before.xml`、`receipt-main.xml`、`config-before.xml` 和 `receipt-state-metrics.json`。
+
 主仓在 NTFS 上修复了两个可经普通 Debug CLI 复现的问题。修复前，用户显式选择本进程默认的暂存名作新目标时，Lua 的 `OnBeforeCompilation` 已能打开正式输出。现在暂存、锁文件的长名及其系统短名都避开当前请求的目标扩展，原钩子观察到目标不存在。大小写敏感目录内，两个 CLI 现在能分别持有 `Totals.dll` 和 `totals.dll`，同时进入编译钩子。在普通目录中这两个拼写仍是同一文件，第二个请求在暂存阶段被拒绝。钩子主动终止后，两例均保全所有旧文件。Debug x64 的 18 项文件事务定向检查另覆盖实际 8.3 短名及成功替换。旧版 Windows 的目录信息兼容路径尚未实测。前后对照、构建和用例记录见 `tmp/regionvm/publication-workflow-dev-06/` 下的 `visibility-baseline/result.json`、`visibility-main/result.json`、`spelling-baseline/result.json`、`spelling-main/result.json`、`namespace-metrics.json` 和 `namespace.xml`。
 
 原目标被等长改写并恢复原修改时间时，旧版会把新内容覆盖。Windows NTFS 的 Debug 版现在同时核对文件标识、大小、写入时间和更改时间。相同用例能保住外部写入的内容，并报告 `transaction-target-changed`。主仓库连续十轮执行 11 项文件事务用例，全部通过。120 次子进程调用覆盖新旧目标的路径别名冲突、不同目标同时发布、取消和重试。独立构建还实测了 4 次刷写故障和两种持续持有写句柄的情形。

@@ -2,12 +2,21 @@
 
 #ifdef _WIN32
 
+#include "../../core/objects.h"
+#include "../../core/files.h"
+#include "../../core/processors.h"
+#include "../../core/core.h"
+#include "../../core/lang.h"
+#include "../../VMProtectCon/console.h"
 #include "../../core/osutils.h"
 #include "../../core/regionvm_product.h"
 #include "../../core/streams.h"
 
 #include <aclapi.h>
-#include <shlobj.h>
+// SHGetFolderPathW does not need the Shell automation Folder interface.
+#define NO_SHDOCVW_GUIDS
+#include <shlobj_core.h>
+#undef NO_SHDOCVW_GUIDS
 
 namespace {
 
@@ -29,14 +38,14 @@ public:
 	}
 	~ScratchDirectory()
 	{
+		for (const auto &file : files_)
+			DeleteFileW(os::FromUTF8(file).c_str());
 		for (const auto &directory : runs_) {
 			DeleteFileW(os::FromUTF8(os::CombinePaths(directory.c_str(), "evidence.json")).c_str());
 			DeleteFileW(os::FromUTF8(os::CombinePaths(directory.c_str(), "coverage.json")).c_str());
 			DeleteFileW(os::FromUTF8(os::CombinePaths(directory.c_str(), "publication.json")).c_str());
 			RemoveDirectoryW(os::FromUTF8(directory).c_str());
 		}
-		for (const auto &file : files_)
-			DeleteFileW(os::FromUTF8(file).c_str());
 		for (const auto &directory : children_)
 			RemoveDirectoryW(os::FromUTF8(directory).c_str());
 		if (!root_.empty())
@@ -400,6 +409,116 @@ TEST(RegionVMReportTest, PublicationReceiptRequiresTheObservedCommit)
 	EXPECT_EQ(std::string::npos, receipt.find("\"operation\""));
 	std::string temp;
 	EXPECT_FALSE(ReadText(result.directory, "publication.tmp", temp));
+}
+
+TEST(RegionVMReportTest, CommittedOutputSurvivesReceiptFailureWithStrictWarnings)
+{
+	for (const bool block_receipt : {false, true}) {
+		SCOPED_TRACE(block_receipt ? "receipt blocked" : "receipt writable");
+		ScratchDirectory scratch;
+		ASSERT_FALSE(scratch.root().empty());
+		const auto target = os::CombinePaths(scratch.root().c_str(), "output.bin");
+		scratch.AddFile(target);
+		FileStream original;
+		ASSERT_TRUE(original.Open(target.c_str(), fmCreate | fmOpenWrite | fmShareExclusive));
+		ASSERT_EQ(3u, original.Write("old", 3));
+		original.Close();
+
+		BuildResult report;
+		report.requested = true;
+		Watermark watermark(nullptr, "test watermark", "01234567", 12, true);
+		std::string error;
+		RegionVMTransaction transaction;
+		ASSERT_TRUE(transaction.Begin(target, error)) << error;
+		const HANDLE writer = transaction.DuplicateWriter(error);
+		ASSERT_NE(INVALID_HANDLE_VALUE, writer) << error;
+		DWORD written = 0;
+		ASSERT_TRUE(WriteFile(writer, "abc", 3, &written, nullptr));
+		ASSERT_EQ(3u, written);
+		const auto verify_fixture = [&](HANDLE file, std::string &problem) {
+			if (!Sha256(file, report.output_sha256) || report.output_sha256 != abc_digest)
+				return false;
+			// A byte-only fixture exercises post-publication handling without running PE verification.
+			report.staged_image_verified = true;
+			report.max_profile_verified = true;
+			report.stage = "verification";
+			report.status = "verified";
+			if (!WriteBuildResult(report, scratch.root(), problem))
+				return false;
+			scratch.AddRun(report);
+			return true;
+		};
+		ASSERT_TRUE(FinalizeStagedOutput(transaction, [&] { EXPECT_TRUE(CloseHandle(writer)); }, {}, verify_fixture, error, &report)) << error;
+		std::string contents, evidence_before, coverage_before;
+		ASSERT_TRUE(ReadText(scratch.root(), "output.bin", contents));
+		EXPECT_EQ("abc", contents);
+		EXPECT_EQ(12u, watermark.use_count());
+		ASSERT_TRUE(ReadText(report.directory, "evidence.json", evidence_before));
+		ASSERT_TRUE(ReadText(report.directory, "coverage.json", coverage_before));
+
+		if (block_receipt) {
+			const auto collision = os::CombinePaths(report.directory.c_str(), "publication.tmp");
+			scratch.AddFile(collision);
+			FileStream blocker;
+			ASSERT_TRUE(blocker.Open(collision.c_str(), fmCreate | fmOpenWrite | fmShareExclusive));
+		}
+
+		ConsoleLog log;
+		log.set_warnings_as_errors(true);
+		testing::internal::CaptureStdout();
+		EXPECT_NO_THROW(RecordPublishedOutput(report, &watermark, &log));
+		EXPECT_THROW(log.Notify(mtWarning, nullptr, "ordinary warning"), abort_error);
+		const std::string diagnostics = testing::internal::GetCapturedStdout();
+		RecordProperty(block_receipt ? "blocked_receipt_console" : "writable_receipt_console", diagnostics);
+		EXPECT_NE(std::string::npos, diagnostics.find("[" + language[lsError] + "] ordinary warning"));
+		EXPECT_EQ("publication", report.stage);
+		EXPECT_EQ("published", report.status);
+		EXPECT_TRUE(report.reason.empty());
+		EXPECT_EQ(13u, watermark.use_count());
+		ASSERT_TRUE(ReadText(scratch.root(), "output.bin", contents));
+		EXPECT_EQ("abc", contents);
+
+		std::string evidence, coverage, receipt;
+		ASSERT_TRUE(ReadText(report.directory, "evidence.json", evidence));
+		ASSERT_TRUE(ReadText(report.directory, "coverage.json", coverage));
+		EXPECT_EQ(evidence_before, evidence);
+		EXPECT_EQ(coverage_before, coverage);
+		EXPECT_NE(std::string::npos, evidence.find("\"product_pe_sha256\": null"));
+		EXPECT_EQ(!block_receipt, ReadText(report.directory, "publication.json", receipt));
+		const std::string receipt_warning = "[" + language[lsWarning] + "] [regionvm-publication-evidence-failed] report-file-create";
+		if (block_receipt)
+			EXPECT_NE(std::string::npos, diagnostics.find(receipt_warning)) << diagnostics;
+		else {
+			EXPECT_NE(std::string::npos, receipt.find(report.run_id));
+			EXPECT_NE(std::string::npos, receipt.find(abc_digest));
+			EXPECT_EQ(std::string::npos, diagnostics.find("regionvm-publication-evidence-failed")) << diagnostics;
+		}
+	}
+}
+
+TEST(RegionVMReportTest, CountsPublishedWatermarkWhenNotificationThrows)
+{
+	class FailingWatermark : public Watermark {
+	public:
+		using Watermark::Watermark;
+		void Notify(MessageType, IObject *, const std::string &) const override
+		{
+			throw std::runtime_error("unable to notify watermark change");
+		}
+	};
+
+	BuildResult report;
+	FailingWatermark watermark(nullptr, "test watermark", "01234567", 12, true);
+	ConsoleLog log;
+	log.set_warnings_as_errors(true);
+
+	testing::internal::CaptureStdout();
+	EXPECT_NO_THROW(RecordPublishedOutput(report, &watermark, &log));
+	const std::string diagnostics = testing::internal::GetCapturedStdout();
+	EXPECT_EQ(13u, watermark.use_count());
+	EXPECT_EQ("published", report.status);
+	EXPECT_NE(std::string::npos, diagnostics.find("[" + language[lsWarning] +
+		"] [regionvm-watermark-update-failed] unable to notify watermark change")) << diagnostics;
 }
 
 TEST(RegionVMReportTest, RecordsPublicationFailureAfterVerifyingStageBytes)

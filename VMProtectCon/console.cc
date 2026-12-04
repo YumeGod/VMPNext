@@ -29,6 +29,16 @@ bool IsUserFunction(const IFunction *func)
 
 void ConsoleLog::Notify(MessageType type, IObject *sender, const std::string &message)
 {
+	Notify(type, sender, message, warnings_as_errors_);
+}
+
+void ConsoleLog::NotifyNonFatalWarning(const std::string &message)
+{
+	Notify(mtWarning, nullptr, message, false);
+}
+
+void ConsoleLog::Notify(MessageType type, IObject *sender, const std::string &message, bool warnings_as_errors)
+{
 	static const LangString message_lang_type[] = {
 		lsInformation,
 		lsWarning,
@@ -39,13 +49,9 @@ void ConsoleLog::Notify(MessageType type, IObject *sender, const std::string &me
 		lsScript,
 	};
 
-	bool need_throw;
-	if (type == mtWarning && warnings_as_errors_) {
+	const bool need_throw = type == mtWarning && warnings_as_errors;
+	if (need_throw)
 		type = mtError;
-		need_throw = true;
-	} else {
-		need_throw = false;
-	}
 
 	std::string log_message, add;
 	std::string message_type = language[message_lang_type[type]];

@@ -17,6 +17,8 @@
 
 class Script;
 class Core;
+class ILog;
+class Watermark;
 struct CompileOptions;
 
 namespace regionvm {
@@ -82,6 +84,7 @@ bool CompileRegionVMArchitecture(IArchitecture &architecture, CompileOptions &op
 #ifdef _WIN32
 bool FinalizeStagedOutput(RegionVMTransaction &transaction, const std::function<void()> &close_writer,
 	const std::function<void()> &final_hook, const RegionVMTransaction::Validator &verify, std::string &error, BuildResult *report = nullptr);
+void RecordPublishedOutput(BuildResult &report, Watermark *watermark, ILog *log);
 #endif
 
 } // namespace regionvm

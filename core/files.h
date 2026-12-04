@@ -92,6 +92,7 @@ class ILog : public IObject
 {
 public:
 	virtual void Notify(MessageType type, IObject *sender, const std::string &message = "") = 0;
+	virtual void NotifyNonFatalWarning(const std::string &message) { Notify(mtWarning, nullptr, message); }
 	virtual void StartProgress(const std::string &message, unsigned long long max) = 0;
 	virtual void StepProgress(unsigned long long value = 1, bool is_project = false) = 0;
 	virtual void EndProgress() = 0;

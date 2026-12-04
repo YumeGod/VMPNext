@@ -2273,7 +2273,43 @@ bool RecordVerifiedMemberLocations(regionvm::BuildResult &result, const std::vec
 	return true;
 }
 
+void WarnAfterPublication(ILog *log, const char *diagnostic, const char *detail) noexcept
+{
+	if (!log)
+		return;
+	try {
+		log->NotifyNonFatalWarning(std::string(diagnostic) + detail);
+	} catch (...) {
+		// A logging callback cannot change the result of the completed publication.
+	}
+}
+
 } // namespace
+
+void regionvm::RecordPublishedOutput(BuildResult &report, Watermark *watermark, ILog *log)
+{
+	report.stage = "publication";
+	report.status = "published";
+
+	if (watermark) {
+		try {
+			watermark->inc_use_count();
+		} catch (const std::exception &failure) {
+			WarnAfterPublication(log, "[regionvm-watermark-update-failed] ", failure.what());
+		}
+	}
+
+	if (!report.directory.empty()) {
+		const char *diagnostic = "[regionvm-publication-evidence-failed] ";
+		try {
+			std::string error;
+			if (!WritePublicationReceipt(report, error))
+				WarnAfterPublication(log, diagnostic, error.c_str());
+		} catch (const std::exception &failure) {
+			WarnAfterPublication(log, diagnostic, failure.what());
+		}
+	}
+}
 #endif
 
 bool Core::CompileRegionVM(CompileOptions &options)
@@ -2416,12 +2452,7 @@ bool Core::CompileRegionVM(CompileOptions &options)
 		Notify(mtError, NULL, (report.stage == "staging" ? "[regionvm-staging-failed] " : "[regionvm-publish-failed] ") + error);
 		return false;
 	}
-	report.stage = "publication";
-	report.status = "published";
-	if (!report.directory.empty() && !regionvm::WritePublicationReceipt(report, error))
-		Notify(mtWarning, NULL, "[regionvm-publication-evidence-failed] " + error);
-	if (options.watermark)
-		options.watermark->inc_use_count();
+	regionvm::RecordPublishedOutput(report, options.watermark, log_);
 	return true;
 #else
 	(void)options;
