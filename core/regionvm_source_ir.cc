@@ -833,14 +833,13 @@ SourceValueId LiftBuilder::Address(const SourceOperand &operand)
 	RequireLift(width == 32 || width == 64, "Unsupported AMD64 effective-address width");
 	const bool index = (operand.native_kind & otRegistr) != 0;
 	const bool base = (operand.native_kind & otBaseRegistr) != 0;
-	if (operand.has_absolute_address && !index && !base && width == 64) {
-		RequireLift(instruction_->opcode_offset < instruction_->bytes.size(), "Missing native address form");
-		const uint8_t opcode = instruction_->bytes[instruction_->opcode_offset];
-		if (opcode >= 0xa0 && opcode <= 0xa3 && !operand.has_relocation)
-			return Constant(64, operand.value);
-		return ImageAddress(operand.value - source_.preferred_image_base);
+	if (operand.has_absolute_address || operand.has_relocation) {
+		RequireLift(!index && !base && (operand.native_kind & otValue) &&
+			(!operand.has_relocation || (!operand.has_absolute_address && operand.image_base_relocation_width == width &&
+				operand.value_width == width)),
+			"Unsupported relocation in the effective address");
+		return Resize(Resize(ImageAddress(operand.value - source_.preferred_image_base), width), 64);
 	}
-	RequireLift(!operand.has_relocation, "Unsupported relocation in the effective address");
 	auto value = Constant(width, operand.native_kind & otValue ? operand.value : 0);
 	const auto cleanup = region_.local_cleanups.find(instruction_->rva);
 	const auto frame_register = [&](uint8_t reg) -> uint8_t {
@@ -850,13 +849,16 @@ SourceValueId LiftBuilder::Address(const SourceOperand &operand)
 			return regESP;
 		return reg;
 	};
-	if (base)
+	// Doubling one register discards its highest bit before the address is used.
+	const bool doubled = base && index && !operand.scale_shift && frame_register(operand.base_reg) == frame_register(operand.reg);
+	if (base && !doubled)
 		value = Value(SourceOp::Add, width, {value, ReadRegister({frame_register(operand.base_reg), width})});
 	if (index) {
 		RequireLift(operand.scale_shift <= 3, "Unsupported effective-address scale");
 		auto reg = ReadRegister({frame_register(operand.reg), width});
-		if (operand.scale_shift)
-			reg = Value(SourceOp::MulLow, width, {reg, Constant(width, uint64_t(1) << operand.scale_shift)});
+		const unsigned scale = doubled ? 1 : operand.scale_shift;
+		if (scale)
+			reg = Value(SourceOp::ShiftLeft, width, {reg, Constant(width, scale)});
 		value = Value(SourceOp::Add, width, {value, reg});
 	}
 	return Resize(value, 64);
@@ -869,8 +871,11 @@ SourceValueId LiftBuilder::ReadOperand(const SourceOperand &operand, uint16_t wi
 	RequireLift(IntegerWidth(width), "Operand width is outside the integer lifting scope");
 	if (operand.native_kind == otValue) {
 		if (operand.has_relocation) {
-			RequireLift(width == 64, "Unsupported width for relocatable immediate");
-			return ImageAddress(operand.value - source_.preferred_image_base);
+			const uint16_t relocated = operand.image_base_relocation_width;
+			RequireLift(relocated == operand.value_width && relocated <= width && (relocated == 32 || relocated == 64),
+				"Unsupported relocation in the immediate");
+			const auto value = Resize(ImageAddress(operand.value - source_.preferred_image_base), relocated);
+			return Resize(value, width, true);
 		}
 		const uint64_t value = operand.value_width && operand.value_width < width ?
 			ExtendSigned(operand.value, operand.value_width) : operand.value;

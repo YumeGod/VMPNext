@@ -56,9 +56,10 @@ struct SourceOperand {
 	uint8_t reg = 0;
 	uint8_t base_reg = 0;
 	uint8_t scale_shift = 0;
-	bool has_absolute_address = false;
+	bool has_absolute_address = false; // An IP-relative operand stores the preferred VA before address-size truncation.
 	bool has_relocation = false;
 	bool has_encoded_value = false;
+	uint16_t image_base_relocation_width = 0;
 };
 
 struct SourceInstruction {

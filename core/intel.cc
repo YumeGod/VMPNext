@@ -668,14 +668,17 @@ void IntelCommand::ReadRM(uint8_t code, OperandSize operand_size, OperandType op
 	if (operand == NULL)
 		throw std::runtime_error("ReadRM no free operands");
 
+	const OperandSize address_size = GetAddressSize(ctx);
 	OperandSize value_size = osByte;
 	uint8_t sib;
 
 	switch (code & 0xc0) {
 	case 0x00:
-		if ((!ctx.lower_address && (code & 7) == 5) || (ctx.lower_address && (code & 7) == 6)) {
+		if ((code & 7) == (address_size == osWord ? 6 : 5)) {
 			operand->type = otMemory | otValue;
-			value_size = GetAddressSize(ctx);
+			value_size = address_size;
+			// This ModR/M form remains instruction-pointer relative with a 32-bit address size in long mode.
+			operand->is_large_value = size_ == osQWord;
 		} else {
 			operand->type = otMemory | otRegistr;
 		}
@@ -685,7 +688,7 @@ void IntelCommand::ReadRM(uint8_t code, OperandSize operand_size, OperandType op
 		break;
 	case 0x80:
 		operand->type = otMemory | otRegistr | otValue;
-		value_size = GetAddressSize(ctx);
+		value_size = address_size;
 		break;
 	default:
 		operand->type = operand_type;
@@ -695,9 +698,9 @@ void IntelCommand::ReadRM(uint8_t code, OperandSize operand_size, OperandType op
 
 	if (operand->type & otMemory) {
 		operand->show_size = show_size;
-		operand->address_size = GetAddressSize(ctx);
+		operand->address_size = address_size;
 
-		if (operand->address_size == osWord) {
+		if (address_size == osWord) {
 			if ((code & 7) < 4) {
 				operand->base_registr = (code & 2) == 0 ? regEBX : regEBP;
 				operand->type |= otBaseRegistr;
@@ -792,12 +795,8 @@ void IntelCommand::ReadRM(uint8_t code, OperandSize operand_size, OperandType op
 				operand->value = WordToInt64(ReadWord(*ctx.file));
 				break;
 			case osDWord:
-				operand->value = DWordToInt64(ReadDWord(*ctx.file));
-				break;
 			case osQWord:
 				operand->value = DWordToInt64(ReadDWord(*ctx.file));
-				if (operand->type == (otValue | otMemory))
-					operand->is_large_value = true;
 				break;
 			}
 		}
@@ -1169,8 +1168,9 @@ void IntelCommand::ReadCommand(IntelCommandType type, uint32_t of_1, uint32_t of
 				ReadValue(os, GetDefaultOperandSize(ctx), ctx);
 				break;
 			case of_Memory:
-				ReadValue(os, GetAddressSize(ctx), ctx);
-				operand_[i].type |= otMemory;
+				operand = ReadValue(os, GetAddressSize(ctx), ctx);
+				operand->type |= otMemory;
+				operand->address_size = operand->value_size;
 				break;
 			default:
 				switch (of & 0x0F) {

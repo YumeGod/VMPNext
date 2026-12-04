@@ -101,6 +101,312 @@ void ForMachinePort(const SourceState &state, bool tracks_xmm, Action action)
 	}
 }
 
+// Each bit is either a literal or a bit of a particular source input. The
+// transfer operations preserve both that bit and its definedness.
+struct MoveBit {
+	SourceValueId input;
+	uint16_t index = 0;
+	bool inverted = false;
+	bool known = false;
+
+	static MoveBit Constant(bool one) { return {{}, 0, one, true}; }
+	static MoveBit From(SourceValueId id, uint16_t bit) { return {id, bit, false, true}; }
+	bool IsConstant() const { return known && !input.valid(); }
+	bool operator==(const MoveBit &other) const
+	{
+		return known == other.known && input == other.input && index == other.index && inverted == other.inverted;
+	}
+	MoveBit Invert() const { return {input, index, !inverted, known}; }
+};
+
+struct UnprovedMove {
+	const char *detail;
+};
+
+uint64_t MoveMask(uint16_t width)
+{
+	return width == 64 ? UINT64_MAX : (uint64_t(1) << width) - 1;
+}
+
+struct MoveAddress {
+	// GPR coefficients are indexed by architectural register, with the image
+	// base as a separate symbol. Arithmetic is modulo the effective width.
+	std::array<uint64_t, 17> coefficients{};
+	uint64_t constant = 0;
+	std::array<uint64_t, 16> required_bits{};
+
+	void Add(const MoveAddress &other, uint64_t factor, uint16_t width)
+	{
+		const uint64_t mask = MoveMask(width);
+		constant = (constant + factor * other.constant) & mask;
+		for (size_t i = 0; i < coefficients.size(); ++i)
+			coefficients[i] = (coefficients[i] + factor * other.coefficients[i]) & mask;
+		for (size_t i = 0; i < required_bits.size(); ++i)
+			required_bits[i] |= other.required_bits[i];
+	}
+};
+
+class MoveValueProof {
+public:
+	using Bits = std::array<MoveBit, 64>;
+
+	MoveValueProof(const SourceRegionIR &ir, const SourceBlock &block, const SourceEffect *effect, SourceValueId loaded);
+	const Bits &Project(SourceValueId id);
+	MoveAddress Address(SourceValueId id, uint16_t width);
+	void MatchAddress(SourceValueId id, uint16_t width, const MoveAddress &expected, const char *reason, const char *detail);
+	void MatchBits(SourceValueId id, uint16_t first, uint16_t end, const Bits &expected, const char *reason, const char *detail);
+
+private:
+	struct ConstantValue {
+		uint64_t bits = 0;
+		bool known = false;
+	};
+
+	ConstantValue Literal(SourceValueId id) const;
+	const SourceRegionIR &ir_;
+	const SourceBlock &block_;
+	std::set<SourceValueId> inputs_;
+	std::map<SourceValueId, Bits> projections_;
+	std::map<std::pair<SourceValueId, uint16_t>, MoveAddress> addresses_;
+};
+
+MoveValueProof::MoveValueProof(const SourceRegionIR &ir, const SourceBlock &block, const SourceEffect *effect, SourceValueId loaded)
+	: ir_(ir), block_(block)
+{
+	ForMachinePort(block.input, ir.tracks_xmm, [&](MachinePort port) { inputs_.insert(port.Value(block.input)); });
+	if (loaded.valid())
+		inputs_.insert(loaded);
+
+	// Point dominance only validates declared positions. The definitions must
+	// also be available to the source executor's actual value/effect schedule.
+	auto scheduled = inputs_;
+	uint32_t previous = 0;
+	bool first = true;
+	const auto bound = [&](SourceValueId id) {
+		Require(scheduled.count(id) != 0, "source-scalar-move-schedule", "A scalar move uses an unbound SSA value");
+	};
+	for (const auto id : block.values) {
+		const auto &value = ir.values.at(id.index);
+		Require((first || previous < value.point.position) && value.operation != SourceOp::Phi &&
+			value.operation != SourceOp::EntryValue && value.operation != SourceOp::EffectToken && value.operation != SourceOp::EffectResult,
+			"source-scalar-move-schedule", "A scalar move has an invalid pure value schedule");
+		for (const auto operand : value.operands)
+			bound(operand);
+		// Even a value with no consumers is evaluated by the source executor.
+		if (value.operation == SourceOp::DivideQuotient || value.operation == SourceOp::DivideRemainder)
+			throw UnprovedMove{"A scheduled quotient or remainder requires a proved divide outcome"};
+		if (value.operation == SourceOp::ArithmeticFlag &&
+			(value.immediate & 0xff) == static_cast<uint64_t>(SourceFlag::Auxiliary) &&
+			(value.immediate >> 8) != static_cast<uint64_t>(SourceArithmetic::Logic))
+			Require(ir.values.at(value.operands.front().index).bits >= 8, "source-scalar-move-schedule",
+				"An arithmetic auxiliary flag requires at least a byte of input");
+		scheduled.insert(id);
+		previous = value.point.position;
+		first = false;
+	}
+	if (effect) {
+		bound(effect->address);
+		for (const auto id : effect->arguments)
+			bound(id);
+		for (const auto &outcome : effect->outcomes) {
+			if (outcome.condition.valid())
+				bound(outcome.condition);
+		}
+	}
+	ForMachinePort(block.output, ir.tracks_xmm, [&](MachinePort port) {
+		if (port.kind != MachinePort::Token)
+			bound(port.Value(block.output));
+	});
+}
+
+MoveValueProof::ConstantValue MoveValueProof::Literal(SourceValueId id) const
+{
+	const auto &value = ir_.values.at(id.index);
+	if (value.operation == SourceOp::Constant)
+		return {value.immediate & MoveMask(value.bits), true};
+	return {};
+}
+
+const MoveValueProof::Bits &MoveValueProof::Project(SourceValueId id)
+{
+	const auto cached = projections_.emplace(id, Bits{});
+	auto &bits = cached.first->second;
+	if (!cached.second)
+		return bits;
+	const auto &value = ir_.values.at(id.index);
+	if (inputs_.count(id) || value.operation == SourceOp::Undefined || value.operation == SourceOp::ImageAddress) {
+		for (uint16_t bit = 0; bit < value.bits; ++bit)
+			bits[bit] = MoveBit::From(id, bit);
+		return bits;
+	}
+	const auto literal = Literal(id);
+	if (literal.known) {
+		for (uint16_t bit = 0; bit < value.bits; ++bit)
+			bits[bit] = MoveBit::Constant((literal.bits >> bit) & 1);
+		return bits;
+	}
+	if (value.operands.empty())
+		return bits;
+	const auto &first = Project(value.operands.front());
+	const auto first_width = ir_.values.at(value.operands.front().index).bits;
+	switch (value.operation) {
+	case SourceOp::Slice:
+		std::copy_n(first.begin() + value.immediate, value.bits, bits.begin());
+		break;
+	case SourceOp::Insert: {
+		const auto second = value.operands[1];
+		bits = first;
+		std::copy_n(Project(second).begin(), ir_.values.at(second.index).bits, bits.begin() + value.immediate);
+		break;
+	}
+	case SourceOp::SignExtend:
+	case SourceOp::ZeroExtend:
+		std::copy_n(first.begin(), first_width, bits.begin());
+		std::fill(bits.begin() + first_width, bits.begin() + value.bits,
+			value.operation == SourceOp::SignExtend ? first[first_width - 1] : MoveBit::Constant(false));
+		break;
+	case SourceOp::ShiftLeft:
+	case SourceOp::ShiftRight: {
+		const auto count = Literal(value.operands[1]);
+		if (count.known) {
+			const int offset = static_cast<int>(count.bits & (value.bits == 64 ? 63 : 31));
+			for (uint16_t bit = 0; bit < value.bits; ++bit) {
+				const int from = value.operation == SourceOp::ShiftLeft ? bit - offset : bit + offset;
+				bits[bit] = from >= 0 && from < value.bits ? first[from] : MoveBit::Constant(false);
+			}
+		}
+		break;
+	}
+	case SourceOp::And: case SourceOp::Or: case SourceOp::Xor: {
+		const auto &second = Project(value.operands[1]);
+		for (uint16_t bit = 0; bit < value.bits; ++bit) {
+			const auto a = first[bit];
+			const auto b = second[bit];
+			const auto gate = [&](MoveBit literal, MoveBit other) {
+				if (value.operation == SourceOp::Xor)
+					return literal.inverted ? other.Invert() : other;
+				return literal.inverted == (value.operation == SourceOp::Or) ? literal : other;
+			};
+			if (a.IsConstant())
+				bits[bit] = gate(a, b);
+			else if (b.IsConstant())
+				bits[bit] = gate(b, a);
+			else if (value.operation != SourceOp::Xor && a == b)
+				bits[bit] = a;
+		}
+		break;
+	}
+	case SourceOp::Not:
+		std::transform(first.begin(), first.begin() + value.bits, bits.begin(), [](MoveBit bit) { return bit.Invert(); });
+		break;
+	default:
+		break;
+	}
+	return bits;
+}
+
+MoveAddress MoveValueProof::Address(SourceValueId id, uint16_t width)
+{
+	if (!width)
+		return {};
+	const auto key = std::make_pair(id, width);
+	const auto cached = addresses_.find(key);
+	if (cached != addresses_.end())
+		return cached->second;
+	MoveAddress form;
+	const auto &value = ir_.values.at(id.index);
+	if (width > value.bits)
+		throw UnprovedMove{"The scalar move address would require extending a narrower value"};
+	const auto reg = std::find(block_.input.registers.begin(), block_.input.registers.end(), id);
+	const auto argument = [&](size_t index) { return value.operands.at(index); };
+	const auto literal = Literal(id);
+	if (reg != block_.input.registers.end()) {
+		const size_t index = std::distance(block_.input.registers.begin(), reg);
+		form.coefficients[index] = 1;
+		form.required_bits[index] = MoveMask(width);
+	} else if (literal.known) {
+		form.constant = literal.bits & MoveMask(width);
+	} else if (value.operation == SourceOp::ImageAddress) {
+		form.coefficients.back() = 1;
+		form.constant = value.immediate & MoveMask(width);
+	} else if ((value.operation == SourceOp::Slice && !value.immediate) ||
+		((value.operation == SourceOp::ZeroExtend || value.operation == SourceOp::SignExtend) &&
+			width <= ir_.values.at(argument(0).index).bits)) {
+		form = Address(argument(0), width);
+	} else if (value.operation == SourceOp::Add || value.operation == SourceOp::Subtract) {
+		const uint64_t sign = value.operation == SourceOp::Add ? 1 : UINT64_MAX;
+		form = Address(argument(0), width);
+		form.Add(Address(argument(1), width), sign, width);
+		if (value.operands.size() == 3) {
+			const auto carry = Literal(argument(2));
+			if (!carry.known)
+				throw UnprovedMove{"The scalar move address uses a variable carry or borrow"};
+			form.constant = (form.constant + sign * carry.bits) & MoveMask(width);
+		}
+	} else if (value.operation == SourceOp::ShiftLeft) {
+		const auto count = Literal(argument(1));
+		if (!count.known)
+			throw UnprovedMove{"The scalar move uses a variable shift in its address"};
+		const uint16_t shift = count.bits & (value.bits == 64 ? 63 : 31);
+		if (shift < width)
+			form.Add(Address(argument(0), width - shift), uint64_t(1) << shift, width);
+	} else if (value.operation == SourceOp::MulLow) {
+		const auto left = Literal(argument(0));
+		const auto right = Literal(argument(1));
+		if (!left.known && !right.known)
+			throw UnprovedMove{"The scalar move uses a product of variable values in its address"};
+		// The IR multiplication needs the full input even when only some low
+		// input bits contribute to the concrete result.
+		form.Add(Address(left.known ? argument(1) : argument(0), value.bits), left.known ? left.bits : right.bits, width);
+	} else if (value.operation == SourceOp::And) {
+		const auto left = Literal(argument(0));
+		const auto right = Literal(argument(1));
+		const uint64_t mask = MoveMask(width);
+		const bool left_all = left.known && (left.bits & mask) == mask;
+		const bool right_all = right.known && (right.bits & mask) == mask;
+		if (left_all || right_all)
+			form = Address(left_all ? argument(1) : argument(0), width);
+		else if ((!left.known || (left.bits & mask)) && (!right.known || (right.bits & mask)))
+			throw UnprovedMove{"The scalar move address has a non-affine mask"};
+	} else {
+		throw UnprovedMove{"The scalar move address does not have a local affine certificate"};
+	}
+	addresses_.emplace(key, form);
+	return form;
+}
+
+void MoveValueProof::MatchAddress(SourceValueId id, uint16_t width, const MoveAddress &expected, const char *reason, const char *detail)
+{
+	const auto actual = Address(id, width);
+	Require(actual.constant == expected.constant && actual.coefficients == expected.coefficients, reason, detail);
+	for (size_t i = 0; i < actual.required_bits.size(); ++i) {
+		uint64_t coefficient = expected.coefficients[i];
+		uint64_t needed = MoveMask(width);
+		while (coefficient && !(coefficient & 1)) {
+			coefficient >>= 1;
+			needed >>= 1;
+		}
+		if (actual.required_bits[i] & ~(coefficient ? needed : 0))
+			throw UnprovedMove{"The scalar move address may depend on additional undefined register bits"};
+	}
+}
+
+void MoveValueProof::MatchBits(SourceValueId id, uint16_t first, uint16_t end, const Bits &expected, const char *reason, const char *detail)
+{
+	if (first == end)
+		return;
+	const auto &actual = Project(id);
+	bool complete = true;
+	for (uint16_t bit = first; bit < end; ++bit) {
+		if (actual[bit].known && expected[bit].known)
+			Require(actual[bit] == expected[bit], reason, detail);
+		else
+			complete = false;
+	}
+	if (!complete)
+		throw UnprovedMove{"The scalar move uses an SSA value without a local bit transfer certificate"};
+}
+
 struct Verification {
 	const SourceRegionIR &ir;
 	const RegionOwnershipPlan &ownership;
@@ -113,6 +419,8 @@ struct Verification {
 	std::map<uint32_t, std::vector<const RegionControlEdge *>> cleanup_control;
 	std::set<SourceValueId> restored_stacks;
 	bool unbound = false;
+	uint32_t unproved_move_rva = 0;
+	const char *unproved_move = nullptr;
 
 	Verification(const SourceRegionIR &ir, const RegionOwnershipPlan &ownership, const SourceAnalysis &source)
 		: ir(ir), ownership(ownership), source(source) {}
@@ -120,7 +428,7 @@ struct Verification {
 	void CheckEdge(const SourceEdge &edge);
 	void CheckEntries();
 	void CheckBlock(const SourceBlock &block);
-	void CheckScalarMoveMemory(const SourceBlock &block, const SourceInstruction &original) const;
+	void CheckScalarMove(const SourceBlock &block, const SourceInstruction &original);
 	void CheckPhiBindings(const SourceBlock &block, const std::set<SourceEdgeId> &edges) const;
 	const SourceState &IncomingState(const SourceEdge &edge) const;
 	void CheckValue(const SourceValue &value, SourceValueId id) const;
@@ -805,30 +1113,168 @@ void Verification::CheckPhiBindings(const SourceBlock &block, const std::set<Sou
 	}
 }
 
-void Verification::CheckScalarMoveMemory(const SourceBlock &block, const SourceInstruction &original) const
+void Verification::CheckScalarMove(const SourceBlock &block, const SourceInstruction &original)
 {
 	if ((original.opcode != cmMov && original.opcode != cmMovzx) || (original.options & roLockPrefix))
 		return;
 
 	const auto &destination = original.operands[0];
 	const auto &input = original.operands[1];
-	const auto integer_register = [](const SourceOperand &operand) {
+	const auto is_register = [](const SourceOperand &operand) {
 		return operand.native_kind == otRegistr || operand.native_kind == otHiPartRegistr;
 	};
-	const bool load = integer_register(destination) && (input.native_kind & otMemory);
+	const auto high_byte = [](const SourceOperand &operand) { return operand.native_kind == otHiPartRegistr; };
+	const bool load = is_register(destination) && (input.native_kind & otMemory);
 	const bool store = original.opcode == cmMov && (destination.native_kind & otMemory) &&
-		(integer_register(input) || input.native_kind == otValue);
+		(is_register(input) || input.native_kind == otValue);
+	const bool immediate = original.opcode == cmMov && input.native_kind == otValue;
+	const bool has_memory = load || store;
 	const auto &memory = load ? input : destination;
-	if ((!load && !store) || !ScalarWidth(memory.width))
+	if (!has_memory && (!is_register(destination) || (!is_register(input) && !immediate)))
 		return;
 
-	Require(!block.origin.substep && block.effects.size() == 1, "source-scalar-move-memory",
-		"An original scalar memory move requires exactly one effect in its primary block");
-	const auto &effect = ir.effects.at(block.effects.front().index);
-	Require(effect.kind == (load ? SourceEffectKind::Load : SourceEffectKind::Store) &&
-		effect.contract.width == memory.width && effect.contract.order == SourceMemoryOrder::ProgramOrder &&
-		effect.contract.required_alignment == 1, "source-scalar-move-memory",
-		"The scalar memory effect must match the original move direction and operand width, execute in program order and allow unaligned access");
+	const SourceEffect *effect = nullptr;
+	SourceValueId loaded;
+	if (has_memory) {
+		Require(!block.origin.substep && block.effects.size() == 1, "source-scalar-move-memory",
+			"An original scalar memory move requires exactly one effect in its primary block");
+		effect = &ir.effects.at(block.effects.front().index);
+		Require(effect->kind == (load ? SourceEffectKind::Load : SourceEffectKind::Store) &&
+			effect->contract.width == memory.width && effect->contract.order == SourceMemoryOrder::ProgramOrder &&
+			effect->contract.required_alignment == 1, "source-scalar-move-memory",
+			"The scalar memory effect must match the original move direction and operand width, execute in program order and allow unaligned access");
+		if (load) {
+			const auto normal = std::find_if(effect->outcomes.begin(), effect->outcomes.end(), [](const SourceEffectOutcome &outcome) {
+				return outcome.kind == SourceOutcome::Normal;
+			});
+			loaded = normal->results.front();
+		}
+	} else {
+		Require(!block.origin.substep && block.effects.empty(), "source-scalar-move-effect",
+			"An original register or immediate move has no memory effect or instruction substep");
+	}
+	const auto cleanup = ownership.local_cleanups.find(original.rva);
+	if (cleanup != ownership.local_cleanups.end() && cleanup->second.exceptional)
+		return; // The funclet uses the separately witnessed parent frame mapping.
+
+	try {
+		const auto valid_register = [&](const SourceOperand &operand) {
+			return !is_register(operand) || (operand.reg < block.input.registers.size() &&
+				(!high_byte(operand) || (operand.reg < 4 && operand.width == 8)));
+		};
+		const uint16_t data_width = immediate ? destination.width : input.width;
+		const bool valid_widths = ScalarWidth(destination.width) && ScalarWidth(data_width) &&
+			(original.opcode == cmMov ? data_width == destination.width :
+				(data_width == 8 || data_width == 16) && data_width <= destination.width);
+		if (!valid_register(input) || !valid_register(destination) || !valid_widths)
+			throw UnprovedMove{"The original scalar move has an unsupported operand encoding"};
+
+		MoveValueProof proof(ir, block, effect, loaded);
+		MoveValueProof::Bits zero;
+		zero.fill(MoveBit::Constant(false));
+
+		if (effect) {
+			const uint16_t width = memory.address_width;
+			const bool base = (memory.native_kind & otBaseRegistr) != 0;
+			const bool index = (memory.native_kind & otRegistr) != 0;
+			const bool displacement = (memory.native_kind & otValue) != 0;
+			const uint16_t address_kinds = otMemory | otBaseRegistr | otRegistr | otValue;
+			if ((width != 32 && width != 64) || (memory.native_kind & ~address_kinds) ||
+				(base && memory.base_reg >= block.input.registers.size()) ||
+				(index && (memory.reg >= block.input.registers.size() || memory.scale_shift > 3)) ||
+				original.segment == segFS || original.segment == segGS)
+				throw UnprovedMove{"The original scalar move has an unsupported effective address"};
+
+			MoveAddress address;
+			if (base)
+				++address.coefficients[memory.base_reg];
+			if (index)
+				address.coefficients[memory.reg] += uint64_t(1) << memory.scale_shift;
+			address.constant = displacement ? memory.value : 0;
+			if (memory.has_absolute_address || memory.has_relocation) {
+				if (base || index || !displacement ||
+					(memory.has_relocation && (memory.has_absolute_address || memory.image_base_relocation_width != width ||
+						memory.value_width != width)))
+					throw UnprovedMove{"The original scalar move effective address has an unsupported relocation"};
+				address.coefficients.back() = 1;
+				address.constant -= source.preferred_image_base;
+			}
+			address.constant &= MoveMask(width);
+			const char *reason = "source-scalar-move-address";
+			proof.MatchAddress(effect->address, width, address, reason, "The scalar move uses a different effective address");
+			proof.MatchBits(effect->address, width, 64, zero, reason, "The scalar move does not zero-extend its 32-bit effective address");
+
+			MoveValueProof::Bits enabled{};
+			enabled[0] = MoveBit::Constant(true);
+			for (const auto &outcome : effect->outcomes) {
+				if (outcome.condition.valid())
+					proof.MatchBits(outcome.condition, 0, 1, enabled, "source-scalar-move-outcome",
+						"The scalar move suppresses an original memory outcome");
+			}
+		}
+
+		const uint16_t relocation = immediate && input.has_relocation ? input.image_base_relocation_width : 0;
+		if (immediate && input.has_relocation &&
+			((relocation != 32 && relocation != 64) || relocation != input.value_width || relocation > data_width))
+			throw UnprovedMove{"The original scalar move immediate has an unsupported relocation"};
+		uint64_t literal = input.value;
+		if (immediate && input.value_width && input.value_width < data_width &&
+			(literal & (uint64_t(1) << (input.value_width - 1))))
+			literal |= ~MoveMask(input.value_width);
+		const auto data_bit = [&](uint16_t bit) {
+			if (immediate)
+				return MoveBit::Constant((literal >> bit) & 1);
+			if (load)
+				return MoveBit::From(loaded, bit);
+			return MoveBit::From(block.input.registers[input.reg], bit + (high_byte(input) ? 8 : 0));
+		};
+		const auto match_data = [&](SourceValueId id, uint16_t bits, MoveValueProof::Bits &expected, const char *reason, const char *detail) {
+			if (relocation) {
+				MoveAddress linked;
+				linked.coefficients.back() = 1;
+				linked.constant = (input.value - source.preferred_image_base) & MoveMask(relocation);
+				proof.MatchAddress(id, relocation, linked, reason, detail);
+				if (relocation < data_width) {
+					const auto sign = proof.Project(id)[relocation - 1];
+					std::fill(expected.begin() + relocation, expected.begin() + data_width, sign);
+				}
+			}
+			proof.MatchBits(id, relocation, bits, expected, reason, detail);
+		};
+		if (store) {
+			MoveValueProof::Bits expected{};
+			for (uint16_t bit = 0; bit < data_width; ++bit)
+				expected[bit] = data_bit(bit);
+			match_data(effect->arguments.front(), data_width, expected, "source-scalar-move-store",
+				"The scalar move writes a different value to memory");
+		}
+		ForMachinePort(block.output, ir.tracks_xmm, [&](MachinePort port) {
+			if (port.kind == MachinePort::Token)
+				return; // CheckEffect has already validated the normal token.
+			const auto before = port.Value(block.input);
+			const auto after = port.Value(block.output);
+			const bool writes = !store && port.kind == MachinePort::Register && port.index == destination.reg;
+			if (!writes) {
+				if (after != before) {
+					const auto detail = "The scalar move changes " + port.Name();
+					proof.MatchBits(after, 0, ir.values.at(before.index).bits, proof.Project(before), "source-scalar-move-state", detail.c_str());
+				}
+				return;
+			}
+			const uint16_t low = high_byte(destination) ? 8 : 0;
+			auto expected = destination.width >= 32 ? zero : proof.Project(before);
+			for (uint16_t bit = 0; bit < destination.width; ++bit)
+				expected[low + bit] = bit < data_width ? data_bit(bit) : MoveBit::Constant(false);
+			const auto detail = "The scalar move writes incorrect bits to " + port.Name();
+			match_data(after, 64, expected, "source-scalar-move-result", detail.c_str());
+		});
+		result.checked_scalar_move_rvas.push_back(original.rva);
+	} catch (const UnprovedMove &failure) {
+		if (!unproved_move || original.rva < unproved_move_rva) {
+			unproved_move = failure.detail;
+			unproved_move_rva = original.rva;
+		}
+	}
 }
 
 void Verification::CheckBlock(const SourceBlock &block)
@@ -885,7 +1331,7 @@ void Verification::CheckBlock(const SourceBlock &block)
 	}
 	Require(block.output.token == token, "source-output-token", "A block output bypasses its last effect token");
 	CheckLocalCleanup(block);
-	CheckScalarMoveMemory(block, original->second);
+	CheckScalarMove(block, original->second);
 	++result.checked_blocks;
 }
 
@@ -1011,11 +1457,17 @@ void Verification::Check()
 	CheckReachability();
 	CheckBlockCoverage();
 	CheckEffectCoverage();
-	result.rva = 0;
-	result.status = unbound ? SourceVerificationStatus::UnresolvedBoundary : SourceVerificationStatus::VerifiedStructure;
-	if (unbound) {
+	result.rva = unproved_move_rva;
+	if (unproved_move) {
+		result.status = SourceVerificationStatus::UnprovedSemantics;
+		result.reason = "source-scalar-move-unproved";
+		result.detail = unproved_move;
+	} else if (unbound) {
+		result.status = SourceVerificationStatus::UnresolvedBoundary;
 		result.reason = "source-boundary-unresolved";
 		result.detail = "An external effect or dynamic continuation still requires a proof";
+	} else {
+		result.status = SourceVerificationStatus::VerifiedStructure;
 	}
 }
 
@@ -1033,6 +1485,9 @@ SourceVerification VerifySourceStructure(const SourceRegionIR &region, const Reg
 		verification.result.reason = "source-id-range";
 		verification.result.detail = "A source reference is outside its declared storage";
 	}
+	auto &moves = verification.result.checked_scalar_move_rvas;
+	std::sort(moves.begin(), moves.end());
+	moves.erase(std::unique(moves.begin(), moves.end()), moves.end());
 	return std::move(verification.result);
 }
 

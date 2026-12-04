@@ -780,6 +780,8 @@ SourceOperand CaptureOperand(const IntelOperand &operand)
 	result.scale_shift = operand.scale_registr;
 	result.has_absolute_address = operand.is_large_value;
 	result.has_relocation = operand.fixup || operand.relocation;
+	if (operand.fixup && !operand.relocation && operand.fixup->type() == ftHighLow)
+		result.image_base_relocation_width = BitWidth(operand.fixup->size());
 	result.has_encoded_value = operand.value_pos != 0;
 	return result;
 }

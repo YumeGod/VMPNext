@@ -494,7 +494,8 @@ std::string SourceOwnershipJson(const BuildResult &result, const std::string &id
 					",\"scale_shift\":" + std::to_string(operand.scale_shift) + ",\"value\":" + JsonString(std::to_string(operand.value)) +
 					",\"absolute\":" + (operand.has_absolute_address ? "true" : "false") +
 					",\"encoded_value\":" + (operand.has_encoded_value ? "true" : "false") +
-					",\"relocated\":" + (operand.has_relocation ? "true" : "false") + "}";
+					",\"relocated\":" + (operand.has_relocation ? "true" : "false") +
+					",\"image_base_relocation_width\":" + std::to_string(operand.image_base_relocation_width) + "}";
 			});
 		}
 		text += '}';
@@ -953,8 +954,13 @@ std::string SourceLiftJson(const BuildResult &result, const std::string &id)
 	if (result.source_verifications) {
 		size_t region_index = 0;
 		AppendArray(json, *result.source_verifications, [&](std::string &text, const SourceVerification &verification) {
-			const char *status = verification.status == SourceVerificationStatus::VerifiedStructure ? "verified-structure" :
-				(verification.status == SourceVerificationStatus::UnresolvedBoundary ? "unresolved-boundary" : "invalid-structure");
+			const char *status = "invalid-structure";
+			switch (verification.status) {
+			case SourceVerificationStatus::VerifiedStructure: status = "verified-structure"; break;
+			case SourceVerificationStatus::UnresolvedBoundary: status = "unresolved-boundary"; break;
+			case SourceVerificationStatus::UnprovedSemantics: status = "unproved-semantics"; break;
+			case SourceVerificationStatus::InvalidStructure: break;
+			}
 			text += "{\"region\":" + StringValue(result.source_regions->at(region_index++).region_id) +
 				",\"scope\":\"original-ssa-and-control-flow\",\"status\":" + JsonString(status) +
 				",\"rva\":" + (verification.rva ? std::to_string(verification.rva) : "null") +
@@ -964,7 +970,9 @@ std::string SourceLiftJson(const BuildResult &result, const std::string &id)
 				",\"checked_effects\":" + std::to_string(verification.checked_effects) +
 				",\"owned_instructions\":" + std::to_string(verification.owned_instructions) +
 				",\"checked_instructions\":" + std::to_string(verification.checked_instructions) +
-				",\"declared_effects\":" + std::to_string(verification.declared_effects) + "}";
+				",\"declared_effects\":" + std::to_string(verification.declared_effects) + ",\"checked_scalar_move_rvas\":";
+			AppendRvas(text, verification.checked_scalar_move_rvas);
+			text += '}';
 		});
 	} else {
 		json += "null";

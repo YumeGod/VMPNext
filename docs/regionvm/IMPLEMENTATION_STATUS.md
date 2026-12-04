@@ -346,6 +346,14 @@ M3.2 的源结构核对现在从原程序的指令归属清单出发，要求每
 
 ## 源语义与外部调用
 
+正式编译器现逐条核对原始普通整数 MOV/MOVZX 的数据传送。它从块入口的寄存器和该次访存结果推导有效地址、待写值、目标寄存器的每一位，以及应当保留的其他寄存器和标志。局部证明完成的原指令地址列于 `source-lift.json` 的 `checked_scalar_move_rvas`。错误的地址或数据会被拒绝。遇到无法建立局部等价关系的普通搬运指令，严格请求以 `source-scalar-move-unproved` 停止。另有独立帧合同的异常清理路径不在这份指令清单中。
+
+主仓注册版 x64 Debug 处理真实的 `UpdateRecordWindow` 工程时，反汇编中的 11 条 MOV/MOVZX 全部出现在核对清单里。该函数先用带比例的索引更新缓冲区，再按相对指令指针的地址读取全局值，同时包含 AH 部分寄存器写入和符号扩展的立即数。原 DLL 用三个合法索引执行，三个返回值和每次调用后的全部 64 个缓冲字节都与独立计算一致。构建侧工具在同一份当次 CLI 存档上从原始 PE 字节和源 SSA 分别计算，将映像基址作为共同符号输入，证明全部 12 条指令的正常访存与返回，并逐一验证 9 个可能的首次访存失败位置。另一个既有双区域工程的 8 个入口合计核对了 24 条普通 MOV/MOVZX。两个严格请求均在后端以 `backend-not-ready` 退出，原目标文件得到保留。
+
+本轮 CLI 为 28,306,944 字节，最终一次成功的增量 Debug 构建用时 2.427 秒。27 项直接相关的 Debug 单测通过，其中一项确认了即使没有后续指令读取结果，也必须处理实际调度中可能失败的运算。首次合并构建因 C++14 不支持 `std::optional` 失败，该次尝试目录中的 CLI 是较早的二进制，已从整段验证证据中排除。成功构建、源存档、求解输入、原生观测与旧版反例见 `tmp/regionvm/ordinary-move-state-dev-01/main-debug-console.json`、`main-debug-unit.xml`、`final-cli/result.json`、`final-proof/proof.json`、`native-reviewed.json` 及 `before-proof/proof.json`。完整编译与回放命令随工程包保存。数据搬运局部证明和该直线业务函数的证明覆盖不同范围。普通分支、循环、跨调用异常及任意整区仍待验收。
+
+AMD64 原始指令解码现在按实际地址宽度读取 ModR/M。64 位模式下带 32 位地址前缀的寄存器间接寻址与指令指针相对寻址各自消费正确的位移字节，A0–A3 的直接内存操作数也记录地址宽度。四项静态译码检查中，旧版三项失败，主仓 x64 Debug 的四项均通过。举例而言，旧版将三字节的普通寄存器间接读取误记为七字节，又将八字节的指令指针相对 MOVZX 误记为四字节。对不同的普通数组业务 DLL，注册 CLI 读出的 12 处原始指令边界与反汇编全部一致。低地址原始 DLL 的原生执行没有取得证据。译码日志、Debug 构建计时、普通业务 CLI 结果分别在 `tmp/regionvm/ordinary-move-state-dev-01/decoder-build/` 和 `decoder-cli/result.json`。[AMD64 指令编码手册 §1.7.3](https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/24594.pdf#page=67)
+
 正常 Debug CLI 现在将原始 PE 解码结果交给源结构验证器。对显式从内存读取的标量 MOV、MOVZX，以及将寄存器或立即数写入内存的标量 MOV，每条原指令应当恰有一次相应方向和宽度的普通有序访问，允许未对齐。把原来的一字节读取换成两字节读取、写操作、零次访问或两次访问，或人为要求两字节对齐，都会在该原指令地址得到 `source-scalar-move-memory`。主仓 x64 Debug 的 18 项源 IR 测试通过。注册 CLI 从普通项目入口处理同一原始 DLL 的 8 个入口，两个区域覆盖 32 条指令。严格模式随后以 `backend-not-ready` 退出，保留了原有目标。构建命令、计时、测试和源存档见 `tmp/regionvm/scalar-memory-prefix-dev-01/main-debug-console.json`、`main-debug-unit.xml` 和 `main/ordinary-input/result.json`。
 
 同一次 Debug 构建的源存档还可以用 `verify_straightline_source.py --memory-faults` 逐入口核对成功访问和首次失败。工具分别从原始 PE 字节和 SSA 推导 8、16、32、64 位标量读写，在共享的初始字节数组上按顺序计算，允许两个指针部分或完全重叠。任意一次访问失败时，它比较失败请求的位置、读写方向、宽度、地址、待写值和此前已经生效的写入。主仓用锁定的 Z3 5.3.3 对 8 个入口的正常路径和 32 个可能的首次失败位置逐一求解，各自的输入域均可满足，各项差异查询均无解。普通原 DLL 的 26 次实际调用也按字节核对了成功读写。失败路径使用符号模型，Windows 实际异常地址、寄存器现场和展开仍待验证。

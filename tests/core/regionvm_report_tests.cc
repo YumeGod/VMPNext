@@ -239,6 +239,7 @@ TEST(RegionVMReportTest, RecordsOriginalSourceStructureCoverage)
 	verification.owned_instructions = 2;
 	verification.checked_instructions = 2;
 	verification.declared_effects = 4;
+	verification.checked_scalar_move_rvas = {0x1000, 0x1008};
 	result.source_verifications = verifications;
 
 	std::string error;
@@ -253,6 +254,7 @@ TEST(RegionVMReportTest, RecordsOriginalSourceStructureCoverage)
 	EXPECT_NE(std::string::npos, row.find("\"status\":\"verified-structure\""));
 	EXPECT_NE(std::string::npos, row.find("\"checked_blocks\":3,\"checked_edges\":7,\"checked_effects\":4"));
 	EXPECT_NE(std::string::npos, row.find("\"owned_instructions\":2,\"checked_instructions\":2,\"declared_effects\":4"));
+	EXPECT_NE(std::string::npos, row.find("\"checked_scalar_move_rvas\":[4096,4104]"));
 }
 
 TEST(RegionVMReportTest, AssociatesOnlyAUniqueOriginalSourceOwnerWithTheMemberFailure)

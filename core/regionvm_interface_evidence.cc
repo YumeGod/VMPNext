@@ -1097,7 +1097,7 @@ SynchronousCalleeEvidence InspectSynchronousCallee(PEArchitecture &image, const 
 	if (!AnalyzeSourceImage(image, snapshot, selection, {}, source, error) || !BuildSynchronousWrapper(source, entry, ownership, proof, callback != nullptr))
 		return proof;
 	if (!LiftSourceRegions(source, ownership, regions, error, SourceLiftMode::SynchronousCallback) || regions.size() != 1 ||
-		VerifySourceStructure(regions.front(), ownership, source).status == SourceVerificationStatus::InvalidStructure ||
+		VerifySourceStructure(regions.front(), ownership, source).Failed() ||
 		!ProveSynchronousWrapper(source, regions.front(), shape, callback ? &callback_shape : nullptr, callback ? callback->argument : 0, proof) ||
 		(!callback && !proof.unwind_divides.empty()))
 		return {};

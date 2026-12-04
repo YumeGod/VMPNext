@@ -813,6 +813,320 @@ TEST(RegionVMSourceIRTest, VerifiesMemoryMovesAgainstOriginalOperand)
 	}
 }
 
+TEST(RegionVMSourceIRTest, ProvesScalarMoveEffectiveAddressesAtTheRuntimeImageBase)
+{
+	constexpr uint64_t preferred = 0x140000000ull;
+	constexpr uint64_t dynamic = 0x1ffff0000ull;
+	constexpr uint64_t absolute = preferred + 0x4000;
+	constexpr uint64_t stack = 0x5000;
+	struct Form {
+		std::vector<uint8_t> bytes;
+		uint16_t address_width;
+		uint16_t kind;
+		uint64_t operand;
+		bool ip_relative;
+		uint16_t relocation;
+		uint64_t effective;
+		bool doubled = false;
+	};
+	const Form forms[] = {
+		{{0x48, 0x8b, 0x44, 0x91, 0xf8}, 64, otMemory | otBaseRegistr | otRegistr | otValue,
+			UINT64_MAX - 7, false, 0, 0x1111111200000005ull},
+		{{0x67, 0x8b, 0x44, 0x91, 0xf8}, 32, otMemory | otBaseRegistr | otRegistr | otValue,
+			UINT64_MAX - 7, false, 0, 5},
+		{{0x67, 0x8b, 0x44, 0x09, 0xf8}, 32, otMemory | otBaseRegistr | otRegistr | otValue,
+			UINT64_MAX - 7, false, 0, 0xfffffff2u, true},
+		{{0x48, 0x8b, 0x04, 0x25, 0xf8, 0xff, 0xff, 0xff}, 64, otMemory | otValue,
+			UINT64_MAX - 7, false, 0, UINT64_MAX - 7},
+		{{0x48, 0x8b, 0x05, 0xf8, 0xff, 0xff, 0xff}, 64, otMemory | otValue,
+			preferred + port_entry_rva - 1, true, 0, dynamic + port_entry_rva - 1},
+		{{0x67, 0x8b, 0x05, 0xf8, 0xff, 0xff, 0xff}, 32, otMemory | otValue,
+			preferred + port_entry_rva - 1, true, 0, uint32_t(dynamic + port_entry_rva - 1)},
+		{{0x48, 0xa1, 0, 0x40, 0, 0x40, 1, 0, 0, 0}, 64, otMemory | otValue,
+			absolute, false, 0, absolute},
+		{{0x48, 0xa1, 0, 0x40, 0, 0x40, 1, 0, 0, 0}, 64, otMemory | otValue,
+			absolute, false, 64, dynamic + 0x4000},
+		{{0x67, 0xa1, 0, 0x40, 0, 0x40}, 32, otMemory | otValue,
+			uint32_t(absolute), false, 32, uint32_t(dynamic + 0x4000)},
+	};
+	struct MoveMemory : SourceEnvironment {
+		SourceEffectReply Perform(const SourceEffectRequest &request) override
+		{
+			SourceEffectReply reply;
+			reply.outcome = SourceOutcome::Normal;
+			reply.results.emplace_back(request.effect->contract.width,
+				request.address == 0x5000 ? 0x2000 : 0x89abcdef, UINT64_MAX);
+			return reply;
+		}
+	} environment;
+	for (const auto &form : forms) {
+		SCOPED_TRACE(std::distance(forms, &form));
+		SourceInstruction original;
+		original.opcode = cmMov;
+		original.bytes = form.bytes;
+		original.opcode_offset = 1;
+		auto &reg = original.operands[0];
+		reg.native_kind = otRegistr;
+		reg.reg = regEAX;
+		reg.width = form.address_width;
+		auto &memory = original.operands[1];
+		memory.width = reg.width;
+		memory.native_kind = form.kind;
+		memory.address_width = form.address_width;
+		memory.value_width = form.relocation;
+		memory.has_absolute_address = form.ip_relative;
+		memory.has_relocation = form.relocation != 0;
+		memory.image_base_relocation_width = form.relocation;
+		memory.value = form.operand;
+		memory.base_reg = regECX;
+		memory.reg = form.doubled ? regECX : regEDX;
+		memory.scale_shift = form.doubled ? 0 : 2;
+		PortFlow fixture(original);
+		fixture.source.preferred_image_base = preferred;
+		std::vector<SourceRegionIR> regions;
+		ProjectError error;
+		ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
+		const auto verified = VerifySourceStructure(regions.front(), fixture.ownership, fixture.source);
+		ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, verified.status) << verified.detail;
+		EXPECT_EQ((std::vector<uint32_t>{port_entry_rva}), verified.checked_scalar_move_rvas);
+
+		SourceExecutionInput input;
+		input.image_base = dynamic;
+		input.entry_rva = port_entry_rva;
+		input.state.registers.fill({64, UINT64_MAX, UINT64_MAX});
+		input.state.flags.fill({1, 1, 1});
+		input.state.rflags_rest = {64, 0x202, UINT64_MAX};
+		input.state.registers[regESP].value = stack;
+		input.state.registers[regECX].value = 0x11111111fffffffdull;
+		input.state.registers[regEDX].value = 4;
+		// SIB scaling discards this bit before the effective address is observed.
+		input.state.registers[memory.reg].defined_mask &= ~(uint64_t(1) << (form.address_width - 1));
+		const auto replay = ExecuteSourceRegion(regions.front(), input, environment);
+		ASSERT_EQ(SourceExecutionStatus::Returned, replay.status) << replay.detail;
+		ASSERT_EQ(2u, replay.effects.size());
+		EXPECT_EQ(form.effective, replay.effects.front().address);
+		EXPECT_EQ(0x89abcdefu, replay.state.registers[regEAX].value);
+		EXPECT_EQ(UINT64_MAX, replay.state.registers[regEAX].defined_mask);
+	}
+}
+
+TEST(RegionVMSourceIRTest, RejectsCoherentButDifferentScalarMoveDataAndState)
+{
+	SourceInstruction load;
+	load.opcode = cmMov;
+	load.bytes = {0x8a, 0x64, 0x91, 0xf8}; // mov ah, [rcx + rdx*4 - 8]
+	auto &destination = load.operands[0];
+	destination.native_kind = otHiPartRegistr;
+	destination.width = 8;
+	auto &memory = load.operands[1];
+	memory.native_kind = otMemory | otBaseRegistr | otRegistr | otValue;
+	memory.width = 8;
+	memory.address_width = 64;
+	memory.base_reg = regECX;
+	memory.reg = regEDX;
+	memory.scale_shift = 2;
+	memory.value = UINT64_MAX - 7;
+	PortFlow fixture(load);
+	std::vector<SourceRegionIR> regions;
+	ProjectError error;
+	ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
+	const auto region = regions.front();
+	const auto check = [&](const SourceRegionIR &actual, const char *reason) {
+		const auto result = VerifySourceStructure(actual, fixture.ownership, fixture.source);
+		EXPECT_EQ(SourceVerificationStatus::InvalidStructure, result.status);
+		EXPECT_EQ(reason, result.reason) << result.detail;
+		EXPECT_EQ(port_entry_rva, result.rva);
+		EXPECT_TRUE(result.checked_scalar_move_rvas.empty());
+	};
+	for (const size_t change : {0, 1, 2}) {
+		auto different = load;
+		auto &address = different.operands[1];
+		if (change == 0) {
+			address.base_reg = regEBX;
+			different.bytes[2] = 0x93;
+		} else if (change == 1) {
+			address.reg = regEBX;
+			different.bytes[2] = 0x99;
+		} else {
+			address.value += 1;
+			different.bytes[3] = 0xf9;
+		}
+		const PortFlow altered(different);
+		ASSERT_TRUE(LiftSourceRegions(altered.source, altered.ownership, regions, error)) << error.detail;
+		check(regions.front(), "source-scalar-move-address");
+	}
+	auto wrong = region;
+	auto &first = wrong.blocks.front();
+	const auto destination_id = first.output.registers[regEAX];
+	auto &insert = wrong.values.at(destination_id.index);
+	ASSERT_EQ(SourceOp::Insert, insert.operation);
+	insert.operands[0] = first.input.registers[regEBX];
+	check(wrong, "source-scalar-move-result");
+
+	wrong = region;
+	auto &block = wrong.blocks.front();
+	const auto direct = block.outgoing.back();
+	ASSERT_EQ(SourceEdgeRole::Direct, wrong.edges.at(direct.index).role);
+	block.output.flags[0] = block.input.flags[1];
+	auto &successor = wrong.blocks.back();
+	PhiInput(successor, successor.input.flags[0], direct).value = block.output.flags[0];
+	check(wrong, "source-scalar-move-state");
+
+	wrong = region;
+	auto &guarded = wrong.effects.front().outcomes.front();
+	guarded.condition = wrong.blocks.front().input.flags[0];
+	wrong.edges.at(guarded.edge.index).guard = guarded.condition;
+	check(wrong, "source-scalar-move-outcome");
+
+	const auto address_id = region.effects.front().address;
+	wrong = region;
+	auto &address = wrong.values.at(address_id.index);
+	ASSERT_EQ(SourceOp::Add, address.operation);
+	std::swap(address.operands[0], address.operands[1]);
+	const auto equivalent = VerifySourceStructure(wrong, fixture.ownership, fixture.source);
+	EXPECT_EQ(SourceVerificationStatus::VerifiedStructure, equivalent.status) << equivalent.detail;
+	EXPECT_EQ((std::vector<uint32_t>{port_entry_rva}), equivalent.checked_scalar_move_rvas);
+
+	// 4*RDX plus bit zero of RDX must not certify the original 5*RDX term.
+	load.bytes[2] = 0x92; // mov ah, [rdx + rdx*4 - 8]
+	load.operands[1].base_reg = regEDX;
+	const PortFlow same_register(load);
+	ASSERT_TRUE(LiftSourceRegions(same_register.source, same_register.ownership, regions, error)) << error.detail;
+	auto &candidate = regions.front();
+	const auto candidate_address = candidate.effects.front().address;
+	auto &sum = candidate.values.at(candidate_address.index);
+	const auto base_id = sum.operands.front();
+	const auto scale_id = sum.operands.back();
+	auto &base = candidate.values.at(base_id.index);
+	ASSERT_EQ(SourceOp::Add, base.operation);
+	const auto displacement = base.operands.front();
+	base.operation = SourceOp::Slice;
+	base.bits = 1;
+	base.operands.erase(base.operands.begin());
+	sum.operands = {displacement, scale_id, base_id};
+	const auto unproved = VerifySourceStructure(candidate, same_register.ownership, same_register.source);
+	EXPECT_EQ(SourceVerificationStatus::UnprovedSemantics, unproved.status) << unproved.detail;
+	EXPECT_EQ("source-scalar-move-unproved", unproved.reason);
+	EXPECT_TRUE(unproved.Failed());
+	EXPECT_EQ(port_entry_rva, unproved.rva);
+	EXPECT_TRUE(unproved.checked_scalar_move_rvas.empty());
+}
+
+TEST(RegionVMSourceIRTest, ProvesScalarMoveStoreAndRegisterSources)
+{
+	SourceInstruction store;
+	store.opcode = cmMov;
+	store.bytes = {0x88, 0x21}; // mov [rcx], ah
+	store.operands[0].native_kind = otMemory | otRegistr;
+	store.operands[0].reg = regECX;
+	store.operands[0].width = 8;
+	store.operands[0].address_width = 64;
+	store.operands[1].native_kind = otHiPartRegistr;
+	store.operands[1].width = 8;
+	SourceInstruction copy;
+	copy.opcode = cmMovzx;
+	copy.bytes = {0x0f, 0xb6, 0xc4}; // movzx eax, ah
+	copy.operands[0].native_kind = otRegistr;
+	copy.operands[0].width = 32;
+	copy.operands[1] = store.operands[1];
+	const PortFlow fixture(std::vector<SourceInstruction>{store, copy});
+	std::vector<SourceRegionIR> regions;
+	ProjectError error;
+	ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
+	const auto verified = VerifySourceStructure(regions.front(), fixture.ownership, fixture.source);
+	ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, verified.status) << verified.detail;
+	EXPECT_EQ((std::vector<uint32_t>{port_entry_rva, port_entry_rva + 2}), verified.checked_scalar_move_rvas);
+
+	store.bytes[1] = 0x01;
+	store.operands[1].native_kind = otRegistr; // AL rather than AH
+	const PortFlow wrong_store(std::vector<SourceInstruction>{store, copy});
+	ASSERT_TRUE(LiftSourceRegions(wrong_store.source, fixture.ownership, regions, error)) << error.detail;
+	const auto bytes = VerifySourceStructure(regions.front(), fixture.ownership, fixture.source);
+	EXPECT_EQ(SourceVerificationStatus::InvalidStructure, bytes.status);
+	EXPECT_EQ("source-scalar-move-store", bytes.reason);
+	EXPECT_EQ(port_entry_rva, bytes.rva);
+
+	store = fixture.source.instructions.at(port_entry_rva);
+	copy.bytes[2] = 0xc0;
+	copy.operands[1].native_kind = otRegistr; // AL rather than AH
+	const PortFlow wrong_copy(std::vector<SourceInstruction>{store, copy});
+	ASSERT_TRUE(LiftSourceRegions(wrong_copy.source, fixture.ownership, regions, error)) << error.detail;
+	const auto register_bits = VerifySourceStructure(regions.front(), fixture.ownership, fixture.source);
+	EXPECT_EQ(SourceVerificationStatus::InvalidStructure, register_bits.status);
+	EXPECT_EQ("source-scalar-move-result", register_bits.reason);
+	EXPECT_EQ(port_entry_rva + 2, register_bits.rva);
+	EXPECT_EQ((std::vector<uint32_t>{port_entry_rva}), register_bits.checked_scalar_move_rvas);
+
+	store.bytes = {0x48, 0xc7, 0x01, 0, 0, 0, 0x80}; // mov qword ptr [rcx], sign-extended imm32
+	store.opcode_offset = 1;
+	store.operands[0].width = 64;
+	store.operands[1].native_kind = otValue;
+	store.operands[1].width = 64;
+	store.operands[1].value_width = 32;
+	store.operands[1].value = 0x80000000u;
+	const PortFlow literal_store(store);
+	ASSERT_TRUE(LiftSourceRegions(literal_store.source, literal_store.ownership, regions, error)) << error.detail;
+	auto &literal_region = regions.front();
+	const auto correct_literal = VerifySourceStructure(literal_region, literal_store.ownership, literal_store.source);
+	ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, correct_literal.status) << correct_literal.detail;
+	const auto argument = literal_region.effects.front().arguments.front();
+	literal_region.values.at(argument.index).immediate = 0x80000000u;
+	const auto wrong_literal = VerifySourceStructure(literal_region, literal_store.ownership, literal_store.source);
+	EXPECT_EQ(SourceVerificationStatus::InvalidStructure, wrong_literal.status);
+	EXPECT_EQ("source-scalar-move-store", wrong_literal.reason);
+}
+
+TEST(RegionVMSourceIRTest, RejectsUnconsumedPartialOperationInScalarMoveSchedule)
+{
+	SourceInstruction move;
+	move.opcode = cmMov;
+	move.bytes = {0x89, 0xd8}; // mov eax, ebx
+	move.operands[0].native_kind = move.operands[1].native_kind = otRegistr;
+	move.operands[0].width = move.operands[1].width = 32;
+	move.operands[0].reg = regEAX;
+	move.operands[1].reg = regEBX;
+	const PortFlow fixture(move);
+	std::vector<SourceRegionIR> regions;
+	ProjectError error;
+	ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
+	auto &region = regions.front();
+	ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(region, fixture.ownership, fixture.source).status);
+
+	auto &block = region.blocks.front();
+	uint32_t position = region.values.at(block.values.back().index).point.position + 1;
+	const SourceValueId zero(static_cast<uint32_t>(region.values.size()));
+	region.values.push_back({SourceValueKind::Bits, 64, SourceOp::Constant, {}, 0, {block.id, position++}});
+	const SourceValueId divide(static_cast<uint32_t>(region.values.size()));
+	region.values.push_back({SourceValueKind::Bits, 64, SourceOp::DivideQuotient,
+		{block.input.registers[regEAX], block.input.registers[regEDX], zero}, 0, {block.id, position++}});
+	block.values.push_back(zero);
+	block.values.push_back(divide);
+	for (const auto edge : block.outgoing)
+		region.edges.at(edge.index).from.position = position;
+
+	struct NoEffects : SourceEnvironment {
+		SourceEffectReply Perform(const SourceEffectRequest &) override
+		{
+			ADD_FAILURE() << "The divide must be evaluated before the return effect";
+			return {};
+		}
+	} environment;
+	SourceExecutionInput input;
+	input.entry_rva = port_entry_rva;
+	input.state.registers.fill({64, 0, UINT64_MAX});
+	input.state.flags.fill({1, 0, 1});
+	input.state.rflags_rest = {64, 0x202, UINT64_MAX};
+	for (const auto operation : {SourceOp::DivideQuotient, SourceOp::DivideRemainder}) {
+		region.values.at(divide.index).operation = operation;
+		EXPECT_EQ(SourceExecutionStatus::InvalidIR, ExecuteSourceRegion(region, input, environment).status);
+		const auto result = VerifySourceStructure(region, fixture.ownership, fixture.source);
+		EXPECT_EQ(SourceVerificationStatus::UnprovedSemantics, result.status) << result.detail;
+		EXPECT_EQ("source-scalar-move-unproved", result.reason);
+		EXPECT_EQ(port_entry_rva, result.rva);
+		EXPECT_TRUE(result.checked_scalar_move_rvas.empty());
+	}
+}
+
 TEST(RegionVMSourceIRTest, VerifiesAllOwnedOriginalInstructionBlocks)
 {
 	SourceInstruction nop;

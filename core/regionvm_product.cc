@@ -697,7 +697,7 @@ bool AnalyzeRegionVMArchitecture(IArchitecture &architecture, const CompileOptio
 		build.CheckCancellation();
 		build.source_verifications->push_back(VerifySourceStructure(region, *build.ownership_plan, *build.source_analysis));
 		const SourceVerification &result = build.source_verifications->back();
-		if (result.status == SourceVerificationStatus::InvalidStructure) {
+		if (result.Failed()) {
 			if (result.rva)
 				build.error.source.SetSite(region.region_id, result.rva);
 			const std::string selector = result.rva ? "Region=" + region.region_id + ", RVA=" + project_xml::FormatRva(result.rva) : region.region_id;

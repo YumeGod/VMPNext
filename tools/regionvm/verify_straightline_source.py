@@ -97,10 +97,12 @@ class OriginalImage:
 class Term:
     bits: int
     text: str
+    constant: int | None = None
 
 
 def literal(bits, value):
-    return Term(bits, f"(_ bv{value % (1 << bits)} {bits})")
+    value %= 1 << bits
+    return Term(bits, f"(_ bv{value} {bits})", value)
 
 
 def extract(value, offset, bits):
@@ -121,6 +123,10 @@ def extend(value, bits, signed=False):
 def binary(operation, a, b):
     require(a.bits == b.bits, "Incompatible bit-vector operands")
     return Term(a.bits, f"({operation} {a.text} {b.text})")
+
+
+def shift_left_constant(value, count):
+    return binary("bvmul", value, literal(value.bits, 1 << count))
 
 
 def concatenate(high, low):
@@ -152,14 +158,17 @@ class Formula:
                       "(set-option :smt.random_seed 0)", "(set-option :sat.random_seed 0)",
                       "(set-option :timeout 10000)", f"(declare-const initial_memory {ARRAY})"]
         self.registers = [Term(64, register) for register in REGISTERS]
-        self.lines.extend(f"(declare-const {reg.text} (_ BitVec 64))" for reg in self.registers)
+        self.image_base = Term(64, "image_base")
+        self.lines.extend(f"(declare-const {value.text} (_ BitVec 64))"
+                          for value in [*self.registers, self.image_base])
 
     def name(self, key, expression, sort):
         self.lines.append(definition(key, expression, sort))
         return key
 
     def word(self, key, value):
-        return Term(value.bits, self.name(key, value.text, f"(_ BitVec {value.bits})"))
+        name = self.name(key, value.text, f"(_ BitVec {value.bits})")
+        return Term(value.bits, name, value.constant)
 
 
 @dataclass(frozen=True)
@@ -235,8 +244,15 @@ def native_write(state, rva, index, value, rex):
     state.registers[index] = state.formula.word(f"native_{rva:x}_gpr", whole)
 
 
-def native_address(body, rex, width, registers):
+def native_address(body, rex, width, state, next_rva):
     mode, base = body[0] >> 6, body[0] & 7
+    if mode == 0 and base == 5:
+        require(width == 64, "Unsupported instruction-pointer-relative addressing with 32-bit address size")
+        require(len(body) >= 5, "Invalid RIP-relative displacement encoding")
+        target_rva = next_rva + signed(body[1:5])
+        return binary("bvadd", state.formula.image_base, literal(64, target_rva)), 5
+
+    registers = state.registers
     length, index = 1, None
     if base == 4:
         require(len(body) >= 2, "Missing SIB byte")
@@ -244,7 +260,7 @@ def native_address(body, rex, width, registers):
         base, index_field = sib & 7, (sib >> 3) & 7
         if index_field != 4 or rex & 2:
             index = extract(registers[index_field | ((rex & 2) << 2)], 0, width)
-            index = binary("bvshl", index, literal(width, sib >> 6))
+            index = shift_left_constant(index, sib >> 6)
         length += 1
     no_base = mode == 0 and base == 5
     require(not no_base or index is not None, "Only GPR-relative memory operands are supported")
@@ -258,12 +274,12 @@ def native_address(body, rex, width, registers):
     return extend(address, 64), end
 
 
-def native_move(opcode, body, width, address_width, rex, rva, state):
+def native_move(opcode, body, width, address_width, rex, rva, next_rva, state):
     require(body, "Missing MOV ModR/M byte")
     modrm = body[0]
     field = (modrm >> 3) & 7
     reg, rm = field | ((rex & 4) << 1), (modrm & 7) | ((rex & 1) << 3)
-    address, end = (None, 1) if modrm >> 6 == 3 else native_address(body, rex, address_width, state.registers)
+    address, end = (None, 1) if modrm >> 6 == 3 else native_address(body, rex, address_width, state, next_rva)
     if opcode in (0xc6, 0xc7):
         width = 8 if opcode == 0xc6 else width
         immediate_bytes = min(width, 32) // 8
@@ -295,6 +311,7 @@ def native_step(data, rva, state):
         target = state.read(rva, state.registers[4], 64, rva, is_return=True)
         state.result = (state.registers[0], target)
         return
+    next_rva = rva + len(data)
     prefixes = set()
     while data and data[0] in (0x66, 0x67):
         require(data[0] not in prefixes, "Repeated x64 size prefix")
@@ -310,7 +327,7 @@ def native_step(data, rva, state):
     width = 64 if rex & 8 else (16 if 0x66 in prefixes else 32)
     address_width = 32 if 0x67 in prefixes else 64
     if opcode in (0x88, 0x89, 0x8a, 0x8b, 0xc6, 0xc7, 0x0fb6, 0x0fb7):
-        native_move(opcode, body, width, address_width, rex, rva, state)
+        native_move(opcode, body, width, address_width, rex, rva, next_rva, state)
         return
     registers = state.registers
     read = lambda index: extract(registers[index], 0, width)
@@ -334,10 +351,13 @@ def native_step(data, rva, state):
     native_write(state, rva, destination, result, rex)
 
 
-def ssa_expression(node, arguments):
+def ssa_expression(node, arguments, image_base):
     operation, bits, immediate = node["operation"], node["bits"], int(node["immediate"])
     if operation == 4 and not arguments:
         return literal(bits, immediate)
+    if operation == 6:
+        require(bits == 64 and not arguments and 0 <= immediate < 1 << 64, "Invalid SSA image address")
+        return binary("bvadd", image_base, literal(64, immediate))
     if operation == 7 and len(arguments) == 1:
         return extract(arguments[0], immediate, bits)
     if operation == 8 and len(arguments) == 2:
@@ -348,6 +368,16 @@ def ssa_expression(node, arguments):
         return Term(bits, f"(bvnot {arguments[0].text})")
     if operation == 17 and len(arguments) == 2:
         return binary("bvmul", *arguments)
+    if operation == 21:
+        count_bits = 6 if bits == 64 else 5
+        require(len(arguments) == 2 and arguments[0].bits == bits and arguments[1].bits >= count_bits,
+                "Invalid SSA left shift")
+        value, count = arguments
+        if count.constant is not None:
+            return shift_left_constant(value, count.constant & ((1 << count_bits) - 1))
+        width = max(bits, count_bits)
+        count = extend(extract(count, 0, count_bits), width)
+        return extract(binary("bvshl", extend(value, width), count), 0, bits)
     operations = {11: "add", 12: "sub", 13: "and", 14: "or", 15: "xor"}
     if operation in operations and len(arguments) in (2, 3):
         result = binary(BITWISE[operations[operation]], *arguments[:2])
@@ -397,7 +427,7 @@ class SourceBlock:
             return self.known[key]
         require(key in self.scheduled, "An observed SSA scalar is absent from the execution schedule")
         arguments = [self.value(operand, node["position"]) for operand in node["operands"]]
-        value = ssa_expression(node, arguments)
+        value = ssa_expression(node, arguments, self.state.formula.image_base)
         require(value.bits == node["bits"], "SSA expression result has the wrong width")
         self.known[key] = self.state.formula.word(f"ssa_{key}", value)
         return self.known[key]
@@ -474,6 +504,9 @@ class SourceBlock:
         values = [node["position"] for node in scheduled]
         require(all(node["block"] == self.id for node in scheduled) and values == sorted(values),
                 "SSA values are out of schedule order or belong to a different block")
+        # DivideQuotient and DivideRemainder can fail even when their results are unused.
+        require(all(node["operation"] not in (29, 30) for node in scheduled),
+                "Unsupported scheduled SSA division quotient or remainder")
         positions = values + [at(self.region["effects"], key)["position"] for key in self.block["effects"]]
         require(len(set(positions)) == len(positions), "Repeated SSA schedule position")
         previous = -1
@@ -698,7 +731,7 @@ def solve(executable, prefix, formula, compared, model_inputs, assumption=None):
     if output != ["sat", "sat"]:
         return {**proof, "status": "unproved", "reason": "Empty, unsupported or unknown proof domain"}
 
-    evidence = list(REGISTERS) + [key for row in observed for key in row[1:]]
+    evidence = [*REGISTERS, formula.image_base.text] + [key for row in observed for key in row[1:]]
     for name, value in model_inputs:
         if value is not None:
             query.append(definition(name, value.text, f"(_ BitVec {value.bits})"))
@@ -856,7 +889,7 @@ def main():
               "verifier_sha256": digest(Path(__file__).read_bytes()),
               "observed": ["ordered reads and writes (instruction RVA, direction, width, address, value)",
                            "public return RAX, RET read and destination"],
-              "assumptions": ["same arbitrary defined entry GPRs and initial byte memory",
+              "assumptions": ["same arbitrary defined entry GPRs, 64-bit image base and initial byte memory",
                               "immutable original instruction bytes during execution",
                               "successful accesses in a sequential memory environment"],
               "outside_scope": ["concurrent, volatile and atomic accesses",

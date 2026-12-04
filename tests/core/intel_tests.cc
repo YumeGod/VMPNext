@@ -298,6 +298,108 @@ TEST(IntelTest, x86_Disasm)
 	EXPECT_EQ(command_list.item(command_list.count() - 1)->next_address(), 0x00401240ull);
 }
 
+namespace {
+
+struct MemoryMoveEncoding {
+	std::vector<uint8_t> bytes;
+	IntelCommandType opcode;
+	size_t memory_index;
+	uint16_t memory_kind;
+	OperandSize memory_size;
+	OperandSize address_size;
+	OperandSize value_size = osDefault;
+	uint64_t value = 0;
+	bool ip_relative = false;
+	uint8_t reg = 0;
+	uint8_t scale = 0;
+};
+
+void CheckMemoryMove(OperandSize cpu_address_size, uint64_t address, const MemoryMoveEncoding &expected)
+{
+	SCOPED_TRACE(::testing::Message() << "Move bytes " << ::testing::PrintToString(expected.bytes));
+	std::vector<uint8_t> code = expected.bytes;
+	code.insert(code.end(), {0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3}); // mov eax, 42; ret
+
+	TestFile file(cpu_address_size);
+	TestArchitecture &arch = *file.item(0);
+	TestSegment *segment = arch.segment_list()->Add(address, 0x1000, ".text", mtReadable | mtExecutable);
+	segment->set_physical_size(static_cast<uint32_t>(code.size()));
+	file.OpenFromMemory(code.data(), static_cast<uint32_t>(code.size()));
+
+	ASSERT_TRUE(arch.AddressSeek(address));
+	IntelCommand move(nullptr, cpu_address_size, address);
+	ASSERT_EQ(expected.bytes.size(), move.ReadFromFile(arch));
+	EXPECT_EQ(expected.opcode, move.type());
+	EXPECT_EQ(address + expected.bytes.size(), move.next_address());
+	for (size_t i = 0; i < expected.bytes.size(); ++i)
+		EXPECT_EQ(expected.bytes[i], move.dump(i));
+
+	const IntelOperand &memory = move.operand(expected.memory_index);
+	EXPECT_EQ(expected.memory_kind, memory.type);
+	EXPECT_EQ(expected.memory_size, memory.size);
+	EXPECT_EQ(expected.address_size, memory.address_size);
+	EXPECT_EQ(expected.value_size, memory.value_size);
+	EXPECT_EQ(expected.value, memory.value);
+	EXPECT_EQ(expected.ip_relative, memory.is_large_value);
+	if (expected.memory_kind & otRegistr) {
+		EXPECT_EQ(expected.reg, memory.registr);
+		EXPECT_EQ(expected.scale, memory.scale_registr);
+	}
+
+	IntelCommand next(nullptr, cpu_address_size, move.next_address());
+	ASSERT_EQ(5u, next.ReadFromFile(arch));
+	EXPECT_EQ(cmMov, next.type());
+	EXPECT_EQ(42u, next.operand(1).value);
+}
+
+} // namespace
+
+TEST(IntelTest, x64_AddressOverrideRegisterMoveBoundary)
+{
+	const uint64_t address = 0x140003000;
+	CheckMemoryMove(osQWord, address, {{0x67, 0x8b, 0x16}, // mov edx, [esi]
+		cmMov, 1, otMemory | otRegistr, osDWord, osDWord, osDefault, 0, false, regESI});
+}
+
+TEST(IntelTest, x64_InstructionRelativeAndNoBaseSibMove)
+{
+	const uint64_t address = 0x140003000;
+	CheckMemoryMove(osQWord, address, {{0x67, 0x0f, 0xb7, 0x0d, 0x00, 0xf0, 0xff, 0xff}, // movzx ecx, word ptr [eip-1000h]
+		cmMovzx, 1, otMemory | otValue, osWord, osDWord, osDWord, address + 8 - 0x1000, true});
+	CheckMemoryMove(osQWord, address, {{0x67, 0xc7, 0x05, 0x00, 0x10, 0x00, 0x00, 0x2a, 0x00, 0x00, 0x00}, // mov dword ptr [eip+1000h], 42
+		cmMov, 0, otMemory | otValue, osDWord, osDWord, osDWord, address + 11 + 0x1000, true});
+	CheckMemoryMove(osQWord, address, {{0x8b, 0x05, 0x00, 0xf0, 0xff, 0xff}, // mov eax, [rip-1000h]
+		cmMov, 1, otMemory | otValue, osDWord, osQWord, osQWord, address + 6 - 0x1000, true});
+	CheckMemoryMove(osQWord, address, {{0x67, 0x8b, 0x04, 0x25, 0x08, 0x20, 0x40, 0x00}, // mov eax, [402008h]
+		cmMov, 1, otMemory | otValue, osDWord, osDWord, osDWord, 0x402008});
+	CheckMemoryMove(osQWord, address, {{0x67, 0x0f, 0xb6, 0x04, 0x8d, 0x08, 0x20, 0x40, 0x00}, // movzx eax, byte ptr [ecx*4+402008h]
+		cmMovzx, 1, otMemory | otRegistr | otValue, osByte, osDWord, osDWord, 0x402008, false, regECX, 2});
+}
+
+TEST(IntelTest, x64_MoffsMoveAddressWidth)
+{
+	const uint64_t address = 0x140003000;
+	CheckMemoryMove(osQWord, address, {{0xa0, 0x08, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00}, // mov al, [140002008h]
+		cmMov, 1, otMemory | otValue, osByte, osQWord, osQWord, 0x140002008});
+	CheckMemoryMove(osQWord, address, {{0x67, 0xa1, 0x08, 0x20, 0x40, 0x00}, // mov eax, [402008h]
+		cmMov, 1, otMemory | otValue, osDWord, osDWord, osDWord, 0x402008});
+	CheckMemoryMove(osQWord, address, {{0x67, 0xa2, 0x08, 0x20, 0x40, 0x00}, // mov [402008h], al
+		cmMov, 0, otMemory | otValue, osByte, osDWord, osDWord, 0x402008});
+	CheckMemoryMove(osQWord, address, {{0x48, 0xa3, 0x08, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00}, // mov [140002008h], rax
+		cmMov, 0, otMemory | otValue, osQWord, osQWord, osQWord, 0x140002008});
+}
+
+TEST(IntelTest, x86_MoveAddressOverrideKeeps16BitModRM)
+{
+	const uint64_t address = 0x00403000;
+	CheckMemoryMove(osDWord, address, {{0x67, 0x8b, 0x05}, // mov eax, [di]
+		cmMov, 1, otMemory | otRegistr, osDWord, osWord, osDefault, 0, false, regEDI});
+	CheckMemoryMove(osDWord, address, {{0x67, 0x8b, 0x06, 0x08, 0x20}, // mov eax, [2008h]
+		cmMov, 1, otMemory | otValue, osDWord, osWord, osWord, 0x2008});
+	CheckMemoryMove(osDWord, address, {{0x8b, 0x05, 0x08, 0x20, 0x40, 0x00}, // mov eax, [402008h]
+		cmMov, 1, otMemory | otValue, osDWord, osDWord, osDWord, 0x402008});
+}
+
 TEST(IntelTest, x86_DelphiSEH)
 {
 	uint8_t buf[] = {

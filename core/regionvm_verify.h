@@ -5,7 +5,7 @@
 
 namespace regionvm {
 
-enum class SourceVerificationStatus { VerifiedStructure, InvalidStructure, UnresolvedBoundary };
+enum class SourceVerificationStatus { VerifiedStructure, InvalidStructure, UnresolvedBoundary, UnprovedSemantics };
 
 struct SourceVerification {
 	SourceVerificationStatus status = SourceVerificationStatus::InvalidStructure;
@@ -18,9 +18,17 @@ struct SourceVerification {
 	size_t owned_instructions = 0;
 	size_t checked_instructions = 0;
 	size_t declared_effects = 0;
+	std::vector<uint32_t> checked_scalar_move_rvas;
+
+	bool Failed() const
+	{
+		return status == SourceVerificationStatus::InvalidStructure || status == SourceVerificationStatus::UnprovedSemantics;
+	}
 };
 
-// Checks owned original instructions, including scalar memory moves, the SSA graph, effect schedule and private continuations.
+// Checks the SSA graph, effect schedule and private continuations against original ownership.
+// Listed scalar MOV/MOVZX instructions also have a local proof of their original data and machine state,
+// including the effective address for memory operands.
 // Guard completeness, alias equivalence and loop invariants require separate obligations.
 SourceVerification VerifySourceStructure(const SourceRegionIR &region, const RegionOwnershipPlan &ownership, const SourceAnalysis &source);
 
