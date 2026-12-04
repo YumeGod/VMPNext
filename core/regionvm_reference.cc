@@ -81,6 +81,7 @@ struct ActiveFrame {
 	SourceRuntimeBits stack;
 	uint64_t destination;
 	SourceBlockId caller;
+	std::unique_ptr<const SourceMachineState> unwind_caller;
 };
 
 struct ExecutionBudget {
@@ -981,6 +982,9 @@ void Execution::ObserveTransition(const SourceEdge &edge)
 			push.arguments.size() == 1 && push.arguments.front().bits == 64 && push.arguments.front().defined_mask == WidthMask(64),
 			"A private continuation was not stored to the new source frame");
 		frames_.emplace_back(target.origin.instruction_rva, stack, push.arguments.front().value, from.id);
+		// Another activation can visit this same CALL and overwrite its SSA ports.
+		if (region_.private_unwind_calls.count(from.origin.instruction_rva))
+			frames_.back().unwind_caller = std::make_unique<const SourceMachineState>(ReadState(from.input));
 	} else {
 		Require(frames_.size() > 1 && CheckedAddress(input_.image_base, target.origin.instruction_rva,
 			"A private return address overflows") == frames_.back().destination,
@@ -1128,19 +1132,18 @@ void Execution::UnwindPrivateFrames(const SourceCatchTransfer &transfer, const S
 	Require(MatchesFixedStack(frames_.back().stack, Read(fault.input.registers[4]).bits, witness.callee_stack_bytes),
 		"The faulting callee stack pointer does not match its original fixed unwind frame", SourceExecutionStatus::Unmodeled);
 
-	const auto preserve_port = [&](SourceValueId caller, SourceValueId actual) {
-		const auto &left = Read(caller).bits;
-		const auto &right = Read(actual).bits;
-		Require(left.bits == right.bits && left.defined_mask == right.defined_mask && !((left.value ^ right.value) & left.defined_mask),
+	const auto preserve_port = [&](const SourceRuntimeBits &saved, SourceValueId actual) {
+		const auto &observed = Read(actual).bits;
+		Require(saved.bits == observed.bits && saved.defined_mask == observed.defined_mask && !((saved.value ^ observed.value) & saved.defined_mask),
 			"Private Win64 unwind could not preserve an original nonvolatile machine port", SourceExecutionStatus::Unmodeled);
 	};
 	SourceRuntimeBits restored_stack;
 	for (size_t i = frames_.size() - 1; i > 0; --i) {
 		const auto &callee = frames_[i];
 		const auto &parent = frames_[i - 1];
-		Require(callee.caller.valid(), "The private unwind frame has no original CALL activation", SourceExecutionStatus::Unmodeled);
-		const auto &caller = region_.blocks.at(callee.caller.index);
-		const uint32_t call_site = caller.origin.instruction_rva;
+		Require(callee.caller.valid() && callee.unwind_caller, "The private unwind frame has no original CALL activation", SourceExecutionStatus::Unmodeled);
+		const auto &caller = *callee.unwind_caller;
+		const uint32_t call_site = region_.blocks.at(callee.caller.index).origin.instruction_rva;
 		const auto call = region_.private_unwind_calls.find(call_site);
 		Require(call != region_.private_unwind_calls.end() && call->second.caller_rva == parent.rva && call->second.callee_rva == callee.rva,
 			"The active private CALL chain contains an unwitnessed frame transition", SourceExecutionStatus::Unmodeled);
@@ -1148,7 +1151,7 @@ void Execution::UnwindPrivateFrames(const SourceCatchTransfer &transfer, const S
 		const auto expected_return = CheckedAddress(input_.image_base, original.continuation_rva, "The original private continuation overflows");
 		Require(callee.destination == expected_return, "The active private CALL does not identify the original continuation",
 			SourceExecutionStatus::Unmodeled);
-		const auto &before_call = Read(caller.input.registers[4]).bits;
+		const auto &before_call = caller.registers[4];
 		Require(MatchesFixedStack(before_call, callee.stack, 8) && MatchesFixedStack(parent.stack, before_call, original.caller_frame_bytes),
 			"Private Win64 unwind could not restore the original caller stack pointer", SourceExecutionStatus::Unmodeled);
 		SourceRuntimeBits saved_return;
@@ -1158,14 +1161,14 @@ void Execution::UnwindPrivateFrames(const SourceCatchTransfer &transfer, const S
 			throw ExecutionError(SourceExecutionStatus::Unmodeled,
 				"The private return slot is unreadable, undefined, or no longer matches the original CALL continuation at " +
 				project_xml::FormatRva(call_site));
-		for (size_t reg = 0; reg < caller.input.registers.size(); ++reg) {
+		for (size_t reg = 0; reg < caller.registers.size(); ++reg) {
 			if (IsWin64SourceNonvolatileGpr(reg))
-				preserve_port(caller.input.registers[reg], transfer.state.registers[reg]);
+				preserve_port(caller.registers[reg], transfer.state.registers[reg]);
 		}
 		if (region_.tracks_xmm) {
-			for (size_t reg = 6; reg < caller.input.xmm.size(); ++reg) {
-				preserve_port(caller.input.xmm[reg].low, transfer.state.xmm[reg].low);
-				preserve_port(caller.input.xmm[reg].high, transfer.state.xmm[reg].high);
+			for (size_t reg = 6; reg < caller.xmm.size(); ++reg) {
+				preserve_port(caller.xmm[reg].low, transfer.state.xmm[reg].low);
+				preserve_port(caller.xmm[reg].high, transfer.state.xmm[reg].high);
 			}
 		}
 		restored_stack = before_call;

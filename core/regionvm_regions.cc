@@ -646,6 +646,7 @@ bool OwnershipBuilder::ClaimPrivateUnwinds()
 		if (!same_handler(claim.first->second, next.handler))
 			return Fail("unmodeled-source-exception-frame", "Direct callers reach this private frame with different C handlers or cleanup scopes",
 				call.from_rva, nullptr, &call.target_rva);
+		// Record every proved call site, but visit each admitted function body only once.
 		if (!claim.second)
 			continue;
 
@@ -695,33 +696,6 @@ bool OwnershipBuilder::ClaimPrivateUnwinds()
 		}
 	}
 
-	std::map<uint32_t, std::vector<uint32_t>> calls;
-	std::map<uint32_t, size_t> incoming;
-	for (const auto &entry : plan_.private_unwind_calls) {
-		const auto &call = entry.second;
-		calls[call.caller_rva].push_back(call.callee_rva);
-		incoming.emplace(call.caller_rva, 0);
-		++incoming[call.callee_rva];
-	}
-	std::deque<uint32_t> ready;
-	for (const auto &entry : incoming) {
-		if (!entry.second)
-			ready.push_back(entry.first);
-	}
-	size_t completed = 0;
-	while (!ready.empty()) {
-		const uint32_t caller = ready.front();
-		ready.pop_front();
-		++completed;
-		for (const uint32_t callee : calls[caller]) {
-			if (!--incoming.at(callee))
-				ready.push_back(callee);
-		}
-	}
-	if (completed != incoming.size()) {
-		const auto cycle = std::find_if(incoming.begin(), incoming.end(), [](const auto &entry) { return entry.second != 0; });
-		return Fail("unmodeled-source-exception-frame", "Recursive private Win64 C unwind is outside the admitted fixed-frame call chain", cycle->first);
-	}
 	return true;
 }
 
