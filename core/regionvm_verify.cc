@@ -123,6 +123,8 @@ struct Verification {
 	void CheckDominates(SourceValueId id, SourcePoint use, SourceValueKind kind, uint16_t width = 0) const;
 	void CheckReturnEdge(const SourceEdge &edge) const;
 	void CheckReachability() const;
+	void CheckBlockCoverage();
+	void CheckEffectCoverage();
 };
 
 void Verification::CheckDominates(SourceValueId id, SourcePoint use, SourceValueKind kind, uint16_t width) const
@@ -810,8 +812,55 @@ void Verification::CheckReachability() const
 	Require(reached.size() == ir.blocks.size(), "source-reachability", "A source block cannot be reached from any admitted entry");
 }
 
+void Verification::CheckBlockCoverage()
+{
+	std::vector<uint32_t> primary_rvas;
+	primary_rvas.reserve(ir.blocks.size());
+	for (const auto &block : ir.blocks) {
+		if (!block.origin.substep)
+			primary_rvas.push_back(block.origin.instruction_rva);
+	}
+	if (!std::is_sorted(primary_rvas.begin(), primary_rvas.end()))
+		std::sort(primary_rvas.begin(), primary_rvas.end());
+	const auto duplicate = std::adjacent_find(primary_rvas.begin(), primary_rvas.end());
+	if (duplicate != primary_rvas.end()) {
+		result.rva = *duplicate;
+		result.checked_instructions = std::distance(primary_rvas.begin(), std::unique(primary_rvas.begin(), primary_rvas.end()));
+		throw InvalidSource("source-block-coverage", "An owned original instruction has multiple primary source blocks");
+	}
+	result.checked_instructions = primary_rvas.size();
+	// CheckBlock has already established region ownership for every primary block.
+	if (result.checked_instructions == result.owned_instructions)
+		return;
+	for (const auto &owned : ownership.instructions) {
+		if (owned.second.region_id == ir.region_id && !std::binary_search(primary_rvas.begin(), primary_rvas.end(), owned.first)) {
+			result.rva = owned.first;
+			throw InvalidSource("source-block-coverage", "An owned original instruction has no primary source block");
+		}
+	}
+}
+
+void Verification::CheckEffectCoverage()
+{
+	// Position uniqueness and point ownership make each checked effect distinct.
+	if (result.checked_effects == result.declared_effects)
+		return;
+	std::vector<bool> scheduled(ir.effects.size());
+	for (const auto &block : ir.blocks) {
+		for (const auto id : block.effects)
+			scheduled[id.index] = true;
+	}
+	const auto missing = std::find(scheduled.begin(), scheduled.end(), false);
+	result.rva = ir.effects.at(std::distance(scheduled.begin(), missing)).origin.instruction_rva;
+	throw InvalidSource("source-effect-coverage", "A declared source effect is missing from the block schedule");
+}
+
 void Verification::Check()
 {
+	result.owned_instructions = std::count_if(ownership.instructions.begin(), ownership.instructions.end(), [&](const auto &owned) {
+		return owned.second.region_id == ir.region_id;
+	});
+	result.declared_effects = ir.effects.size();
 	Require(ownership.accepted && !ir.entries.empty() && !ir.blocks.empty(), "source-verification-input", "Ownership, source blocks and an entry are required");
 	for (const auto &site : ownership.local_catches) {
 		if (ownership.instructions.at(site.first).region_id == ir.region_id)
@@ -863,6 +912,8 @@ void Verification::Check()
 		CheckBlock(ir.blocks[i]);
 	}
 	CheckReachability();
+	CheckBlockCoverage();
+	CheckEffectCoverage();
 	result.rva = 0;
 	result.status = unbound ? SourceVerificationStatus::UnresolvedBoundary : SourceVerificationStatus::VerifiedStructure;
 	if (unbound) {

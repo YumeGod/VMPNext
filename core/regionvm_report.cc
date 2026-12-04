@@ -961,7 +961,10 @@ std::string SourceLiftJson(const BuildResult &result, const std::string &id)
 				",\"reason\":" + StringValue(verification.reason) + ",\"detail\":" + StringValue(verification.detail) +
 				",\"checked_blocks\":" + std::to_string(verification.checked_blocks) +
 				",\"checked_edges\":" + std::to_string(verification.checked_edges) +
-				",\"checked_effects\":" + std::to_string(verification.checked_effects) + "}";
+				",\"checked_effects\":" + std::to_string(verification.checked_effects) +
+				",\"owned_instructions\":" + std::to_string(verification.owned_instructions) +
+				",\"checked_instructions\":" + std::to_string(verification.checked_instructions) +
+				",\"declared_effects\":" + std::to_string(verification.declared_effects) + "}";
 		});
 	} else {
 		json += "null";

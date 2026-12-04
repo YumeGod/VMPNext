@@ -322,6 +322,8 @@ Windows 严格 CLI 收到第一次 Ctrl+C 或 Ctrl+Break 后，会在下一个�
 
 ## 源程序归属的工程验证
 
+M3.2 的源结构核对现在从原程序的指令归属清单出发，要求每条指令恰有一个主块，每个已声明的副作用恰好进入所属块的执行顺序一次。原始 Debug DLL 有两个各含 5 条指令的例程。旧版对每个例程都放行了两种错误：重复一个原地址并遗漏另一个地址，或者登记一次没有进入执行顺序的存储。修复后两个原图均通过，四个改坏的图均在对应 RVA 被拒绝。注册 Debug CLI 另在一个工程同时读取复制、填充两例程，分别核对 14 和 8 条原始指令、7 和 4 次已登记效果。两条 REP 指令各自的额外子步只计入源块数。原始机器码、旧版记录及本次运行见 `tmp/regionvm/whole-source-obligations-dev-01/original-pe/`、`domain-fixed-probe.log`、`domain-cli/result.json`。两区域均通过源结构检查，严格编译随后因后端未就绪保留旧输出。整区域行为等价仍待实现。
+
 结构校验器现在逐项核对故障出口上的寄存器、标志、XMM 和效果令牌。此前一次同宽错接把故障时的 RAX 从 17 换成 28672，旧校验器仍接受该图。主仓 Debug 的两个定向用例确认错接被拒，也确认了重复复制和返回指令的故障现场：第二次复制写入失败时保留第一次写入，返回地址读取失败时 RSP 保持原值。记录见 `tmp/regionvm/source-fault-port-state-debug-01/two-cases.xml`。
 
 原工程的 ABI 回放现通过 `Core::AnalyzeRegionVMSource()` 读取同一套选区、原指令及调用合同。无脚本项目允许正式目标目录不存在；启用 Lua 的项目仍在隔离的暂存文件上执行冻结前钩子。分析在源结构核对后返回 `analyzed`。主仓 Debug 实测一个原 C 工程的三个字段与原生一致，回放与原生均返回 75。另一个工程从真实 Lua 钩子修改冻结配置，得到 `frozen-regionvm-config`，原目标保全。无外调的工程完成源分析后，要求调用帧的回放模式给出缺帧诊断。三例均未开始候选生成。普通严格编译复跑仍报 `backend-not-ready`，无发布回执。构建、输入和结果在 `tmp/regionvm/original-source-inspection-dev-01/`。

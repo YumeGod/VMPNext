@@ -701,12 +701,18 @@ struct PortFlow {
 	uint32_t return_rva;
 
 	explicit PortFlow(SourceInstruction first, bool external_call = false)
+		: PortFlow(std::vector<SourceInstruction>{std::move(first)}, external_call) {}
+
+	explicit PortFlow(std::vector<SourceInstruction> instructions, bool external_call = false)
 	{
 		ownership.accepted = true;
 		ownership.public_entries.push_back({"ports", port_entry_rva});
-		first.rva = port_entry_rva;
-		uint32_t next = port_entry_rva + static_cast<uint32_t>(first.bytes.size());
-		Append(first, next, SourceEdgeKind::Fallthrough, RegionEdgeKind::PrivateControl);
+		uint32_t next = port_entry_rva;
+		for (auto &instruction : instructions) {
+			instruction.rva = next;
+			next += static_cast<uint32_t>(instruction.bytes.size());
+			Append(instruction, next, SourceEdgeKind::Fallthrough, RegionEdgeKind::PrivateControl);
+		}
 		if (external_call) {
 			SourceInstruction call;
 			call.rva = next;
@@ -742,6 +748,98 @@ SourcePhiInput &PhiInput(SourceBlock &block, SourceValueId port, SourceEdgeId ed
 	const auto item = std::find_if(incoming.begin(), incoming.end(),
 		[edge](const SourcePhiInput &input) { return input.edge == edge; });
 	return incoming.at(std::distance(incoming.begin(), item));
+}
+
+TEST(RegionVMSourceIRTest, VerifiesAllOwnedOriginalInstructionBlocks)
+{
+	SourceInstruction nop;
+	nop.opcode = cmNop;
+	nop.bytes = {0x90};
+	PortFlow fixture(std::vector<SourceInstruction>{nop, nop});
+	const uint32_t middle_rva = port_entry_rva + 1;
+	const uint32_t other_rva = 0x2000;
+	auto other = fixture.source.instructions.at(fixture.return_rva);
+	other.rva = other_rva;
+	fixture.source.instructions.emplace(other_rva, other);
+	fixture.ownership.instructions.emplace(other_rva, OwnedSourceInstruction{"separate", {other_rva}});
+	fixture.ownership.public_entries.push_back({"separate", other_rva});
+	fixture.ownership.edges.push_back({{other_rva, 0, false, SourceEdgeKind::Return}, RegionEdgeKind::Return, "separate", ""});
+
+	std::vector<SourceRegionIR> regions;
+	ProjectError error;
+	ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
+	ASSERT_EQ(2u, regions.size());
+	const auto &original = regions.at(0);
+	ASSERT_EQ("ports", original.region_id);
+	const auto verified = VerifySourceStructure(original, fixture.ownership);
+	ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, verified.status);
+	EXPECT_EQ(3u, verified.owned_instructions);
+	EXPECT_EQ(3u, verified.checked_instructions);
+	const auto separate = VerifySourceStructure(regions.at(1), fixture.ownership);
+	ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, separate.status);
+	EXPECT_EQ(1u, separate.owned_instructions);
+	EXPECT_EQ(1u, separate.checked_instructions);
+
+	auto wrong = original;
+	wrong.blocks.at(1).origin.instruction_rva = port_entry_rva;
+	const auto duplicate = VerifySourceStructure(wrong, fixture.ownership);
+	EXPECT_EQ(SourceVerificationStatus::InvalidStructure, duplicate.status);
+	EXPECT_EQ("source-block-coverage", duplicate.reason);
+	EXPECT_EQ(port_entry_rva, duplicate.rva);
+
+	wrong = original;
+	wrong.blocks.at(1).origin.substep = 1;
+	const auto substep = VerifySourceStructure(wrong, fixture.ownership);
+	EXPECT_EQ(SourceVerificationStatus::InvalidStructure, substep.status);
+	EXPECT_EQ("source-block-coverage", substep.reason);
+	EXPECT_EQ(middle_rva, substep.rva);
+
+	// Build a coherent SSA graph that skips an owned instruction on its sole entry path.
+	auto shorter = fixture.ownership;
+	shorter.instructions.erase(middle_rva);
+	shorter.edges.at(0).source.target_rva = fixture.return_rva;
+	shorter.edges.erase(shorter.edges.begin() + 1);
+	ASSERT_TRUE(LiftSourceRegions(fixture.source, shorter, regions, error)) << error.detail;
+	const auto missing = VerifySourceStructure(regions.at(0), fixture.ownership);
+	EXPECT_EQ(SourceVerificationStatus::InvalidStructure, missing.status);
+	EXPECT_EQ("source-block-coverage", missing.reason);
+	EXPECT_EQ(middle_rva, missing.rva);
+	EXPECT_EQ(3u, missing.owned_instructions);
+	EXPECT_EQ(2u, missing.checked_instructions);
+}
+
+TEST(RegionVMSourceIRTest, VerifiesEveryGlobalEffectIsScheduled)
+{
+	SourceInstruction fence;
+	fence.opcode = cmMfence;
+	fence.bytes = {0x0f, 0xae, 0xf0};
+	const PortFlow fixture(fence);
+	std::vector<SourceRegionIR> regions;
+	ProjectError error;
+	ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
+	const auto &original = regions.front();
+	const auto verified = VerifySourceStructure(original, fixture.ownership);
+	ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, verified.status);
+	EXPECT_EQ(original.effects.size(), verified.declared_effects);
+	EXPECT_EQ(original.effects.size(), verified.checked_effects);
+	ASSERT_EQ(1u, original.blocks.front().effects.size());
+	const auto id = original.blocks.front().effects.front();
+	ASSERT_EQ(SourceEffectKind::Fence, original.effects.at(id.index).kind);
+
+	auto wrong = original;
+	auto orphan = original.effects.at(id.index);
+	orphan.id = SourceEffectId(static_cast<uint32_t>(wrong.effects.size()));
+	wrong.effects.push_back(std::move(orphan));
+	const auto missing = VerifySourceStructure(wrong, fixture.ownership);
+	EXPECT_EQ(SourceVerificationStatus::InvalidStructure, missing.status);
+	EXPECT_EQ("source-effect-coverage", missing.reason);
+	EXPECT_EQ(port_entry_rva, missing.rva);
+	EXPECT_EQ(wrong.effects.size(), missing.declared_effects);
+	EXPECT_EQ(original.effects.size(), missing.checked_effects);
+
+	wrong = original;
+	wrong.blocks.front().effects.push_back(id);
+	EXPECT_EQ("source-effect-order", VerifySourceStructure(wrong, fixture.ownership).reason);
 }
 
 TEST(RegionVMSourceIRTest, VerifiesNamedPhiPortsOnOriginalControlAndEntryEdges)
@@ -806,7 +904,13 @@ TEST(RegionVMSourceIRTest, VerifiesRepeatedMoveBackedgeAndExternalCallContinuati
 	ProjectError error;
 	ASSERT_TRUE(LiftSourceRegions(loop.source, loop.ownership, regions, error)) << error.detail;
 	ASSERT_EQ(1u, regions.size());
-	ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, VerifySourceStructure(regions.front(), loop.ownership).status);
+	const auto repeat_verification = VerifySourceStructure(regions.front(), loop.ownership);
+	ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, repeat_verification.status);
+	EXPECT_EQ(2u, repeat_verification.owned_instructions);
+	EXPECT_EQ(2u, repeat_verification.checked_instructions);
+	EXPECT_EQ(3u, repeat_verification.checked_blocks);
+	EXPECT_EQ(3u, repeat_verification.declared_effects);
+	EXPECT_EQ(3u, repeat_verification.checked_effects);
 	auto &head = regions.front().blocks.at(0);
 	const auto &body = regions.front().blocks.at(1);
 	const auto backedge = std::find_if(body.outgoing.begin(), body.outgoing.end(), [&](SourceEdgeId id) {

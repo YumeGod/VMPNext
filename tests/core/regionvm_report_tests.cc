@@ -222,6 +222,39 @@ TEST(RegionVMReportTest, RecordsSeparatePrivateRunsAndEscapesUtf8Json)
 	EXPECT_EQ(std::string::npos, evidence.find(second.run_id));
 }
 
+TEST(RegionVMReportTest, RecordsOriginalSourceStructureCoverage)
+{
+	ScratchDirectory scratch;
+	ASSERT_FALSE(scratch.root().empty());
+	BuildResult result;
+	auto regions = std::make_shared<std::vector<SourceRegionIR>>(1);
+	regions->front().region_id = "source";
+	result.source_regions = regions;
+	auto verifications = std::make_shared<std::vector<SourceVerification>>(1);
+	auto &verification = verifications->front();
+	verification.status = SourceVerificationStatus::VerifiedStructure;
+	verification.checked_blocks = 3;
+	verification.checked_edges = 7;
+	verification.checked_effects = 4;
+	verification.owned_instructions = 2;
+	verification.checked_instructions = 2;
+	verification.declared_effects = 4;
+	result.source_verifications = verifications;
+
+	std::string error;
+	ASSERT_TRUE(WriteBuildResult(result, scratch.root(), error)) << error;
+	scratch.AddRun(result);
+	scratch.AddFile(os::CombinePaths(result.directory.c_str(), "source-lift.json"));
+	std::string lift;
+	ASSERT_TRUE(ReadText(result.directory, "source-lift.json", lift));
+	const auto structure = lift.find("\"structural_verification\"");
+	ASSERT_NE(std::string::npos, structure);
+	const auto row = lift.substr(structure);
+	EXPECT_NE(std::string::npos, row.find("\"status\":\"verified-structure\""));
+	EXPECT_NE(std::string::npos, row.find("\"checked_blocks\":3,\"checked_edges\":7,\"checked_effects\":4"));
+	EXPECT_NE(std::string::npos, row.find("\"owned_instructions\":2,\"checked_instructions\":2,\"declared_effects\":4"));
+}
+
 TEST(RegionVMReportTest, AssociatesOnlyAUniqueOriginalSourceOwnerWithTheMemberFailure)
 {
 	ScratchDirectory scratch;

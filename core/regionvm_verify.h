@@ -15,9 +15,12 @@ struct SourceVerification {
 	size_t checked_blocks = 0;
 	size_t checked_edges = 0;
 	size_t checked_effects = 0;
+	size_t owned_instructions = 0;
+	size_t checked_instructions = 0;
+	size_t declared_effects = 0;
 };
 
-// Checks the SSA graph, effect schedule and private continuation wiring.
+// Checks coverage of owned instructions, the SSA graph, effect schedule and private continuation wiring.
 // Guard completeness, alias equivalence and loop invariants require separate obligations.
 SourceVerification VerifySourceStructure(const SourceRegionIR &region, const RegionOwnershipPlan &ownership);
 
