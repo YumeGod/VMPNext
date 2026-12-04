@@ -107,6 +107,34 @@ bool ValidLeaf(const std::wstring &leaf)
 		leaf.find_first_of(L"<>:\"/\\|?*") == std::wstring::npos;
 }
 
+bool HasExtension(const std::wstring &leaf, const wchar_t *extension)
+{
+	const size_t dot = leaf.find_last_of(L'.');
+	return dot != std::wstring::npos &&
+		CompareStringOrdinal(leaf.c_str() + dot, -1, extension, -1, TRUE) == CSTR_EQUAL;
+}
+
+bool QueryDirectoryCaseSensitivity(HANDLE directory, bool &case_sensitive, DWORD &status)
+{
+#if defined(NTDDI_WIN10_19H1) && NTDDI_VERSION >= NTDDI_WIN10_19H1
+	constexpr auto information_class = FileCaseSensitiveInfo;
+#else
+	// Older SDK targets can omit FileCaseSensitiveInfo from FILE_INFO_BY_HANDLE_CLASS.
+	constexpr auto information_class = static_cast<FILE_INFO_BY_HANDLE_CLASS>(23);
+#endif
+	FILE_CASE_SENSITIVE_INFORMATION info{};
+	if (GetFileInformationByHandleEx(directory, information_class, &info, sizeof(info))) {
+		case_sensitive = (info.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR) != 0;
+		return true;
+	}
+	const DWORD code = GetLastError();
+	// Older Windows or file systems without per-directory case sensitivity reject this information class.
+	if (code == ERROR_INVALID_FUNCTION || code == ERROR_NOT_SUPPORTED || code == ERROR_INVALID_PARAMETER)
+		return true;
+	status = code;
+	return false;
+}
+
 bool InspectTarget(const std::wstring &path, TargetState &target, TransactionFailure &failure, std::string &error,
 	std::wstring *actual_name = nullptr)
 {
@@ -149,27 +177,32 @@ bool SameTarget(const TargetState &original, const TargetState &current)
 			original.write_time.QuadPart == current.write_time.QuadPart && original.change_time.QuadPart == current.change_time.QuadPart));
 }
 
-std::wstring LockName(const std::wstring &leaf, DWORD &status)
+std::wstring LockName(const std::wstring &leaf, bool case_sensitive, DWORD &status)
 {
-	const int length = static_cast<int>(leaf.size());
-	const int required = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, leaf.data(), length,
-		nullptr, 0, nullptr, nullptr, 0);
-	if (!required) {
-		status = GetLastError();
-		return std::wstring();
-	}
-	std::wstring folded(required, L'\0');
-	if (!LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, leaf.data(), length,
-		&folded[0], required, nullptr, nullptr, 0)) {
-		status = GetLastError();
-		return std::wstring();
+	std::wstring canonical = leaf;
+	if (!case_sensitive) {
+		const int length = static_cast<int>(leaf.size());
+		const int required = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, leaf.data(), length,
+			nullptr, 0, nullptr, nullptr, 0);
+		if (!required) {
+			status = GetLastError();
+			return std::wstring();
+		}
+		canonical.resize(required);
+		if (!LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, leaf.data(), length,
+			&canonical[0], required, nullptr, nullptr, 0)) {
+			status = GetLastError();
+			return std::wstring();
+		}
 	}
 	uint64_t key = 14695981039346656037ull;
-	for (wchar_t character : folded) {
+	for (wchar_t character : canonical) {
 		key ^= static_cast<uint16_t>(character);
 		key *= 1099511628211ull;
 	}
-	return L".~regionvm-" + std::to_wstring(key) + L".lock";
+	// A long .lock name can also be visible through a generated .LOC short name.
+	const wchar_t *extension = HasExtension(leaf, L".lock") || HasExtension(leaf, L".loc") ? L".rvl" : L".lock";
+	return L".~regionvm-" + std::to_wstring(key) + extension;
 }
 
 bool CheckPathIdentity(const std::wstring &path, DWORD flags, const FILE_ID_INFO &expected, DWORD *status = nullptr)
@@ -248,6 +281,10 @@ bool RegionVMTransaction::Begin(const std::string &target, std::string &error)
 	next->directory_path = PathOf(next->directory.get(), status);
 	if (next->directory_path.empty())
 		return Fail(failure_, error, "transaction-directory-path", "GetFinalPathNameByHandleW", status);
+	bool case_sensitive = false;
+	if (!QueryDirectoryCaseSensitivity(next->directory.get(), case_sensitive, status))
+		return Fail(failure_, error, "transaction-directory-case-sensitivity",
+			"GetFileInformationByHandleEx(FileCaseSensitiveInfo)", status);
 
 	std::wstring actual_name;
 	if (!InspectTarget(Join(next->directory_path, next->target_leaf), original_target_, failure_, error, &actual_name))
@@ -255,7 +292,7 @@ bool RegionVMTransaction::Begin(const std::string &target, std::string &error)
 	if (original_target_.exists())
 		next->target_leaf = actual_name;
 	next->target_path = Join(next->directory_path, next->target_leaf);
-	const std::wstring lock_name = LockName(next->target_leaf, status);
+	const std::wstring lock_name = LockName(next->target_leaf, case_sensitive, status);
 	if (lock_name.empty())
 		return Fail(failure_, error, "transaction-lock-name", "LCMapStringEx", status);
 	const std::wstring lock_path = Join(next->directory_path, lock_name);
@@ -273,9 +310,11 @@ bool RegionVMTransaction::Begin(const std::string &target, std::string &error)
 		return Fail(failure_, error, "transaction-target-changed", "compare-target-identity");
 
 	static std::atomic<uint64_t> sequence(0);
+	// Keep both the long staging name and its generated short name disjoint from the requested target.
+	const wchar_t *stage_extension = HasExtension(next->target_leaf, L".tmp") ? L".rvt" : L".tmp";
 	for (unsigned int attempt = 0; attempt < 32; ++attempt) {
 		const std::wstring stage_name = L".~regionvm-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
-			std::to_wstring(++sequence) + L".tmp";
+			std::to_wstring(++sequence) + stage_extension;
 		next->stage_path = Join(next->directory_path, stage_name);
 		next->anchor.Reset(CreateFileW(next->stage_path.c_str(), FILE_READ_ATTRIBUTES, share_all, nullptr,
 			CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
@@ -339,7 +378,7 @@ bool RegionVMTransaction::Seal(std::string &error)
 	return true;
 }
 
-bool RegionVMTransaction::Publish(const Validator &verify, std::string &error)
+bool RegionVMTransaction::Publish(const Validator &verify, std::string &error, const std::function<void()> &before_replace)
 {
 	error.clear();
 	failure_ = {};
@@ -387,6 +426,8 @@ bool RegionVMTransaction::Publish(const Validator &verify, std::string &error)
 #endif
 	rename->FileNameLength = static_cast<DWORD>(name_bytes);
 	memcpy(rename->FileName, state.target_path.data(), name_bytes);
+	if (before_replace)
+		before_replace();
 	if (!SetFileInformationByHandle(file.get(), FileRenameInfo, rename, info_bytes)) {
 		status = GetLastError();
 		return Fail(failure_, error, status == ERROR_SHARING_VIOLATION || status == ERROR_LOCK_VIOLATION ?

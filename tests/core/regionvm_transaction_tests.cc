@@ -10,6 +10,7 @@
 #include <iostream>
 #include <shellapi.h>
 #include <stdexcept>
+#include <winternl.h>
 #include "gtest/gtest.h"
 
 namespace {
@@ -18,6 +19,7 @@ using regionvm::RegionVMTransaction;
 
 const DWORD share_all = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 constexpr DWORD worker_timeout_ms = 30000;
+constexpr auto file_case_sensitive_information = static_cast<FILE_INFORMATION_CLASS>(71);
 
 struct CloseWorkerHandle {
 	void operator()(void *handle) const
@@ -442,6 +444,84 @@ TEST_F(RegionVMTransactionTest, LocksCanonicalTargetAndPreservesLateArrivals)
 	EXPECT_EQ("late", ReadTarget());
 }
 
+TEST_F(RegionVMTransactionTest, KeepsAnExplicitOutputMatchingTheNextStagingNameAbsentUntilPublish)
+{
+	std::wstring first_stage;
+	std::string error;
+	{
+		RegionVMTransaction seed;
+		ASSERT_TRUE(seed.Begin(Target(), error)) << error;
+		first_stage = os::FromUTF8(seed.staged_path());
+	}
+	const auto first_leaf = first_stage.substr(first_stage.find_last_of(L'\\') + 1);
+	const size_t number = first_leaf.find_last_of(L'-') + 1;
+	const auto id = std::stoull(first_leaf.substr(number));
+	const std::wstring target = first_leaf.substr(0, number) + std::to_wstring(id + 1) + L".tmp";
+	ASSERT_FALSE(Exists(Path(target.c_str())));
+	std::wstring rejected_stage;
+	{
+		RegionVMTransaction rejected;
+		ASSERT_TRUE(rejected.Begin(Target(target.c_str()), error)) << error;
+		rejected_stage = os::FromUTF8(rejected.staged_path());
+		EXPECT_FALSE(Exists(Path(target.c_str())));
+		Stage(rejected, "rejected bytes");
+		EXPECT_FALSE(rejected.Publish([&](HANDLE reader, std::string &) {
+			EXPECT_EQ("rejected bytes", Read(reader));
+			EXPECT_FALSE(Exists(Path(target.c_str())));
+			return false;
+		}, error));
+		EXPECT_EQ("transaction-stage-validation", error);
+	}
+	EXPECT_FALSE(Exists(rejected_stage));
+	EXPECT_FALSE(Exists(Path(target.c_str())));
+	ExpectNoTransactionFiles();
+	RegionVMTransaction retry;
+	ASSERT_TRUE(retry.Begin(Target(target.c_str()), error)) << error;
+	const auto accepted_stage = os::FromUTF8(retry.staged_path());
+	Stage(retry, "accepted bytes");
+	ASSERT_TRUE(retry.Publish([&](HANDLE reader, std::string &) {
+		EXPECT_FALSE(Exists(Path(target.c_str())));
+		return Read(reader) == "accepted bytes";
+	}, error)) << error;
+	EXPECT_EQ("accepted bytes", ReadTarget(target.c_str()));
+	EXPECT_FALSE(Exists(accepted_stage));
+}
+
+TEST_F(RegionVMTransactionTest, KeepsExplicitOutputAbsentWhenTheOldAuxiliaryNameGeneratedItsShortAlias)
+{
+	const auto check = [&](const wchar_t *long_leaf, const wchar_t *fallback_alias) {
+		const auto long_path = Path(long_leaf);
+		Create(long_path, "8.3 alias probe");
+		WIN32_FIND_DATAW info{};
+		const HANDLE found = FindFirstFileW(long_path.c_str(), &info);
+		ASSERT_NE(INVALID_HANDLE_VALUE, found);
+		ASSERT_TRUE(FindClose(found));
+		ASSERT_TRUE(DeleteFileW(long_path.c_str()));
+		const auto leaf = info.cAlternateFileName[0] ? info.cAlternateFileName : fallback_alias;
+		const auto target = Path(leaf);
+		ASSERT_FALSE(Exists(target));
+		std::string error;
+		{
+			RegionVMTransaction transaction;
+			ASSERT_TRUE(transaction.Begin(Target(leaf), error)) << error;
+			EXPECT_FALSE(Exists(target));
+			Stage(transaction, "candidate bytes");
+			EXPECT_FALSE(transaction.Publish([&](HANDLE reader, std::string &) {
+				EXPECT_FALSE(Exists(target));
+				EXPECT_EQ("candidate bytes", Read(reader));
+				return false;
+			}, error));
+			EXPECT_EQ("transaction-stage-validation", error);
+		}
+		EXPECT_FALSE(Exists(target));
+		ExpectNoTransactionFiles();
+		std::wcout << L"Checked absent output " << leaf << L" while auxiliary files were live"
+			<< (info.cAlternateFileName[0] ? L" (observed Windows short name)" : L" (short names disabled)") << L'\n';
+	};
+	check(L".~regionvm-probe.tmp", L"~REGIO~1.TMP");
+	check(L".~regionvm-probe.lock", L"~REGIO~1.LOC");
+}
+
 TEST_F(RegionVMTransactionTest, RejectsReplacementOfTheStagedPath)
 {
 	std::string error;
@@ -562,6 +642,41 @@ TEST_F(RegionVMTransactionTest, TwoProcessesStageAndPublishDifferentPathsIndepen
 	std::cout << "Independent staged PIDs " << first.pid() << " and " << second.pid() << '\n';
 }
 
+TEST_F(RegionVMTransactionTest, TwoProcessesPublishDistinctTargetCasingsInCaseSensitiveDirectory)
+{
+	using SetInformation = NTSTATUS (NTAPI *)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, FILE_INFORMATION_CLASS);
+	const auto set_information = reinterpret_cast<SetInformation>(
+		GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetInformationFile"));
+	ASSERT_TRUE(set_information);
+	{
+		WorkerHandle directory(CreateFileW(Directory().c_str(),
+			FILE_WRITE_ATTRIBUTES | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD,
+			share_all, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+		ASSERT_NE(INVALID_HANDLE_VALUE, directory.get());
+		IO_STATUS_BLOCK io_status{};
+		ULONG flags = FILE_CS_FLAG_CASE_SENSITIVE_DIR;
+		const NTSTATUS status = set_information(directory.get(), &io_status, &flags, sizeof(flags), file_case_sensitive_information);
+		ASSERT_GE(status, 0L) << std::hex << status;
+	}
+	Create(Path(L"result.txt"), "lowercase original");
+	ASSERT_FALSE(Exists(Path(L"RESULT.TXT")));
+	TransactionWorker lower;
+	TransactionWorker upper;
+	lower.Start(Path(L"result.txt"), L"hold");
+	lower.WaitForStaging();
+	upper.Start(Path(L"RESULT.TXT"), L"hold-other");
+	upper.WaitForStaging();
+	upper.Release();
+	upper.ExpectSuccess();
+	EXPECT_EQ("lowercase original", ReadTarget(L"result.txt"));
+	EXPECT_EQ("other bytes", ReadTarget(L"RESULT.TXT"));
+	lower.Release();
+	lower.ExpectSuccess();
+	EXPECT_EQ("child bytes", ReadTarget(L"result.txt"));
+	EXPECT_EQ("other bytes", ReadTarget(L"RESULT.TXT"));
+	ExpectNoTransactionFiles();
+}
+
 TEST_F(RegionVMTransactionTest, CancelsSealedChildWithoutPublicationAndReleasesItsTarget)
 {
 	for (const bool existing : {false, true}) {
@@ -582,6 +697,53 @@ TEST_F(RegionVMTransactionTest, CancelsSealedChildWithoutPublicationAndReleasesI
 		TransactionWorker retry;
 		retry.Start(target, L"retry");
 		retry.ExpectSuccess();
+		EXPECT_EQ("retry bytes", ReadTarget(name));
+		ExpectNoTransactionFiles();
+	}
+}
+
+TEST_F(RegionVMTransactionTest, CancellationAtFinalReplacePreservesBothTargetStatesAndAllowsRetry)
+{
+	for (const bool existing : {false, true}) {
+		const wchar_t *name = existing ? L"kept.txt" : L"absent.txt";
+		if (existing)
+			Create(Path(name), "old bytes");
+		std::string error;
+		std::wstring cancelled_stage;
+		const auto check_original = [&]() {
+			if (existing)
+				EXPECT_EQ("old bytes", ReadTarget(name));
+			else
+				EXPECT_FALSE(Exists(Path(name)));
+		};
+		{
+			RegionVMTransaction transaction;
+			ASSERT_TRUE(transaction.Begin(Target(name), error)) << error;
+			cancelled_stage = os::FromUTF8(transaction.staged_path());
+			Stage(transaction, "cancelled bytes");
+			bool verified = false;
+			const auto verify = [&](HANDLE reader, std::string &) {
+				verified = Read(reader) == "cancelled bytes";
+				return verified;
+			};
+			const auto cancel = [&]() {
+				EXPECT_TRUE(verified);
+				check_original();
+				RegionVMTransaction conflict;
+				std::string conflict_error;
+				EXPECT_FALSE(conflict.Begin(Target(name), conflict_error));
+				EXPECT_EQ(0u, conflict_error.find("transaction-target-conflict")) << conflict_error;
+				throw canceled_error("fixture cancellation");
+			};
+			EXPECT_THROW(transaction.Publish(verify, error, cancel), canceled_error);
+		}
+		check_original();
+		EXPECT_FALSE(Exists(cancelled_stage));
+		ExpectNoTransactionFiles();
+		RegionVMTransaction retry;
+		ASSERT_TRUE(retry.Begin(Target(name), error)) << error;
+		Stage(retry, "retry bytes");
+		ASSERT_TRUE(retry.Publish([&](HANDLE reader, std::string &) { return Read(reader) == "retry bytes"; }, error)) << error;
 		EXPECT_EQ("retry bytes", ReadTarget(name));
 		ExpectNoTransactionFiles();
 	}

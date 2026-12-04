@@ -44,7 +44,7 @@ public:
 	bool Seal(std::string &error);
 
 	// The borrowed validator handle is read-only and starts at offset zero.
-	bool Publish(const Validator &verify, std::string &error);
+	bool Publish(const Validator &verify, std::string &error, const std::function<void()> &before_replace = {});
 
 private:
 	struct State;
