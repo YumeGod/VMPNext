@@ -3,6 +3,7 @@
 #include "../../core/processors.h"
 #include "../../core/core.h"
 #include "../../core/osutils.h"
+#include "../../core/regionvm_report.h"
 
 #include <fstream>
 #include <iterator>
@@ -138,6 +139,23 @@ TEST(RegionVMConfigTest, CoreRoundTripAndSaveAs)
 	EXPECT_EQ("../seh-x64", core.input_file_name());
 	ASSERT_TRUE(core.Save());
 	EXPECT_NE(ReadProjectFile(source).find("File=\"contract.json\""), std::string::npos);
+#ifdef _WIN32
+	const auto expect_exception_rejection = [&](const std::string &path) {
+		SCOPED_TRACE(path);
+		log.error.clear();
+		ASSERT_TRUE(core.Open(path)) << log.error;
+		EXPECT_FALSE(core.Compile());
+		const auto &result = core.regionvm_result();
+		// The member starts in a function covered by the fixture's C++ exception handler.
+		EXPECT_EQ("unmodeled-source-exception-metadata", result.reason) << log.error;
+		EXPECT_TRUE(result.diagnostic_source.has_rva);
+		EXPECT_EQ("order", result.diagnostic_source.region_id);
+		EXPECT_EQ(0x1000u, result.diagnostic_source.rva);
+		EXPECT_EQ("Region=order, RVA=0x1000, RVA=0x1000, related RVA=0x2820", result.diagnostic_selector);
+		EXPECT_NE(std::string::npos, log.error.find("[unmodeled-source-exception-metadata]")) << log.error;
+	};
+	expect_exception_rejection(source);
+#endif
 	ASSERT_TRUE(core.SaveAs(target));
 	const std::string relocated = ReadProjectFile(target);
 	EXPECT_NE(relocated.find("VendorData Id=\"root-extra\""), std::string::npos);
@@ -155,12 +173,11 @@ TEST(RegionVMConfigTest, CoreRoundTripAndSaveAs)
 	ASSERT_TRUE(evidence);
 	ASSERT_TRUE(evidence->Attribute("File"));
 	EXPECT_EQ("evidence path marker", ReadProjectFile(os::CombinePaths(target_directory.c_str(), evidence->Attribute("File"))));
+#ifdef _WIN32
+	expect_exception_rejection(target);
+#else
 	ASSERT_TRUE(core.Open(target)) << log.error;
 	EXPECT_FALSE(core.Compile());
-#ifdef _WIN32
-	EXPECT_NE(log.error.find("[unsupported-source-transfer]"), std::string::npos) << log.error;
-	EXPECT_NE(log.error.find("RVA=0x1033"), std::string::npos) << log.error;
-#else
 	EXPECT_NE(log.error.find("[unsupported-regionvm-host]"), std::string::npos);
 #endif
 	WriteProjectFile(target, "<Document><Protection VMBackend=\"regionvm\">");
