@@ -14,6 +14,7 @@ ROUTINES = {"circuit": "FixtureCircuit", "diamond": "FixtureDiamond", "private":
 MEMBERS = ["FixtureControl", "FixtureControlAlternate", "FixtureControlHelper", "FixtureControlRecursive",
            "FixtureMini", "FixtureMiniFold", *ROUTINES.values()]
 MINI_FAULT = "mini-actual-read-fault"
+WORD_MASK = (1 << 64) - 1
 BOUNDARY = {
     "mini": ("minimum-loop-and-effects", "FixtureMini", "FixtureMiniFinalize"),
     "batch": ("c07-record-stream", "FixtureProcessBatch", "FixturePostLedger"),
@@ -70,7 +71,7 @@ def request(case):
     else:
         entry = ROUTINES[mode]
     values += [0] * (4 - len(values))
-    return f"{case['id']} {entry} {' '.join(f'{value:x}' for value in values)} rw {'00'*16} 202 {'00'*24}"
+    return f"{case['id']} {entry} {' '.join(f'{value:x}' for value in values)} rw+rax-mask {'00'*16} 202 {'00'*24}"
 
 
 def verify_trace(case, symbols, effects):
@@ -122,8 +123,8 @@ def run_format(kind, args, native, build, selected):
     rows = []
     for case in selected:
         record, *trace = results[case["id"]].split(" | ")
-        _, status, pc, output_value, _, _, first_slot, *_ = record.split()
-        result = int(output_value, 16)
+        fields = record.split()
+        _, status, pc, output_value, _, _, first_slot, first_slot_mask, *_ = fields
         expected = number(case["actual"][kind]["returned"])
         effects = [tuple(int(field, 16) for field in event.split(":")) for event in trace]
         symbols = native["oracles"][kind]["symbols"]
@@ -139,12 +140,19 @@ def run_format(kind, args, native, build, selected):
                       "native_exception": actual["exception_code"], "native_calls": actual["calls"],
                       "matches": matches_fault}
             result = int(first_slot, 16)
-            matches = matches_fault and result == expected
+            source_mask = int(first_slot_mask, 16)
+            matches = matches_fault
         else:
+            label, _, mask = fields[-1].partition("=")
+            if label != "rax-mask":
+                raise ValueError(f"The {kind} business reference omitted the RAX defined mask for {case['id']}")
+            result = int(output_value, 16)
+            source_mask = int(mask, 16)
             detail = verify_trace(case, symbols, effects)
-            matches = status == "none" and result == expected and detail["matches"]
+            matches = status == "none" and detail["matches"]
         rows.append({"case": case["id"], "native": hex(expected), "source": hex(result), "source_trace": detail,
-                     "match": matches})
+                     "required_defined_mask": hex(WORD_MASK), "source_defined_mask": hex(source_mask),
+                     "match": matches and result == expected and (source_mask & WORD_MASK) == WORD_MASK})
     return {"input_sha256": digest(image), "map_sha256": digest(map_file), "cases": rows}
 
 

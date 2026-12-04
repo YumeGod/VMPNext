@@ -738,7 +738,7 @@ SourceMachineState InitialState(const std::array<uint64_t, 4> &args, uint64_t fl
 }
 
 void PrintCase(const std::string &case_id, const SourceExecutionResult &result, const FixtureEnvironment &environment, size_t bytes,
-	bool repeat_registers, bool divide_context, bool fault_details)
+	bool repeat_registers, bool divide_context, bool fault_details, bool report_rax_mask)
 {
 	uint64_t flags = 0, defined = 0;
 	for (size_t index = 0; index < result.state.flags.size(); ++index) {
@@ -784,6 +784,8 @@ void PrintCase(const std::string &case_id, const SourceExecutionResult &result, 
 	std::cout << ' ';
 	for (size_t index = 0; index < bytes; ++index)
 		std::cout << std::setw(2) << std::setfill('0') << environment.Read(input_buffer + index, 8).value;
+	if (report_rax_mask)
+		std::cout << " rax-mask=" << result.state.registers[0].defined_mask;
 	for (const auto &effect : result.effects) {
 		std::cout << " | " << effect.origin.instruction_rva << ':' << effect.origin.substep << ':'
 			<< static_cast<unsigned>(effect.kind) << ':' << effect.contract.width << ':' << effect.address << ':'
@@ -1511,6 +1513,7 @@ int main(int argc, char **argv)
 			!ValidBytes(bytes, 64) || !ValidBytes(initial_output, 128))
 			return 4;
 		try {
+			const bool report_rax_mask = RemoveModeSuffix(mode, "+rax-mask");
 			const bool fault_details = RemoveModeSuffix(mode, "+fault-details");
 			const bool divide_context = RemoveModeSuffix(mode, "+divide-kind");
 			const bool inject = RemoveModeSuffix(mode, "+af");
@@ -1525,7 +1528,8 @@ int main(int argc, char **argv)
 				std::cerr << case_id << ' ' << std::hex << result.origin.instruction_rva << ' ' << result.detail << '\n';
 				return 5;
 			}
-			PrintCase(case_id, result, environment, bytes.size() / 2, mode.compare(0, 4, "rep-") == 0, divide_context, fault_details);
+			PrintCase(case_id, result, environment, bytes.size() / 2, mode.compare(0, 4, "rep-") == 0, divide_context,
+				fault_details, report_rax_mask);
 		} catch (const std::exception &failure) {
 			std::cerr << case_id << ' ' << failure.what() << '\n';
 			return 5;

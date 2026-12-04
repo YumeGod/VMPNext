@@ -342,6 +342,8 @@ Windows 严格 CLI 收到第一次 Ctrl+C 或 Ctrl+Break 后，会在下一个�
 
 ## 源语义与外部调用
 
+普通业务回放现在核对 64 位返回值的每一位是否已确定。读故障样例则核对输出缓冲区原有的 64 位哨兵。Debug 主仓重跑原 EXE 和 DLL，各核对一次正常返回和一次故障，两种格式的原值和完整位掩码均一致。对同一整数 DLL，固定进位的两次调用分别给出确定的 0 和 1；进位未定义时这次返回 1，但工具同时报告最低位未知。回归用例保留原数值，仅将返回值或哨兵的一位设为未知，两种情况都停止报告匹配。记录见 `tmp/regionvm/arithmetic-defined-bits-dev-08/reference-returns/targeted.json` 和同目录上一级的 `business-mask-negative.log`。
+
 加减系列指令的结构检查现会追溯算术标志使用的结果、左右操作数和进位来源。针对 10 种指令形式，每种分别替换四处输入之一，旧版放行的 40 个错误连接现均以 `source-arithmetic-flag` 拒绝，原始连接均可接受。主仓 Debug 直接覆盖此修改和整数回放的 16 项用例通过。记录在 `tmp/regionvm/arithmetic-defined-bits-dev-08/regionvm-arithmetic-flag-baseline.txt`、同目录 `regionvm-arithmetic-flag-debug.txt` 和 `numeric-focused.xml`。
 
 第 3 组的整数加减回放现在按位保留可确定的结果及标志。两个操作数引用同一个源值时，回放会保留这一约束。在同一个原始 Win64 DLL 上以 Debug 工具核对 276 组输入，其中 184 组固定进位，92 组允许进位取两种值。在这 92 组中，旧版有 87 组丢失了可确定的信息，修复后为 0 组。两种合法进位产生不同结果的位仍记为未知。记录位于 `tmp/regionvm/arithmetic-defined-bits-dev-08/native-before/evidence.json` 和同目录 `native-main/evidence.json`。可用 `python tmp/regionvm/arithmetic-defined-bits-dev-08/oracle/run_oracle.py --tool bin/64/Debug/regionvm-source-replay.exe --fixture-dir tmp/regionvm/arithmetic-defined-bits-dev-08/oracle/fixture --output tmp/regionvm/arithmetic-recheck --expect fixed` 复算。对同一 DLL 的严格项目，注册 Debug CLI 读完所选函数的 10 条指令，在后端以 `backend-not-ready` 退出，保留原目标文件；成品证据仍待取得。见同目录 `strict-main/result.json`。
