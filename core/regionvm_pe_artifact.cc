@@ -14,7 +14,10 @@ using Bytes = std::vector<uint8_t>;
 constexpr uint32_t pe_signature = 0x00004550;
 constexpr uint16_t image_amd64 = 0x8664;
 constexpr uint16_t optional_pe32_plus = 0x020b;
+constexpr uint16_t image_dll = 0x2000;
 constexpr size_t section_header_size = 40;
+constexpr size_t export_directory = 112;
+constexpr uint32_t export_record_size = 40;
 constexpr size_t exception_directory = 112 + 3 * 8;
 constexpr size_t security_directory = 112 + 4 * 8;
 constexpr uint32_t code_permissions = 0x60000020;
@@ -171,6 +174,98 @@ bool ParsePe(const Bytes &bytes, PeView &view)
 		view.sections.push_back(std::move(section));
 	}
 	return (view.exception_rva == 0) == (view.exception_size == 0);
+}
+
+uint32_t ExportBacking(const PeView &pe, uint32_t rva, size_t &raw)
+{
+	if (!rva)
+		return 0;
+	if (rva < pe.headers_size) {
+		raw = rva;
+		return pe.headers_size - rva;
+	}
+	const Section *section = pe.Backed(rva, 1, raw);
+	return section ? section->raw_size - (rva - section->rva) : 0;
+}
+
+bool ReadPeString(const Bytes &bytes, size_t raw, uint32_t backed, std::string &value)
+{
+	if (!backed)
+		return false;
+	const char *first = reinterpret_cast<const char *>(bytes.data() + raw);
+	const char *limit = first + backed;
+	const char *end = std::find(first, limit, '\0');
+	if (end == first || end == limit)
+		return false;
+	value.assign(first, end);
+	return true;
+}
+
+bool ReadExportString(const Bytes &bytes, const PeView &pe, uint32_t rva, std::string &value, uint32_t maximum = UINT32_MAX)
+{
+	size_t raw = 0;
+	const uint32_t backed = ExportBacking(pe, rva, raw);
+	return ReadPeString(bytes, raw, std::min(backed, maximum), value);
+}
+
+bool ReadPublicExports(const Bytes &bytes, const PeView &pe, RegionPePublicExports &result)
+{
+	result.is_dll = (U16(bytes, pe.file_header + 18) & image_dll) != 0;
+	if (!result.is_dll)
+		return true;
+	const uint32_t directory_rva = U32(bytes, pe.optional + export_directory);
+	const uint32_t directory_size = U32(bytes, pe.optional + export_directory + 4);
+	if (!directory_rva && !directory_size)
+		return true;
+	const uint64_t directory_end = uint64_t(directory_rva) + directory_size;
+	size_t record = 0;
+	if (directory_size < export_record_size || directory_end > pe.image_size || ExportBacking(pe, directory_rva, record) < export_record_size)
+		return false;
+
+	const uint32_t base = U32(bytes, record + 16);
+	const uint32_t functions = U32(bytes, record + 20);
+	const uint32_t names = U32(bytes, record + 24);
+	if (!functions)
+		return !names;
+	size_t address_table = 0;
+	if (functions - 1 > UINT32_MAX - base || functions > ExportBacking(pe, U32(bytes, record + 28), address_table) / 4)
+		return false;
+	for (size_t i = 0; i < functions; ++i) {
+		const uint32_t rva = U32(bytes, address_table + i * 4);
+		// A zero EAT slot fails lookup like an ordinal outside the table.
+		if (!rva)
+			continue;
+		RegionPeExportTarget target;
+		if (rva >= directory_rva && rva < directory_end) {
+			if (!ReadExportString(bytes, pe, rva, target.forwarder, static_cast<uint32_t>(directory_end - rva)))
+				return false;
+		} else {
+			if (rva >= pe.image_size || (rva >= pe.headers_size && !pe.Mapped(rva, 1)))
+				return false;
+			target.direct_rva = rva;
+		}
+		result.ordinals.emplace_back(base + static_cast<uint32_t>(i), std::move(target));
+	}
+	if (!names)
+		return true;
+	size_t name_table = 0, index_table = 0;
+	if (names > ExportBacking(pe, U32(bytes, record + 32), name_table) / 4 ||
+		names > ExportBacking(pe, U32(bytes, record + 36), index_table) / 2)
+		return false;
+	std::string previous_name;
+	for (size_t i = 0; i < names; ++i) {
+		const uint16_t index = U16(bytes, index_table + i * 2);
+		std::string name;
+		// The loader binary-searches the name pointer table in case-sensitive order.
+		if (index >= functions || !ReadExportString(bytes, pe, U32(bytes, name_table + i * 4), name) ||
+			previous_name >= name)
+			return false;
+		// Names referencing a zero slot fail lookup, including the ordinary debugger sentinel.
+		if (U32(bytes, address_table + size_t(index) * 4))
+			result.names.emplace_back(name, base + index);
+		previous_name = std::move(name);
+	}
+	return true;
 }
 
 bool BuildError(ProjectError &error, const char *reason, const char *detail, uint32_t rva = 0)
@@ -451,6 +546,8 @@ bool AssembleRegionPeArtifact(const SourceImageSnapshot &snapshot, const SourceA
 	if (!ReadExceptions(snapshot.bytes, original, old_ranges))
 		return BuildError(error, "invalid-region-pe-unwind", "The original AMD64 exception directory cannot be retained");
 	RegionPeArtifact result;
+	if (!ReadPublicExports(snapshot.bytes, original, result.source_exports))
+		return BuildError(error, "invalid-region-pe-public-exports", "The original DLL export lookup tables cannot be decoded");
 	result.bytes = snapshot.bytes;
 	result.code_rva = original.image_size;
 	Bytes code;
@@ -585,19 +682,25 @@ bool MatchRange(const Bytes &left, const PeView &before, const Bytes &right, con
 		std::equal(left.begin() + source, left.begin() + source + size, right.begin() + output);
 }
 
+const char *PublicExportDifference(const Bytes &bytes, const PeView &pe, const RegionPePublicExports &original)
+{
+	RegionPePublicExports final;
+	if (!ReadPublicExports(bytes, pe, final))
+		return "The final DLL export lookup tables cannot be decoded";
+	if (original.is_dll != final.is_dll)
+		return "The PE DLL characteristic changed in the final image";
+	if (original.ordinals != final.ordinals)
+		return "The DLL export ordinals or their targets differ from the original input";
+	if (original.names != final.names)
+		return "The DLL export names or their ordinal mappings differ from the original input";
+	return nullptr;
+}
+
 bool ReadName(const Bytes &bytes, const PeView &pe, uint32_t rva, std::string &name)
 {
 	size_t raw = 0;
 	const Section *section = pe.Backed(rva, 1, raw);
-	if (!section)
-		return false;
-	const char *first = reinterpret_cast<const char *>(bytes.data() + raw);
-	const char *limit = first + section->raw_size - (rva - section->rva);
-	const char *end = std::find(first, limit, '\0');
-	if (end == limit || end == first)
-		return false;
-	name.assign(first, end);
-	return true;
+	return section && ReadPeString(bytes, raw, section->raw_size - (rva - section->rva), name);
 }
 
 bool MatchNativeImports(const Bytes &bytes, const PeView &pe, const std::vector<SourceImport> &imports, bool require_none = false)
@@ -792,10 +895,12 @@ bool VerifyRegionPeArtifact(HANDLE staged, const RegionPeArtifact &expected,
 }
 
 bool ObservePackedRegionPeArtifact(HANDLE staged, const RegionPeArtifact &expected,
-	std::vector<VerifiedMemberLocation> &locations, std::vector<RegionPeBundleLocation> &actual_bundles, std::string &error, bool require_packing)
+	std::vector<VerifiedMemberLocation> &locations, std::vector<RegionPeBundleLocation> &actual_bundles, ProjectError &failure, bool require_packing)
 {
 	locations.clear();
 	actual_bundles.clear();
+	failure = {};
+	std::string &error = failure.detail;
 	Bytes bytes;
 	PeView before, after;
 	if (!ReadPackedStage(staged, bytes, error))
@@ -805,6 +910,8 @@ bool ObservePackedRegionPeArtifact(HANDLE staged, const RegionPeArtifact &expect
 		error = "The final packed PE does not carry its ordinary loader entry and layout";
 		return false;
 	}
+	if (const char *difference = PublicExportDifference(bytes, after, expected.source_exports))
+		return BuildError(failure, "regionvm-final-export-abi", difference);
 	size_t entry = 0, old_code_raw = 0, new_code_raw = 0, unwind_offset = 0;
 	const Section *loader = after.Backed(after.entry_rva, 1, entry);
 	const Section *old_code = before.Backed(expected.code_rva, 1, old_code_raw);

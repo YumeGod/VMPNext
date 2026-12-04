@@ -47,8 +47,24 @@ struct RegionPeHostProjection {
 	Win64HostInspection inspection;
 };
 
+struct RegionPeExportTarget {
+	uint32_t direct_rva = 0;
+	std::string forwarder;
+	bool operator==(const RegionPeExportTarget &other) const
+	{
+		return direct_rva == other.direct_rva && forwarder == other.forwarder;
+	}
+};
+
+struct RegionPePublicExports {
+	bool is_dll = false;
+	std::vector<std::pair<uint32_t, RegionPeExportTarget>> ordinals;
+	std::vector<std::pair<std::string, uint32_t>> names;
+};
+
 struct RegionPeArtifact {
 	std::vector<uint8_t> bytes;
+	RegionPePublicExports source_exports;
 	std::vector<VerifiedMemberLocation> locations;
 	std::vector<RegionPeBundleLocation> bundles;
 	std::vector<RegionPeReturnLocation> returns;
@@ -71,7 +87,7 @@ bool AssembleRegionPeArtifact(const SourceImageSnapshot &snapshot, const SourceA
 bool VerifyRegionPeArtifact(HANDLE staged, const RegionPeArtifact &expected,
 	std::vector<VerifiedMemberLocation> &locations, std::string &error);
 bool ObservePackedRegionPeArtifact(HANDLE staged, const RegionPeArtifact &expected,
-	std::vector<VerifiedMemberLocation> &locations, std::vector<RegionPeBundleLocation> &actual_bundles, std::string &error,
+	std::vector<VerifiedMemberLocation> &locations, std::vector<RegionPeBundleLocation> &actual_bundles, ProjectError &failure,
 	bool require_packing = true);
 #endif
 

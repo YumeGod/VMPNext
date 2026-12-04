@@ -262,9 +262,9 @@
         "C06-R"
       ],
       "implementation": ["core/regionvm_product.cc", "core/regionvm_host_win64.cc", "core/regionvm_pe_artifact.cc", "core/core.cc", "core/pefile.cc"],
-      "positive_tests": ["tests/core/regionvm_host_win64_tests.cc", "tests/regionvm/fixtures/source-ownership/run_business_console.py"],
-      "negative_tests": ["tests/core/regionvm_host_win64_tests.cc", "tests/console/test_console.py"],
-      "engineering_evidence": ["tmp/regionvm/host-circuit-engineering-clean/evidence.json", "tmp/regionvm/business-default-pack-control/registered-exe/narrow-pages-trial-05.json", "tmp/regionvm/business-default-pack-control/registered-dll/narrow-pages-trial-05.json", "tmp/regionvm/business-default-pack-control/trial-05-exe/public-business.json", "tmp/regionvm/business-default-pack-control/trial-05-dll/public-business.json"],
+      "positive_tests": ["tests/core/pefile_tests.cc", "tests/core/regionvm_lua_tests.cc", "tests/core/regionvm_host_win64_tests.cc", "tests/regionvm/fixtures/source-ownership/run_business_console.py"],
+      "negative_tests": ["tests/core/regionvm_lua_tests.cc", "tests/core/regionvm_host_win64_tests.cc", "tests/console/test_console.py"],
+      "engineering_evidence": ["tmp/regionvm/host-circuit-engineering-clean/evidence.json", "tmp/regionvm/business-default-pack-control/registered-exe/narrow-pages-trial-05.json", "tmp/regionvm/business-default-pack-control/registered-dll/narrow-pages-trial-05.json", "tmp/regionvm/business-default-pack-control/trial-05-exe/public-business.json", "tmp/regionvm/business-default-pack-control/trial-05-dll/public-business.json", "tmp/regionvm/public-export-abi-dev-07/ordinary-main/result.json", "tmp/regionvm/public-export-abi-dev-07/strict-main/result.json", "tmp/regionvm/public-export-abi-dev-07/strict-hook-main/result.json"],
       "product_evidence": []
     },
     {

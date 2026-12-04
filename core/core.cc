@@ -2480,11 +2480,14 @@ bool Core::CompileRegionVM(CompileOptions &options)
 		CheckRegionVMCancellation();
 		report.stage = "verification";
 	};
+	regionvm::ProjectError staged_image_failure;
 	const auto verify_and_report = [&](HANDLE file, std::string &verification_error) {
 		CheckRegionVMCancellation();
 		std::vector<regionvm::VerifiedMemberLocation> locations;
-		if (!build.verify_staged_image(file, locations, verification_error))
+		if (!build.verify_staged_image(file, locations, staged_image_failure)) {
+			verification_error = staged_image_failure.detail;
 			return false;
+		}
 		CheckRegionVMCancellation();
 		if (!regionvm::Sha256(file, report.output_sha256)) {
 			verification_error = "regionvm-output-digest-failed";
@@ -2520,7 +2523,12 @@ bool Core::CompileRegionVM(CompileOptions &options)
 		}
 	};
 	if (!regionvm::FinalizeStagedOutput(transaction, close_writer, final_hook, verify_and_report, error, &report, before_replace)) {
-		Notify(mtError, NULL, (report.stage == "staging" ? "[regionvm-staging-failed] " : "[regionvm-publish-failed] ") + error);
+		if (!staged_image_failure.reason.empty()) {
+			SetRegionVMFailure(staged_image_failure.reason, staged_image_failure.detail);
+			Notify(mtError, NULL, "[" + staged_image_failure.reason + "] " + staged_image_failure.detail);
+		} else {
+			Notify(mtError, NULL, (report.stage == "staging" ? "[regionvm-staging-failed] " : "[regionvm-publish-failed] ") + error);
+		}
 		return false;
 	}
 	regionvm::RecordPublishedOutput(report, options.watermark, log_);

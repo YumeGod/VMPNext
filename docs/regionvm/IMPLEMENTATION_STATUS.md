@@ -280,6 +280,12 @@ Windows PE 允许多个公开名称指向同一个导出序号。原读写器只
 
 实现位于 `core/pefile.cc` 和 `core/pefile.h`。普通 PE 名称查询、克隆及写出均保留别名。记录在 `tmp/regionvm/public-export-abi-dev-07/` 下的 `ordinary-before/result.json`、`ordinary-main/result.json` 和 `writer-independent/`。复现时用 `.\build.bat -Target Console -Configuration Debug` 构建 CLI，再对 `input/check_public_export_in_cli.py` 依次传入该 CLI、`input/invoice.dll`、新的结果目录。主仓的 `PEFileTest.CompileDLLWithExportAlias` 还通过真实 PE 保存后重新打开，核对名字与序号。
 
+严格 RegionVM 现在从冻结输入和最终暂存 DLL 分别读取公开名称、序号和目标。实际打包时，只装入检查器、仍用旧写出逻辑的对照构建在验证阶段识别出丢失的别名。主仓合入写出修复后，同一项目通过导出核对并得到暂存 DLL 的 SHA-256，随后在 Max 结构验证处以 `unsupported-regionvm-structure-proof` 停止。在同一份 Debug 工具和输入上，让最终 Lua 钩子清除暂存 DLL 的导出目录，机器可读报告准确记录了 `verification / regionvm-final-export-abi`。两次严格编译均保住原目标，发布回执和残留暂存文件均为零。此检查覆盖 Windows 可查到的公开入口、数据地址及转发目标。函数行为与可写数据仍需实际运行核对。
+
+上述三次编译的记录分别为同目录 `strict-before-writer/result.json`、`strict-main/result.json` 和 `strict-hook-main/result.json`。以 `input/check_invoice_strict_save.py` 依次传入 Debug CLI、`input/strict`、新的结果目录、打包选项 `256`，即可重跑正常编译。再传 `input/strip-exports.lua` 即可重跑拒绝情形。普通编译记录了输入和输出大小，各次 CLI 调用均记录了耗时。工具构建见 `build-summary.json`，五项相关 Debug 核心检查的结果见 `focused.xml`。
+
+同一 DLL 的两个公开名称也可用于外调绑定。主仓 Debug CLI 分别按主名和别名读取了同一被调 DLL 及 PDB，均把调用位置 `0x1012` 绑定到被调入口 `0x1000`。Windows 从别名调用得 25。两个严格项目随后同样返回 `backend-not-ready`。两次签名核对和原生返回值存于 `call-binding-main/result.json`。
+
 ## M6.2 输出文件并发修改
 
 主仓 Windows Debug 命令行在 Ctrl+Break 取消后，用同一项目和同一输出路径再次编译。重试成功取得输出锁，生成了有 SHA-256 记录的暂存 PE，随后在最终结构验证阶段返回 `unsupported-regionvm-structure-proof`。此版本尚未提供 `verify_max_profile` 的实现。旧目标的 SHA-256 保持一致，目录中没有遗留暂存文件或发布回执。实际重试记录见 `tmp/regionvm/publication-workflow-dev-06/retry-main.json`。

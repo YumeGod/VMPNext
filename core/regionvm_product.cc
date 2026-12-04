@@ -447,13 +447,13 @@ bool ReadFinalBundle(HANDLE file, const RegionPeBundleLocation &range, std::vect
 
 bool VerifyFinalRegionImage(HANDLE file, const RegionPeArtifact &artifact, const std::vector<SourceRegionIR> &regions,
 	const std::vector<FrozenNativeRegion> &frozen, bool packed, std::vector<VerifiedMemberLocation> &locations,
-	std::string &error, const std::function<void()> &check_cancellation)
+	ProjectError &failure, const std::function<void()> &check_cancellation)
 {
 	std::vector<RegionPeBundleLocation> actual_bundles;
-	if (!ObservePackedRegionPeArtifact(file, artifact, locations, actual_bundles, error, packed))
+	if (!ObservePackedRegionPeArtifact(file, artifact, locations, actual_bundles, failure, packed))
 		return false;
 	if (actual_bundles.size() != regions.size()) {
-		error = "regionvm-final-bundle-count";
+		failure.detail = "regionvm-final-bundle-count";
 		return false;
 	}
 	for (size_t index = 0; index < regions.size(); ++index) {
@@ -469,12 +469,12 @@ bool VerifyFinalRegionImage(HANDLE file, const RegionPeArtifact &artifact, const
 		reread.state_bytes = expected.state_bytes;
 		reread.scratch_bytes = expected.scratch_bytes;
 		if (range == actual_bundles.end() || range->size != expected.bytes.size() || !ReadFinalBundle(file, *range, reread.bytes)) {
-			error = "regionvm-final-bundle-read";
+			failure.detail = "regionvm-final-bundle-read";
 			return false;
 		}
 		ProjectError proof;
 		if (!VerifyCandidateNativeRegion(source, frozen[index].bindings, reread, proof)) {
-			error = proof.reason.empty() ? "regionvm-final-bundle-verification" : proof.reason;
+			failure.detail = proof.reason.empty() ? "regionvm-final-bundle-verification" : proof.reason;
 			return false;
 		}
 	}
@@ -528,12 +528,12 @@ bool WriteRegionImage(IArchitecture &architecture, const CompileOptions &options
 	const auto rewrites = build.region_rewrites;
 	const bool packed = (options.flags & cpPack) != 0;
 	build.verify_staged_image = [artifact, frozen, source_regions, rewrites, packed, check_cancellation = build.check_cancellation](
-		HANDLE file, std::vector<VerifiedMemberLocation> &locations, std::string &error) {
+		HANDLE file, std::vector<VerifiedMemberLocation> &locations, ProjectError &failure) {
 		if (rewrites->size() != source_regions->size()) {
-			error = "regionvm-final-candidate-count";
+			failure.detail = "regionvm-final-candidate-count";
 			return false;
 		}
-		return VerifyFinalRegionImage(file, *artifact, *source_regions, *frozen, packed, locations, error, check_cancellation);
+		return VerifyFinalRegionImage(file, *artifact, *source_regions, *frozen, packed, locations, failure, check_cancellation);
 	};
 	return true;
 }

@@ -80,7 +80,7 @@ struct BuildContext {
 	const char *stage = "before-compilation";
 	ProjectError error;
 	std::function<void()> check_cancellation;
-	std::function<bool(HANDLE, std::vector<VerifiedMemberLocation> &, std::string &)> verify_staged_image;
+	std::function<bool(HANDLE, std::vector<VerifiedMemberLocation> &, ProjectError &)> verify_staged_image;
 	std::function<bool(HANDLE, std::string &)> verify_max_profile;
 };
 
