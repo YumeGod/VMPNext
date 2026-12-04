@@ -276,6 +276,10 @@ M0.2 的主代理复核记录保存在 `tmp/regionvm/m02-legacy-debug-01/review.
 
 ## M6.2 输出文件并发修改
 
+主仓 Windows Debug 命令行在 Ctrl+Break 取消后，用同一项目和同一输出路径再次编译。重试成功取得输出锁，生成了有 SHA-256 记录的暂存 PE，随后在最终结构验证阶段返回 `unsupported-regionvm-structure-proof`。此版本尚未提供 `verify_max_profile` 的实现。旧目标的 SHA-256 保持一致，目录中没有遗留暂存文件或发布回执。实际重试记录见 `tmp/regionvm/publication-workflow-dev-06/retry-main.json`。
+
+两项现有 CLI 输出保留检查已按原 PE 的不同入口校正。通过项目文件直接调用或用 `-pf` 指定项目，入口 `0x1150` 均在 `0x1156` 处报外部调用缺少描述符，入口 `0x1000` 均报告关联 `0x8be0` 的 C++ 异常元数据。Lua 用例在不修改选择时保留 `0x1000/0x2820` 的原始诊断。主仓 Debug 复跑这两项检查均通过，记录见同目录 `console-config-main.log`。
+
 Windows 严格 CLI 收到第一次 Ctrl+C 或 Ctrl+Break 后，会在下一个编译安全点退出，记录当时的阶段并清理暂存。原先控制台直接退出，主仓实测留下暂存文件，未生成报告。修复后，在编译前钩子发出 Ctrl+Break，命令返回 1 并记录 `before-compilation / regionvm-cancelled`。在最终 Lua 钩子另跑 Ctrl+C 和 Ctrl+Break，各覆盖有、无旧文件；四次都观察到真实暂存件，最后均记录 `after-compilation / regionvm-cancelled`，保住旧文件内容和属性，原本没有目标的仍为空，锁与暂存文件均已移除。尚未取得正式成品改名成功后再收到信号的实证。单次长计算或钩子会等到下一个检查点，连续第二次中断仍可强制停止进程。普通 legacy 工程的具名输出也已从 CLI 复跑。记录见 `tmp/regionvm/publication-workflow-dev-06/` 下的 `interrupt-baseline/result.json`、`interrupt-main/result.json`、`last-hook-reviewed.json`、`last-hook-main/`、`cancel-cli.log`、`cancel-transaction.xml` 和 `cancel-metrics.json`。
 
 在正式文件已经完成原子替换后，写发布回执失败会显示警告。修复前，CLI 的 `-we` 会把该警告提升为异常，导致文件已经换新、命令却报失败，水印使用次数也漏记。现在已提交结果保持成功，缺失的回执仍报告失败，进程内使用次数增加一次。发布前的普通警告继续适用 `-we`。定向检查使用真实同卷替换、真实控制台日志和受控文件，覆盖可写回执及人为占用回执路径，未使用通过最终结构门的 RegionVM 成品。水印通知抛出标准异常时也已核对进程内计数；真实用户配置的写盘结果未实测。配置往返用例原先期待 `0x1033` 的指令错误。原 PE 的运行时函数表显示，入口 `0x1000` 所在区间已由 `0x2820` 的 C++ 展开信息覆盖，编译器会先在入口拒绝。原项目与另存后的项目现在分别核对这一诊断、成员和两个原始地址。主仓 Debug 对配置往返、报告与 Lua 的 16 项定向检查均通过。修前记录、原 PE 及合入结果见 `tmp/regionvm/publication-workflow-dev-06/receipt-before.xml`、`receipt-main.xml`、`config-before.xml`、`config-original.txt`、`config-main.xml` 和 `receipt-state-metrics.json`。

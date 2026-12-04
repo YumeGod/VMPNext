@@ -83,31 +83,41 @@ class ConsoleTests(unittest.TestCase):
         input_path = self.cwd / "app.exe"
         shutil.copyfile(fixtures / "win64-app-msvc-amd64", input_path)
         project_path = self.cwd / "order.vmp"
-        project_path.write_text(
-            '<Document Version="2"><Protection InputFileName="app.exe" VMBackend="regionvm">'
-            '<Regions><Region Id="order"><Member RVA="0x1000"/></Region></Regions>'
-            '</Protection><Script><![CDATA[local project_name = "order"]]>'
-            '</Script></Document>', encoding="utf-8",
-        )
         output_path = self.cwd / "protected.exe"
         sentinel = b"previously published output\x00\xff"
-        reason = b"[missing-external-call-descriptor]" if sys.platform == "win32" else b"[unsupported-regionvm-host]"
-        output_path.write_bytes(sentinel)
-        old_mtime = output_path.stat().st_mtime_ns
-        for args in ((project_path.name, output_path.name),
-                     (input_path.name, output_path.name, "-pf", project_path.name)):
-            with self.subTest(args=args):
-                output = self.run_regionvm_console(*args, expected=1)
-                self.assertIn(reason, output)
-                if sys.platform == "win32":
-                    self.assertIn(b"RVA=0x1033", output)
-                self.assertNotIn(b"Compiled", output)
-                self.assertEqual(output_path.read_bytes(), sentinel)
-                self.assertEqual(output_path.stat().st_mtime_ns, old_mtime)
-        output_path.unlink()
-        output = self.run_regionvm_console(project_path.name, output_path.name, expected=1)
-        self.assertIn(reason, output)
-        self.assertFalse(output_path.exists())
+        if sys.platform == "win32":
+            cases = (
+                # The entry at 0x1150 calls KERNEL32!GetModuleHandleA at 0x1156.
+                ("0x1150", (b"[missing-external-call-descriptor]", b"[Region=order, RVA=0x1156]")),
+                ("0x1000", (b"[unmodeled-source-exception-metadata]",
+                            b"[Region=order, RVA=0x1000, RVA=0x1000, related RVA=0x8be0]")),
+            )
+        else:
+            cases = (("0x1000", (b"[unsupported-regionvm-host]",)),)
+        for member_rva, diagnostics in cases:
+            with self.subTest(member_rva=member_rva):
+                project_path.write_text(
+                    '<Document Version="2"><Protection InputFileName="app.exe" VMBackend="regionvm">'
+                    f'<Regions><Region Id="order"><Member RVA="{member_rva}"/></Region></Regions>'
+                    '</Protection><Script><![CDATA[local project_name = "order"]]>'
+                    '</Script></Document>', encoding="utf-8",
+                )
+                output_path.write_bytes(sentinel)
+                old_mtime = output_path.stat().st_mtime_ns
+                for args in ((project_path.name, output_path.name),
+                             (input_path.name, output_path.name, "-pf", project_path.name)):
+                    with self.subTest(args=args):
+                        output = self.run_regionvm_console(*args, expected=1)
+                        for diagnostic in diagnostics:
+                            self.assertIn(diagnostic, output)
+                        self.assertNotIn(b"Compiled", output)
+                        self.assertEqual(output_path.read_bytes(), sentinel)
+                        self.assertEqual(output_path.stat().st_mtime_ns, old_mtime)
+                output_path.unlink()
+                output = self.run_regionvm_console(project_path.name, output_path.name, expected=1)
+                for diagnostic in diagnostics:
+                    self.assertIn(diagnostic, output)
+                self.assertFalse(output_path.exists())
 
     @unittest.skipUnless(sys.platform == "win32", "RegionVM staged publishing requires Windows")
     def test_regionvm_hook_observes_selection_and_discarded_stage(self):
@@ -118,7 +128,7 @@ class ConsoleTests(unittest.TestCase):
         sentinel = b"existing protected program"
         output_path.write_bytes(sentinel)
         cases = (
-            ("", b"[unsupported-source-transfer]"),
+            ("", b"[unmodeled-source-exception-metadata]"),
             ("member:setNeedCompile(false)", b"[region-selection-conflict]"),
             ("member:destroy()", b"[region-selection-conflict]"),
             ("member:destroy()\nassert(functions:addByAddress(0x140001000))", b"[region-selection-conflict]"),
@@ -154,6 +164,8 @@ class ConsoleTests(unittest.TestCase):
                 output = self.run_regionvm_console(project.name, output_path.name, expected=1)
                 self.assertIn(b"observed staged RegionVM member", output)
                 self.assertIn(reason, output)
+                if not mutation:
+                    self.assertIn(b"[Region=order, RVA=0x1000, RVA=0x1000, related RVA=0x2820]", output)
                 self.assertEqual(output_path.read_bytes(), sentinel)
                 self.assertEqual(list(self.cwd.glob(".~regionvm-*")), [])
 
