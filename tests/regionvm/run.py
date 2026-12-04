@@ -14,9 +14,10 @@ import tempfile
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
-from engineering_evidence import (FIXTURE_MANIFESTS, SHARED_WORKERS_MANIFEST, SHARED_WORKERS_REFERENCE, STANDARD_TEST_SCHEMA,
-                                  TEST_SDK, artifact, combined_status as status, command, copy_console_license,
-                                  copy_verified_binary, read_json, sha256, verified_artifact, write_json)
+from engineering_evidence import (FIXTURE_MANIFESTS, SHARED_WORKERS_MANIFEST, SHARED_WORKERS_REFERENCE, SOURCE_EXCEPTION_CONTROL,
+                                  SOURCE_EXCEPTION_MANIFEST, SOURCE_EXCEPTION_REFERENCE, STANDARD_TEST_SCHEMA, TEST_SDK, artifact,
+                                  combined_status as status, command, copy_console_license, copy_verified_binary, read_json,
+                                  sha256, verified_artifact, write_json)
 from engineering_product import product_requests
 
 
@@ -139,6 +140,37 @@ def gtest_checks(directory, standard, phase):
     return result
 
 
+def fixture_reference(directory, fixture_root, record, expected, manifest):
+    path = verified_artifact(record, directory)
+    if path != fixture_root / expected:
+        raise ValueError("Reference record does not name the expected fixture report")
+    manifest_identity = {"file": Path(manifest["uri"]).name, "bytes": manifest["bytes"], "sha256": manifest["sha256"]}
+    report = read_json(path)
+    if report["manifest"] != manifest_identity:
+        raise ValueError("Reference differs from the fresh native manifest")
+    return report
+
+
+def check_source_exception_report(report, control):
+    cases = report["cases"]
+    if report["passed"] is not True:
+        raise ValueError("The C exception replay did not pass")
+    if control:
+        case, = cases
+        difference = case["first_difference"]
+        if (report["matches"] is not False or not report["control"] or case["case"] != "normal" or
+                report["first_difference_case"] != case["case"] or
+                case["status"] != "difference" or difference["field"] != "return" or
+                difference["expected"] != case["native"]["return"] or difference["received"] != case["reference"]["return"] or
+                difference["expected"] == difference["received"]):
+            raise ValueError("The C exception input control lacks its expected return difference")
+    else:
+        expected = {"normal": "match", "caught": "match", "unsupported-filter": "unmodeled"}
+        if (report["matches"] is not True or report["control"] is not None or report["first_difference_case"] is not None or
+                len(cases) != len(expected) or {case["case"]: case["status"] for case in cases} != expected):
+            raise ValueError("The C exception replay has missing or unexpected case results")
+
+
 def fixture_checks(directory, standard):
     fixtures = standard["fixtures"]
     if not fixtures:
@@ -163,6 +195,10 @@ def fixture_checks(directory, standard):
     manifest_paths = dict(FIXTURE_MANIFESTS)
     if SHARED_WORKERS_MANIFEST in entries or "shared_workers" in manifest_records:
         manifest_paths["shared_workers"] = SHARED_WORKERS_MANIFEST
+    exception_reports = (("source_exception_reference", SOURCE_EXCEPTION_REFERENCE), ("source_exception_control", SOURCE_EXCEPTION_CONTROL))
+    if (SOURCE_EXCEPTION_MANIFEST in entries or "source_exception" in manifest_records or
+            any(name in fixtures for name, _ in exception_reports)):
+        manifest_paths["source_exception"] = SOURCE_EXCEPTION_MANIFEST
     for key, name in manifest_paths.items():
         try:
             path = verified_artifact(manifest_records[key], directory)
@@ -171,17 +207,28 @@ def fixture_checks(directory, standard):
             manifests[key] = path
         except (KeyError, OSError, TypeError, ValueError) as exc:
             errors[name] = str(exc)
-    if "shared_workers" in manifests and standard["commands"].get("fixture_replay", {}).get("exit_code") == 0:
+    replay_passed = standard.get("commands", {}).get("fixture_replay", {}).get("exit_code") == 0
+    if "shared_workers" in manifests and replay_passed:
         try:
-            reference = verified_artifact(fixtures["shared_workers_reference"], directory)
-            report = read_json(reference)
-            bound = manifest_records["shared_workers"]
-            manifest_identity = {"file": manifests["shared_workers"].name, "bytes": bound["bytes"], "sha256": bound["sha256"]}
-            if (reference != fixture_root / SHARED_WORKERS_REFERENCE or report["manifest"] != manifest_identity or
-                    report["matches"] is not True):
-                raise ValueError("Shared worker reference differs from the fresh native manifest")
+            report = fixture_reference(directory, fixture_root, fixtures["shared_workers_reference"],
+                                       SHARED_WORKERS_REFERENCE, manifest_records["shared_workers"])
+            if report["matches"] is not True:
+                raise ValueError("The shared worker replay did not pass")
         except (KeyError, OSError, TypeError, ValueError) as exc:
             errors[SHARED_WORKERS_REFERENCE] = str(exc)
+    if "source_exception" in manifests:
+        references = {}
+        for name, expected in exception_reports:
+            if not replay_passed and name not in fixtures:
+                continue
+            try:
+                report = fixture_reference(directory, fixture_root, fixtures[name], expected, manifest_records["source_exception"])
+                check_source_exception_report(report, expected == SOURCE_EXCEPTION_CONTROL)
+                references[expected] = report["reference"]
+            except (KeyError, OSError, TypeError, ValueError) as exc:
+                errors[expected] = str(exc)
+        if len(references) == 2 and references[SOURCE_EXCEPTION_REFERENCE] != references[SOURCE_EXCEPTION_CONTROL]:
+            errors[SOURCE_EXCEPTION_CONTROL] = "The C exception replay and input control used different reference executables"
     return manifests, errors
 
 

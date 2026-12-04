@@ -7,9 +7,10 @@ import shutil
 import sys
 import tempfile
 
-from regionvm.engineering_evidence import (FIXTURE_MANIFESTS, SHARED_WORKERS_MANIFEST, SHARED_WORKERS_REFERENCE, STANDARD_TEST_SCHEMA,
-                                           TEST_SDK, artifact, command, copy_console_license, copy_verified_binary, read_json,
-                                           sha256, verified_artifact, write_json)
+from regionvm.engineering_evidence import (FIXTURE_MANIFESTS, SHARED_WORKERS_MANIFEST, SHARED_WORKERS_REFERENCE, SOURCE_EXCEPTION_CONTROL,
+                                           SOURCE_EXCEPTION_MANIFEST, SOURCE_EXCEPTION_REFERENCE, STANDARD_TEST_SCHEMA, TEST_SDK,
+                                           artifact, command, copy_console_license, copy_verified_binary, read_json, sha256,
+                                           verified_artifact, write_json)
 
 
 def fixture_build(args, repository, output):
@@ -26,7 +27,7 @@ def fixture_build(args, repository, output):
 
 
 def collect_fixtures(output, destination, root):
-    manifest_paths = {**FIXTURE_MANIFESTS, "shared_workers": SHARED_WORKERS_MANIFEST}
+    manifest_paths = {**FIXTURE_MANIFESTS, "shared_workers": SHARED_WORKERS_MANIFEST, "source_exception": SOURCE_EXCEPTION_MANIFEST}
     primary = {name: artifact(output / path, root) for name, path in manifest_paths.items()}
     records = [artifact(path, output) for path in sorted(output.rglob("*")) if path.is_file()]
     index = output.parent / "fixture-artifacts.json"
@@ -118,6 +119,12 @@ def run_suites(args, tests_dir, evidence):
             shared_reference = output / SHARED_WORKERS_REFERENCE
             if evidence and shared_reference.is_file():
                 fixtures["shared_workers_reference"] = artifact(shared_reference, root)
+            exception_reference = output / SOURCE_EXCEPTION_REFERENCE
+            if evidence and exception_reference.is_file():
+                fixtures["source_exception_reference"] = artifact(exception_reference, root)
+            exception_control = output / SOURCE_EXCEPTION_CONTROL
+            if evidence and exception_control.is_file():
+                fixtures["source_exception_control"] = artifact(exception_control, root)
             proof = output / "proof" / "proof.json"
             if not solver.is_file():
                 proof.parent.mkdir(exist_ok=True)

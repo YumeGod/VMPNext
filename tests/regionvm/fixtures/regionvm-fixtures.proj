@@ -12,6 +12,7 @@
     <ControlCompare>$(RepositoryRoot)tests\regionvm\replay\verify_control.py</ControlCompare>
     <RepeatMoveCompare>$(RepositoryRoot)tests\regionvm\replay\verify_repeat_move.py</RepeatMoveCompare>
     <SharedWorkersCompare>$(RepositoryRoot)tests\regionvm\replay\verify_shared_workers.py</SharedWorkersCompare>
+    <SourceExceptionCompare>$(RepositoryRoot)tests\regionvm\replay\verify_source_exception.py</SourceExceptionCompare>
     <AbiCompare>$(RepositoryRoot)tests\regionvm\replay\verify_reviewed_abi.py</AbiCompare>
     <BusinessCompare>$(RepositoryRoot)tests\regionvm\replay\verify_business.py</BusinessCompare>
     <PrivateObjectCompare>$(RepositoryRoot)tests\regionvm\replay\verify_private_object.py</PrivateObjectCompare>
@@ -24,6 +25,8 @@
     <ProofCompare>$(RepositoryRoot)tests\regionvm\replay\verify_obligations.py</ProofCompare>
     <NativeBuildCommand>&quot;$(PythonExe)&quot; &quot;$(FixtureRunner)&quot; --suite all --output &quot;$(RegionVMFixtureOutput)&quot; &amp;&amp; &quot;$(PythonExe)&quot; &quot;$(RepeatMoveCompare)&quot; --build --output &quot;$(RegionVMFixtureOutput)\repeat-move&quot;</NativeBuildCommand>
     <SharedWorkersBuildCommand>&quot;$(PythonExe)&quot; &quot;$(SharedWorkersCompare)&quot; --build --output &quot;$(RegionVMFixtureOutput)\shared-workers&quot;</SharedWorkersBuildCommand>
+    <SourceExceptionBuildCommand>&quot;$(PythonExe)&quot; &quot;$(SourceExceptionCompare)&quot; --build --output &quot;$(RegionVMFixtureOutput)\source-exception&quot;</SourceExceptionBuildCommand>
+    <SourceExceptionReplayCommand>&quot;$(PythonExe)&quot; &quot;$(SourceExceptionCompare)&quot; --replay &quot;$(ReferenceExecutable)&quot; --output &quot;$(RegionVMFixtureOutput)\source-exception&quot;</SourceExceptionReplayCommand>
     <CompareCommand>&quot;$(PythonExe)&quot; &quot;$(ReferenceCompare)&quot; --replay &quot;$(ReferenceExecutable)&quot; --manifest &quot;$(NativeManifest)&quot; --output &quot;$(RegionVMFixtureOutput)\reference&quot;</CompareCommand>
   </PropertyGroup>
 
@@ -34,7 +37,7 @@
     <MSBuild Projects="$(RepositoryRoot)vcproj\regionvm-source-replay.vcxproj" Targets="Build"
              Properties="Configuration=Debug;Platform=x64" />
   </Target>
-  <Target Name="BuildNativeFixtures" DependsOnTargets="BuildReferenceExecutable">
+  <Target Name="BuildFixtureSuites" DependsOnTargets="BuildReferenceExecutable">
     <Exec Condition="'$(RegionVMVsDevCmd)' == ''"
           Command="$(NativeBuildCommand)"
           WorkingDirectory="$(RepositoryRoot)" />
@@ -42,6 +45,14 @@
           Command="call &quot;$(RegionVMVsDevCmd)&quot; -no_logo -arch=x64 -host_arch=x64 &amp;&amp; $(NativeBuildCommand)"
           WorkingDirectory="$(RepositoryRoot)" />
   </Target>
+  <Target Name="BuildSourceException" DependsOnTargets="BuildReferenceExecutable">
+    <Exec Condition="'$(RegionVMVsDevCmd)' == ''"
+          Command="$(SourceExceptionBuildCommand)" WorkingDirectory="$(RepositoryRoot)" />
+    <Exec Condition="'$(RegionVMVsDevCmd)' != ''"
+          Command="call &quot;$(RegionVMVsDevCmd)&quot; -no_logo -arch=x64 -host_arch=x64 &amp;&amp; $(SourceExceptionBuildCommand)"
+          WorkingDirectory="$(RepositoryRoot)" />
+  </Target>
+  <Target Name="BuildNativeFixtures" DependsOnTargets="BuildFixtureSuites;BuildSourceException" />
   <Target Name="BuildSharedWorkers" DependsOnTargets="BuildReferenceExecutable">
     <Exec Condition="'$(RegionVMVsDevCmd)' == ''"
           Command="$(SharedWorkersBuildCommand)" WorkingDirectory="$(RepositoryRoot)" />
@@ -54,7 +65,13 @@
     <Exec Command="&quot;$(PythonExe)&quot; &quot;$(SharedWorkersCompare)&quot; --replay &quot;$(ReferenceExecutable)&quot; --output &quot;$(RegionVMFixtureOutput)\shared-workers&quot;"
           WorkingDirectory="$(RepositoryRoot)" />
   </Target>
-  <Target Name="Replay" DependsOnTargets="CheckProfile;ReplaySharedWorkers">
+  <Target Name="ReplaySourceException" DependsOnTargets="CheckProfile">
+    <Exec Command="$(SourceExceptionReplayCommand)" WorkingDirectory="$(RepositoryRoot)" />
+  </Target>
+  <Target Name="ReplaySourceExceptionControl" DependsOnTargets="CheckProfile">
+    <Exec Command="$(SourceExceptionReplayCommand) --input-control" WorkingDirectory="$(RepositoryRoot)" />
+  </Target>
+  <Target Name="Replay" DependsOnTargets="CheckProfile;ReplaySharedWorkers;ReplaySourceException">
     <Exec Command="$(CompareCommand)" WorkingDirectory="$(RepositoryRoot)" />
     <Exec Command="&quot;$(PythonExe)&quot; &quot;$(ControlCompare)&quot; --replay &quot;$(ReferenceExecutable)&quot; --ownership &quot;$(OwnershipManifest)&quot; --output &quot;$(RegionVMFixtureOutput)\reference&quot;"
           WorkingDirectory="$(RepositoryRoot)" />
@@ -71,7 +88,7 @@
     <Exec Command="&quot;$(PythonExe)&quot; &quot;$(PredicationCompare)&quot; --replay &quot;$(ReferenceExecutable)&quot; --manifest &quot;$(RegionVMFixtureOutput)\business\native-business-manifest.json&quot; --output &quot;$(RegionVMFixtureOutput)\predication-replay&quot;"
           WorkingDirectory="$(RepositoryRoot)" />
   </Target>
-  <Target Name="ReplayMutations" DependsOnTargets="Replay">
+  <Target Name="ReplayMutations" DependsOnTargets="Replay;ReplaySourceExceptionControl">
     <Exec Command="$(CompareCommand) --mutation initial-output-byte --expect-counterexample" WorkingDirectory="$(RepositoryRoot)" />
     <Exec Command="$(CompareCommand) --mutation defined-af --expect-counterexample" WorkingDirectory="$(RepositoryRoot)" />
   </Target>

@@ -232,7 +232,9 @@
         "tmp/regionvm/win64-private-unwind-dev-04/cli-comparison-main/result.json",
         "tmp/regionvm/win64-private-unwind-dev-04/large-main.json",
         "tmp/regionvm/win64-private-unwind-dev-04/cli-large-main/result.json",
-        "tmp/regionvm/win64-unwind-registers-dev-05/pe-frames-main.json"
+        "tmp/regionvm/win64-unwind-registers-dev-05/pe-frames-main.json",
+        "tmp/regionvm/win64-unwind-registers-dev-05/standard/source-exception/source-exception-reference.json",
+        "tmp/regionvm/win64-unwind-registers-dev-05/standard/source-exception/source-exception-reference-input-control.json"
       ],
       "product_evidence": []
     },

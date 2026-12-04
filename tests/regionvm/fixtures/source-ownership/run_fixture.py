@@ -34,7 +34,9 @@ def command(args, cwd, log, commands, expected_exit=0, *, stdin=None):
     log.write_bytes(result.stdout + result.stderr)
     commands.append({"argv": [str(arg) for arg in args], "cwd": str(cwd), "exit_code": result.returncode,
                      "expected_exit": expected_exit, "wall_ms": (perf_counter_ns() - started) / 1e6, "log": identity(log)})
-    require(result.returncode == expected_exit, f"unexpected command exit, see {log}")
+    if expected_exit is not None:
+        require(result.returncode == expected_exit, f"unexpected command exit, see {log}")
+    return result
 
 
 class PeBytes:

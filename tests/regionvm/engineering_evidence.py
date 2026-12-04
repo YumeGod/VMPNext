@@ -17,6 +17,9 @@ FIXTURE_MANIFESTS = {
 }
 SHARED_WORKERS_MANIFEST = "shared-workers/shared-workers-manifest.json"
 SHARED_WORKERS_REFERENCE = "shared-workers/shared-workers-reference.json"
+SOURCE_EXCEPTION_MANIFEST = "source-exception/source-exception-manifest.json"
+SOURCE_EXCEPTION_REFERENCE = "source-exception/source-exception-reference.json"
+SOURCE_EXCEPTION_CONTROL = "source-exception/source-exception-reference-input-control.json"
 TEST_SDK = "VMProtectSDK64.dll"
 STANDARD_TEST_SCHEMA = 2
 
