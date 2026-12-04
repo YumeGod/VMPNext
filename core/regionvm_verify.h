@@ -27,7 +27,7 @@ struct SourceVerification {
 };
 
 // Checks the SSA graph, effect schedule and private continuations against original ownership.
-// Listed scalar MOV/MOVZX instructions also have a local proof of their original data and machine state,
+// Listed scalar MOV/MOVZX/MOVSX/MOVSXD instructions also have a local proof of their original data and machine state,
 // including the effective address for memory operands.
 // Guard completeness, alias equivalence and loop invariants require separate obligations.
 SourceVerification VerifySourceStructure(const SourceRegionIR &region, const RegionOwnershipPlan &ownership, const SourceAnalysis &source);

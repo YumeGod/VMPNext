@@ -1076,6 +1076,139 @@ TEST(RegionVMSourceIRTest, ProvesScalarMoveStoreAndRegisterSources)
 	EXPECT_EQ("source-scalar-move-store", wrong_literal.reason);
 }
 
+TEST(RegionVMSourceIRTest, ProvesScalarSignedMovesAndRejectsChangedDataAndState)
+{
+	struct Form {
+		std::vector<uint8_t> bytes;
+		uint16_t source_width;
+		uint16_t destination_width;
+		bool high_byte = false;
+	};
+	const Form forms[] = {
+		{{0x66, 0x0f, 0xbe, 0xc4}, 8, 16, true}, // movsx ax, ah
+		{{0x0f, 0xbe, 0xc1}, 8, 32},
+		{{0x48, 0x0f, 0xbe, 0xc1}, 8, 64},
+		{{0x0f, 0xbf, 0xc1}, 16, 32},
+		{{0x48, 0x0f, 0xbf, 0xc1}, 16, 64},
+		{{0x66, 0x63, 0xc1}, 16, 16},
+		{{0x63, 0xc1}, 32, 32},
+		{{0x48, 0x63, 0xc1}, 32, 64},
+	};
+	constexpr uint64_t stack = 0x100004000ull;
+	constexpr uint64_t operand_address = 0x100007003ull;
+	constexpr uint64_t initial_rax = 0x8877665544332211;
+	struct ReadMemory : SourceEnvironment {
+		uint64_t value = 0;
+		SourceEffectReply Perform(const SourceEffectRequest &request) override
+		{
+			SourceEffectReply reply;
+			reply.outcome = SourceOutcome::Normal;
+			reply.results.emplace_back(request.effect->contract.width, request.address == stack ? 0x2000 : value, UINT64_MAX);
+			return reply;
+		}
+	} environment;
+
+	for (const auto &form : forms) {
+		for (bool memory : {false, true}) {
+			SCOPED_TRACE(::testing::Message() << ::testing::PrintToString(form.bytes) << " memory=" << memory);
+			const bool high_byte = form.high_byte && !memory;
+			SourceInstruction move;
+			move.opcode = form.bytes[form.bytes.size() - 2] == 0x63 ? cmMovsxd : cmMovsx;
+			move.bytes = form.bytes;
+			move.opcode_offset = form.bytes.front() == 0x66 || form.bytes.front() == 0x48 ? 1 : 0;
+			if (memory)
+				move.bytes.back() = 0x01; // [rcx]
+			move.operands[0].native_kind = otRegistr;
+			move.operands[0].reg = regEAX;
+			move.operands[0].width = form.destination_width;
+			move.operands[1].native_kind = memory ? otMemory | otRegistr : high_byte ? otHiPartRegistr : otRegistr;
+			move.operands[1].reg = high_byte ? regEAX : regECX;
+			move.operands[1].width = form.source_width;
+			move.operands[1].address_width = memory ? 64 : 0;
+			const PortFlow fixture(move);
+			std::vector<SourceRegionIR> regions;
+			ProjectError error;
+			ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
+			const auto &region = regions.front();
+			const auto verified = VerifySourceStructure(region, fixture.ownership, fixture.source);
+			ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, verified.status) << verified.detail;
+			EXPECT_EQ((std::vector<uint32_t>{port_entry_rva}), verified.checked_scalar_move_rvas);
+			const auto &block = region.blocks.front();
+			ASSERT_EQ(memory ? 1u : 0u, block.effects.size());
+			if (memory)
+				EXPECT_EQ(form.source_width, region.effects.at(block.effects.front().index).contract.width);
+
+			for (const bool negative : {false, true}) {
+				SCOPED_TRACE(negative);
+				const uint64_t sign = uint64_t(1) << (form.source_width - 1);
+				const uint64_t low = 0x35 | (negative ? sign : 0);
+				const uint64_t extended = low | (negative ? UINT64_MAX << form.source_width : 0);
+				SourceExecutionInput input;
+				input.entry_rva = port_entry_rva;
+				input.state.registers.fill({64, UINT64_MAX, UINT64_MAX});
+				input.state.flags.fill({1, 1, 1});
+				input.state.rflags_rest = {64, 0x202, UINT64_MAX};
+				input.state.registers[regESP].value = stack;
+				input.state.registers[regEAX].value = high_byte ? (initial_rax & ~uint64_t(0xff00)) | (low << 8) : initial_rax;
+				input.state.registers[regECX].value = memory ? operand_address : (0xcafe432100000000 | low);
+				environment.value = low;
+				const auto replay = ExecuteSourceRegion(region, input, environment);
+				ASSERT_EQ(SourceExecutionStatus::Returned, replay.status) << replay.detail;
+				const uint64_t expected = form.destination_width == 64 ? extended : form.destination_width == 32 ?
+					static_cast<uint32_t>(extended) : (initial_rax & ~uint64_t(0xffff)) | static_cast<uint16_t>(extended);
+				EXPECT_EQ(expected, replay.state.registers[regEAX].value);
+				EXPECT_EQ(UINT64_MAX, replay.state.registers[regEAX].defined_mask);
+				EXPECT_EQ(input.state.registers[regECX].value, replay.state.registers[regECX].value);
+				EXPECT_EQ(1u, replay.state.flags[0].value);
+				ASSERT_EQ(memory ? 2u : 1u, replay.effects.size());
+				if (memory)
+					EXPECT_EQ(operand_address, replay.effects.front().address);
+			}
+
+			const auto reject = [&](const SourceRegionIR &changed, const char *reason) {
+				const auto decision = VerifySourceStructure(changed, fixture.ownership, fixture.source);
+				EXPECT_EQ(SourceVerificationStatus::InvalidStructure, decision.status);
+				EXPECT_EQ(reason, decision.reason) << decision.detail;
+				EXPECT_EQ(port_entry_rva, decision.rva);
+			};
+			if (form.source_width < form.destination_width) {
+				auto wrong = region;
+				const auto sign = std::find_if(block.values.begin(), block.values.end(), [&](SourceValueId id) {
+					return wrong.values.at(id.index).operation == SourceOp::SignExtend;
+				});
+				ASSERT_NE(block.values.end(), sign);
+				wrong.values.at(sign->index).operation = SourceOp::ZeroExtend;
+				reject(wrong, "source-scalar-move-result");
+			}
+			if (form.destination_width < 64) {
+				auto wrong = region;
+				auto &output = wrong.values.at(block.output.registers[regEAX].index);
+				if (form.destination_width == 16) {
+					ASSERT_EQ(SourceOp::Insert, output.operation);
+					output.operands[0] = block.input.registers[regEDX];
+				} else {
+					ASSERT_EQ(SourceOp::ZeroExtend, output.operation);
+					output.operation = SourceOp::SignExtend;
+				}
+				reject(wrong, "source-scalar-move-result");
+			}
+			if (memory && form.source_width == 32 && form.destination_width == 64) {
+				auto wrong = region;
+				wrong.effects.at(block.effects.front().index).address = block.input.registers[regEDX];
+				reject(wrong, "source-scalar-move-address");
+
+				wrong = region;
+				wrong.blocks.front().output.flags[0] = block.input.flags[1];
+				const auto direct = block.outgoing.back();
+				ASSERT_EQ(SourceEdgeRole::Direct, region.edges.at(direct.index).role);
+				auto &successor = wrong.blocks.back();
+				PhiInput(successor, successor.input.flags[0], direct).value = block.input.flags[1];
+				reject(wrong, "source-scalar-move-state");
+			}
+		}
+	}
+}
+
 TEST(RegionVMSourceIRTest, RejectsUnconsumedPartialOperationInScalarMoveSchedule)
 {
 	SourceInstruction move;

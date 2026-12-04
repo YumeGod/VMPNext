@@ -326,6 +326,10 @@ Windows 严格 CLI 收到第一次 Ctrl+C 或 Ctrl+Break 后，会在下一个�
 
 ## 源程序归属的工程验证
 
+第 3 组的源值检查现能按原指令核对 `MOVSX` 和 `MOVSXD` 的符号位、目标寄存器高位和内存读取宽度。原先 64 位解码器把 `66 63` 的 16 位内存源读成了 32 位，现已按实际操作数宽度处理。在保留的 `call-frames.exe` 中，主仓 Debug 对 `__crt_strtox::parse_digit(char)` 的 30 条原指令进行了源结构检查。9 条符号扩展均与 EXE 的原始字节和检查结果逐一吻合。源回放对 `0`、`7`、`Z`、`a` 以及字节 `80`、`FF` 的结果分别为 0、7、35、10、`0xffffffff`、`0xffffffff`。该函数的成品等价性仍待验证。[操作数宽度见 Intel 指令手册](https://cdrdv2-public.intel.com/782151/253667-sdm-vol-2b.pdf#page=128)
+
+直接证据在 `tmp/regionvm/strict-request-state-dev-01/signed-source.json`，输入工程和源回放在 `digit-source/`。从该目录运行 `regionvm-source-replay.exe --reviewed request.vmp reports call`，标准输入见 `replay-input.txt`。主仓使用 `build.bat -Configuration Debug -Target Console` 构建控制台，耗时 21.846 秒，文件为 28,306,944 字节。含严格请求修复的主仓定向检查通过 55/55，见同一证据目录的 `main-focused.xml`。
+
 M3.2 现从操作种类核对访存方向和故障类别，并核对参数与结果。旧版把真实加载或存储的访问标志清零、反转均可通过，清零后源回放会把原本的访存故障判为环境错误。三个新增用例在旧版均失败，现均通过。主仓 Debug 定向检查共 53 项通过，其中包括独立检出因工作目录缺夹具而失败的 16 项。对原始业务 DLL 的两次源回放共经过 3 次外调和 1 次回调重入，公开结果及外调记录与原生观测一致。两份报告对尚待证明的外部边界均保留 `unresolved-boundary`。旧版反例、本次实测和构建耗时见 `tmp/regionvm/whole-source-obligations-dev-01/contracts-baseline.xml`、同目录 `integrated-main.xml`、`reviewed-calls/result.json` 和 `integrated-build.json`。
 
 M3.2 的源结构核对现在从原程序的指令归属清单出发，要求每条指令恰有一个主块，每个已声明的副作用恰好进入所属块的执行顺序一次。原始 Debug DLL 有两个各含 5 条指令的例程。旧版对每个例程都放行了两种错误：重复一个原地址并遗漏另一个地址，或者登记一次没有进入执行顺序的存储。修复后两个原图均通过，四个改坏的图均在对应 RVA 被拒绝。注册 Debug CLI 另在一个工程同时读取复制、填充两例程，分别核对 14 和 8 条原始指令、7 和 4 次已登记效果。两条 REP 指令各自的额外子步只计入源块数。原始机器码、旧版记录及本次运行见 `tmp/regionvm/whole-source-obligations-dev-01/original-pe/`、`domain-fixed-probe.log`、`domain-cli/result.json`。两区域均通过源结构检查，严格编译随后因后端未就绪保留旧输出。整区域行为等价仍待实现。

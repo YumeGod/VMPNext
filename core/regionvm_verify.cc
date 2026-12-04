@@ -1115,7 +1115,8 @@ void Verification::CheckPhiBindings(const SourceBlock &block, const std::set<Sou
 
 void Verification::CheckScalarMove(const SourceBlock &block, const SourceInstruction &original)
 {
-	if ((original.opcode != cmMov && original.opcode != cmMovzx) || (original.options & roLockPrefix))
+	const bool sign_extend = original.opcode == cmMovsx || original.opcode == cmMovsxd;
+	if ((original.opcode != cmMov && original.opcode != cmMovzx && !sign_extend) || (original.options & roLockPrefix))
 		return;
 
 	const auto &destination = original.operands[0];
@@ -1163,9 +1164,10 @@ void Verification::CheckScalarMove(const SourceBlock &block, const SourceInstruc
 				(!high_byte(operand) || (operand.reg < 4 && operand.width == 8)));
 		};
 		const uint16_t data_width = immediate ? destination.width : input.width;
-		const bool valid_widths = ScalarWidth(destination.width) && ScalarWidth(data_width) &&
+		const bool valid_widths = ScalarWidth(destination.width) && data_width <= destination.width &&
 			(original.opcode == cmMov ? data_width == destination.width :
-				(data_width == 8 || data_width == 16) && data_width <= destination.width);
+				original.opcode == cmMovsxd ? data_width == (destination.width == 16 ? 16 : 32) :
+				destination.width >= 16 && (data_width == 8 || data_width == 16));
 		if (!valid_register(input) || !valid_register(destination) || !valid_widths)
 			throw UnprovedMove{"The original scalar move has an unsupported operand encoding"};
 
@@ -1263,8 +1265,11 @@ void Verification::CheckScalarMove(const SourceBlock &block, const SourceInstruc
 			}
 			const uint16_t low = high_byte(destination) ? 8 : 0;
 			auto expected = destination.width >= 32 ? zero : proof.Project(before);
-			for (uint16_t bit = 0; bit < destination.width; ++bit)
-				expected[low + bit] = bit < data_width ? data_bit(bit) : MoveBit::Constant(false);
+			for (uint16_t bit = 0; bit < data_width; ++bit)
+				expected[low + bit] = data_bit(bit);
+			if (data_width < destination.width)
+				std::fill(expected.begin() + low + data_width, expected.begin() + low + destination.width,
+					sign_extend ? data_bit(data_width - 1) : MoveBit::Constant(false));
 			const auto detail = "The scalar move writes incorrect bits to " + port.Name();
 			match_data(after, 64, expected, "source-scalar-move-result", detail.c_str());
 		});

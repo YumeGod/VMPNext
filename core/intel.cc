@@ -4932,7 +4932,10 @@ size_t IntelCommand::ReadFromFile(IArchitecture &file)
 				break;
 			case 0x63:
 				if (size_ == osQWord) {
-					ReadCommand(cmMovsxd, of_Gv, of_Ed | of_size, of_None, ctx);
+					// A REX prefix applies only immediately before the opcode.
+					if (command_pos_ && (dump(command_pos_ - 1) & 0xf0) != 0x40)
+						ctx.rex_prefix = 0;
+					ReadCommand(cmMovsxd, of_Gv, of_E | of_z | of_size, of_None, ctx);
 				} else {
 					ReadCommand(cmArpl, of_Ew, of_Gw, of_None, ctx);
 				}

@@ -354,6 +354,53 @@ void CheckMemoryMove(OperandSize cpu_address_size, uint64_t address, const Memor
 
 } // namespace
 
+TEST(IntelTest, DecodesMovsxdOperandSizesIn64BitMode)
+{
+	struct Encoding {
+		std::vector<uint8_t> bytes;
+		OperandSize destination_size;
+		OperandSize source_size;
+		OperandSize cpu_size = osQWord;
+		IntelCommandType opcode = cmMovsxd;
+	};
+	const Encoding encodings[] = {
+		{{0x66, 0x63, 0x01}, osWord, osWord},
+		{{0x63, 0x01}, osDWord, osDWord},
+		{{0x48, 0x63, 0x01}, osQWord, osDWord},
+		{{0x66, 0x48, 0x63, 0x01}, osQWord, osDWord},
+		{{0x48, 0x66, 0x63, 0x01}, osWord, osWord},
+		{{0x66, 0x63, 0xc1}, osWord, osWord},
+		{{0x63, 0xc1}, osDWord, osDWord},
+		{{0x48, 0x63, 0xc1}, osQWord, osDWord},
+		{{0x63, 0xc1}, osWord, osWord, osDWord, cmArpl},
+	};
+	for (const auto &encoding : encodings) {
+		SCOPED_TRACE(::testing::PrintToString(encoding.bytes));
+		const uint64_t address = encoding.cpu_size == osQWord ? 0x140003000ull : 0x00403000ull;
+		TestFile file(encoding.cpu_size);
+		auto &arch = *file.item(0);
+		auto *segment = arch.segment_list()->Add(address, 0x1000, ".text", mtReadable | mtExecutable);
+		const auto length = static_cast<uint32_t>(encoding.bytes.size());
+		segment->set_physical_size(length);
+		file.OpenFromMemory(encoding.bytes.data(), length);
+		ASSERT_TRUE(arch.AddressSeek(address));
+		IntelCommand command(nullptr, encoding.cpu_size, address);
+		ASSERT_EQ(length, command.ReadFromFile(arch));
+		EXPECT_EQ(encoding.opcode, command.type());
+		EXPECT_EQ(encoding.destination_size, command.operand(0).size);
+		EXPECT_EQ(encoding.source_size, command.operand(1).size);
+		EXPECT_EQ(otRegistr, command.operand(0).type);
+		if (encoding.bytes.back() == 0x01) {
+			EXPECT_EQ(otMemory | otRegistr, command.operand(1).type);
+			EXPECT_EQ(osQWord, command.operand(1).address_size);
+		} else {
+			EXPECT_EQ(otRegistr, command.operand(1).type);
+		}
+		EXPECT_EQ(encoding.opcode == cmArpl ? regECX : regEAX, command.operand(0).registr);
+		EXPECT_EQ(encoding.opcode == cmArpl ? regEAX : regECX, command.operand(1).registr);
+	}
+}
+
 TEST(IntelTest, x64_AddressOverrideRegisterMoveBoundary)
 {
 	const uint64_t address = 0x140003000;
