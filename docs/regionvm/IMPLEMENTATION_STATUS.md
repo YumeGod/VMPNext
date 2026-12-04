@@ -342,6 +342,8 @@ Windows 严格 CLI 收到第一次 Ctrl+C 或 Ctrl+Break 后，会在下一个�
 
 ## 源语义与外部调用
 
+加减系列指令的结构检查现会追溯算术标志使用的结果、左右操作数和进位来源。针对 10 种指令形式，每种分别替换四处输入之一，旧版放行的 40 个错误连接现均以 `source-arithmetic-flag` 拒绝，原始连接均可接受。主仓 Debug 直接覆盖此修改和整数回放的 16 项用例通过。记录在 `tmp/regionvm/arithmetic-defined-bits-dev-08/regionvm-arithmetic-flag-baseline.txt`、同目录 `regionvm-arithmetic-flag-debug.txt` 和 `numeric-focused.xml`。
+
 第 3 组的整数加减回放现在按位保留可确定的结果及标志。两个操作数引用同一个源值时，回放会保留这一约束。在同一个原始 Win64 DLL 上以 Debug 工具核对 276 组输入，其中 184 组固定进位，92 组允许进位取两种值。在这 92 组中，旧版有 87 组丢失了可确定的信息，修复后为 0 组。两种合法进位产生不同结果的位仍记为未知。记录位于 `tmp/regionvm/arithmetic-defined-bits-dev-08/native-before/evidence.json` 和同目录 `native-main/evidence.json`。可用 `python tmp/regionvm/arithmetic-defined-bits-dev-08/oracle/run_oracle.py --tool bin/64/Debug/regionvm-source-replay.exe --fixture-dir tmp/regionvm/arithmetic-defined-bits-dev-08/oracle/fixture --output tmp/regionvm/arithmetic-recheck --expect fixed` 复算。对同一 DLL 的严格项目，注册 Debug CLI 读完所选函数的 10 条指令，在后端以 `backend-not-ready` 退出，保留原目标文件；成品证据仍待取得。见同目录 `strict-main/result.json`。
 
 C06-E 的原 Win64 固定栈分配支持 `UWOP_ALLOC_LARGE` 的两种编码。前端核对展开记录、指令边界和原 `sub rsp` 的立即数。普通帧和清理函数共用分配大小解码。在 Debug 工具读取的原 C DLL 中，父函数分配 232 字节，除数 4、0、7 的原生和回放返回依次为 79、158、70。除零发生在 `0x104a`，原清理运行后进入 `0x1060`。普通严格 CLI 已在 `source-analysis.json` 记录 232 字节，并在后端原生异常能力处停止。包含栈探测的 4728 字节帧以及 GS 包装处理器仍在源阶段拒绝。该正例实际运行了父函数及其清理，没有单独实跑大型清理函数自身的局部帧。证据见 `tmp/regionvm/win64-private-unwind-dev-04/large-main.json`、`large-before-direct.json`、`cli-large-main/result.json`、`fixed-boundaries.json` 和 `fixed-frame-metrics.json`。两份原件及 C 源文件保存在该目录的 `fixed-input` 和 `recursive-input`。

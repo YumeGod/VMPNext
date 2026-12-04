@@ -597,6 +597,85 @@ TEST(RegionVMReferenceTest, SignExtensionPreservesImplicitRegistersAndFlagDefine
 	}
 }
 
+TEST(RegionVMReferenceTest, StructuralCheckBindsArithmeticFlagsToTheirResultAndCarry)
+{
+	const struct {
+		IntelCommandType opcode;
+		std::vector<uint8_t> bytes;
+		bool subtract;
+	} forms[] = {
+		{cmAdd,     {0x01, 0xc8}, false},
+		{cmAdc,     {0x11, 0xc8}, false},
+		{cmSub,     {0x29, 0xc8}, true},
+		{cmSbb,     {0x19, 0xc8}, true},
+		{cmCmp,     {0x39, 0xc8}, true},
+		{cmNeg,     {0xf7, 0xd8}, true},
+		{cmInc,     {0xff, 0xc0}, false},
+		{cmDec,     {0xff, 0xc8}, true},
+		{cmXadd,    {0xf0, 0x0f, 0xc1, 0x11}, false},
+		{cmCmpxchg, {0xf0, 0x0f, 0xb1, 0x11}, true},
+	};
+	for (const auto &form : forms) {
+		SCOPED_TRACE(form.opcode);
+		const bool locked = form.opcode == cmXadd || form.opcode == cmCmpxchg;
+		const bool unary = form.opcode == cmNeg || form.opcode == cmInc || form.opcode == cmDec;
+		SourceInstruction instruction;
+		instruction.rva = entry_rva;
+		instruction.opcode = form.opcode;
+		instruction.bytes = form.bytes;
+		instruction.options = locked ? roLockPrefix : 0;
+		instruction.opcode_offset = locked ? 1 : 0;
+		instruction.operands[0].native_kind = locked ? otMemory | otRegistr : otRegistr;
+		instruction.operands[0].reg = locked ? regECX : regEAX;
+		instruction.operands[0].width = 32;
+		if (locked)
+			instruction.operands[0].address_width = 64;
+		if (!unary) {
+			instruction.operands[1].native_kind = otRegistr;
+			instruction.operands[1].reg = locked ? regEDX : regECX;
+			instruction.operands[1].width = 32;
+		}
+		const LeafFixture fixture(instruction);
+		std::vector<SourceRegionIR> regions;
+		ProjectError error;
+		ASSERT_TRUE(LiftSourceRegions(fixture.source, fixture.ownership, regions, error)) << error.detail;
+		ASSERT_EQ(1u, regions.size());
+		const auto &original = regions.front();
+		const auto verified = VerifySourceStructure(original, fixture.ownership);
+		ASSERT_EQ(SourceVerificationStatus::VerifiedStructure, verified.status) << verified.detail;
+
+		const auto &block = original.blocks.front();
+		const auto flag_id = block.output.flags[static_cast<size_t>(SourceFlag::Zero)];
+		const auto &flag = original.values.at(flag_id.index);
+		ASSERT_EQ(SourceOp::ArithmeticFlag, flag.operation);
+		ASSERT_EQ(4u, flag.operands.size());
+		ASSERT_NE(flag.operands[0], flag.operands[1]);
+		const auto &output = original.values.at(flag.operands[2].index);
+		EXPECT_EQ(form.subtract ? SourceOp::Subtract : SourceOp::Add, output.operation);
+		EXPECT_EQ(locked ? 2u : 3u, output.operands.size());
+		const auto expect_rejected = [&](const char *changed, const SourceRegionIR &altered) {
+			SCOPED_TRACE(changed);
+			const auto result = VerifySourceStructure(altered, fixture.ownership);
+			EXPECT_EQ(SourceVerificationStatus::InvalidStructure, result.status);
+			EXPECT_EQ("source-arithmetic-flag", result.reason);
+		};
+		auto altered = original;
+		auto &changed_flag = altered.values.at(flag_id.index);
+		changed_flag.operands[2] = flag.operands[0];
+		expect_rejected("result", altered);
+		changed_flag = flag;
+		changed_flag.operands[0] = flag.operands[1];
+		expect_rejected("operands", altered);
+		changed_flag = flag;
+		const auto formula = form.subtract ? SourceArithmetic::Add : SourceArithmetic::Subtract;
+		changed_flag.immediate = (static_cast<uint64_t>(formula) << 8) | static_cast<uint64_t>(SourceFlag::Zero);
+		expect_rejected("formula", altered);
+		changed_flag = flag;
+		changed_flag.operands[3] = block.input.flags[static_cast<size_t>(SourceFlag::Direction)];
+		expect_rejected("carry", altered);
+	}
+}
+
 TEST(RegionVMReferenceTest, ExecutesOneEffectPerStepAndStopsAtAnArithmeticFault)
 {
 	LeafFixture fixture;

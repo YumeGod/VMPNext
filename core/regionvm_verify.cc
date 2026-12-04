@@ -225,6 +225,20 @@ void Verification::CheckValue(const SourceValue &value, SourceValueId id) const
 		typed = count == 4 && value.bits == 1 && width(0) == width(1) && width(0) == width(2) && width(3) == 1 &&
 			(value.immediate >> 8) <= static_cast<uint64_t>(SourceArithmetic::Logic) &&
 			(value.immediate & 255) < static_cast<uint64_t>(SourceFlag::Direction);
+		if (typed && (value.immediate >> 8) != static_cast<uint64_t>(SourceArithmetic::Logic)) {
+			const auto formula = static_cast<SourceArithmetic>(value.immediate >> 8);
+			const auto expected = formula == SourceArithmetic::Add ? SourceOp::Add : SourceOp::Subtract;
+			const auto &output = ir.values.at(value.operands[2].index);
+			const auto &inputs = output.operands;
+			Require(output.operation == expected && (inputs.size() == 2 || inputs.size() == 3) &&
+				inputs[0] == value.operands[0] && inputs[1] == value.operands[1],
+				"source-arithmetic-flag", "An arithmetic flag must use the result of its own operation and operands");
+			const auto &carry = ir.values.at(value.operands[3].index);
+			// A two-operand arithmetic result has an implicit zero carry.
+			Require(inputs.size() == 3 ? inputs[2] == value.operands[3] :
+				carry.operation == SourceOp::Constant && (carry.immediate & 1) == 0,
+				"source-arithmetic-flag", "An arithmetic flag must use the same carry input as its result");
+		}
 		break;
 	case SourceOp::ShiftFlag:
 		typed = count == 4 && value.bits == 1 && width(0) == width(2) && width(1) >= (width(0) == 64 ? 6 : 5) &&
