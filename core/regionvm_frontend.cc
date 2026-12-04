@@ -1717,6 +1717,16 @@ bool ControlReader::ProposeMaskedCallTargets(uint32_t dispatch, const std::set<u
 	const auto uses_plain_encoding = [](const SourceInstruction &instruction) {
 		return !instruction.prefix && !(instruction.options & (roLockPrefix | roFar | roVexPrefix));
 	};
+	const auto plain_stack = [](const IntelOperand &operand) {
+		const auto kind = operand.type & ~otValue;
+		return operand.address_size == osQWord && !operand.fixup && !operand.relocation &&
+			((kind == (otMemory | otBaseRegistr) && operand.base_registr == regESP) ||
+				(kind == (otMemory | otRegistr) && operand.registr == regESP && !operand.scale_registr));
+	};
+	const auto separate_register = [&](const IntelOperand &operand) {
+		return operand.type == otRegistr && operand.registr != regESP &&
+			operand.registr != indexed.registr && operand.registr != indexed.base_registr;
+	};
 	auto command = analysis_.instructions.find(dispatch);
 	if (!IsIndexedDispatch(call) || !uses_plain_encoding(command->second))
 		return false;
@@ -1734,6 +1744,8 @@ bool ControlReader::ProposeMaskedCallTargets(uint32_t dispatch, const std::set<u
 		const auto &argument = decoded.operands[1];
 		switch (instruction.opcode) {
 		case cmLea:
+			if (decoded.default_segment && separate_register(destination) && destination.size == osQWord && plain_stack(argument))
+				break;
 			if (table.table_base_definition_rva || !decoded.default_segment || !Register(destination, osQWord, indexed.base_registr) ||
 				!PlainRipMemory(argument) || !image_.ToRva(argument.value, table.table_rva))
 				return false;
@@ -1748,9 +1760,13 @@ bool ControlReader::ProposeMaskedCallTargets(uint32_t dispatch, const std::set<u
 			table.index_mask = static_cast<uint32_t>(argument.value);
 			break;
 		case cmMov:
-			if (destination.type != otRegistr || argument.type != otRegistr || destination.size != argument.size ||
-				(destination.size != osDWord && destination.size != osQWord) || destination.registr == regESP ||
-				destination.registr == indexed.registr || destination.registr == indexed.base_registr)
+			if (destination.size != osDWord && destination.size != osQWord)
+				return false;
+			if (decoded.default_segment && plain_stack(destination) &&
+				((argument.type == otRegistr && destination.size == argument.size) ||
+					(argument.type == otValue && !argument.fixup && !argument.relocation)))
+				break;
+			if (!separate_register(destination) || argument.type != otRegistr || destination.size != argument.size)
 				return false;
 			break;
 		default:

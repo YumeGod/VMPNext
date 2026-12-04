@@ -573,6 +573,40 @@ private:
 	ExecutionBudget &budget_;
 };
 
+SourceCallActivation StartSynchronousBorrow(const SourceEffectRequest &request, const SourceExecutionInput &input,
+	SourceEnvironment &environment, uint64_t continuation, const Win64CallShape &shape, ExecutionBudget &budget)
+{
+	const auto &proof = *request.reviewed_call;
+	const auto &known = proof.synchronous_callee;
+	Require(proof.reviewed_effects && request.has_address && !request.borrowed_windows.empty() && !proof.callee_sha256.empty(),
+		"The source callee lacks its reviewed synchronous borrow", SourceExecutionStatus::Unmodeled);
+	const uint64_t slot = CheckedAddress(input.image_base, proof.iat_rva, "Borrowed callee IAT address overflows");
+	SourceImportMapping mapping;
+	Require(environment.InspectImportMapping(slot, mapping) && mapping.image_base && mapping.image_sha256 == proof.callee_sha256,
+		"The current IAT target lacks the reviewed borrowed callee image mapping", SourceExecutionStatus::Unmodeled);
+	const uint64_t target = proof.source_target_is_iat ? CheckedAddress(mapping.image_base, proof.callee_rva, "Borrowed callee export overflows") :
+		CheckedAddress(input.image_base, proof.source_target_rva, "Borrowed callee thunk address overflows");
+	Require(request.address == target, "The source call does not address the reviewed borrowed callee", SourceExecutionStatus::Unmodeled);
+
+	struct BorrowedCalleeFrame {
+		SourceExecutionInput input;
+		std::vector<SourceCallWindow> windows;
+		std::unique_ptr<SynchronousStackEnvironment> environment;
+	};
+	const auto activation = std::make_shared<BorrowedCalleeFrame>();
+	activation->input = SourceCallInput(input, mapping.image_base, proof.callee_rva, shape, request);
+	activation->windows = request.borrowed_windows;
+	activation->environment = std::make_unique<SynchronousStackEnvironment>(environment, known, request.callee_stack, activation->windows);
+	const auto complete = [activation, &proof, &shape, continuation, mapping](SourceExecutionResult result, SourceCallbackTrace &trace) {
+		trace.borrowed_callee = {proof.descriptor_id, activation->input.entry_rva, mapping, OwnSourceCallTrace(std::move(result))};
+		SourceEffectReply reply;
+		reply.outcome = SourceOutcome::Normal;
+		reply.results.push_back(ScalarCallbackResult(activation->input, *trace.borrowed_callee.execution, shape, continuation));
+		return reply;
+	};
+	return {std::make_unique<Execution>(*known.source, activation->input, *activation->environment, budget), complete};
+}
+
 SourceCallActivation StartSynchronousWrapper(const SourceEffectRequest &request, const InterfaceBindingPlan &original_bindings,
 	const SourceRegionIR &region, const SourceExecutionInput &input, SourceEnvironment &environment, uint64_t continuation,
 	const Win64CallShape &shape, ExecutionBudget &budget)
@@ -850,15 +884,19 @@ SourceEdgeId Execution::PerformReviewedCall(const SourceEffect &effect)
 			auto result = std::move(completed_call_);
 			reply = call.complete(std::move(*result), callback_trace);
 		} else if (proof->synchronous_callee.source || wrapper_) {
-			pending_call_ = wrapper_ ? wrapper_->StartCallback(request) : StartSynchronousWrapper(request, *input_.call_bindings,
-				region_, input_, environment_, continuation, target->shape, budget_);
+			if (wrapper_)
+				pending_call_ = wrapper_->StartCallback(request);
+			else if (proof->synchronous_callback)
+				pending_call_ = StartSynchronousWrapper(request, *input_.call_bindings, region_, input_, environment_, continuation, target->shape, budget_);
+			else
+				pending_call_ = StartSynchronousBorrow(request, input_, environment_, continuation, target->shape, budget_);
 			pending_effect_ = effect.id;
 			return {};
 		} else {
 			reply = environment_.Perform(request);
 		}
 	} catch (const ExecutionError &) {
-		if (callback_trace.wrapper || callback_trace.body) {
+		if (callback_trace.wrapper || callback_trace.body || callback_trace.borrowed_callee.execution) {
 			if (callback_trace.body && callback_trace.body->status == SourceExecutionStatus::Fault) {
 				result_.state = caller;
 				result_.origin = callback_trace.body->origin;

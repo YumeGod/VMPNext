@@ -388,10 +388,10 @@ struct ReviewedReplayLayout {
 				continue;
 			const uint32_t image_size = proof.synchronous_callee.image_size;
 			const auto slot = original.imports_by_slot.find(proof.iat_rva);
-			if (slot == original.imports_by_slot.end() || !proof.source_target_is_iat ||
-				proof.source_target_rva != proof.iat_rva || !source.Contains(source.begin + proof.iat_rva, 8) ||
+			if (slot == original.imports_by_slot.end() || (proof.synchronous_callback && !proof.source_target_is_iat) ||
+				(proof.source_target_is_iat && proof.source_target_rva != proof.iat_rva) || !source.Contains(source.begin + proof.iat_rva, 8) ||
 				proof.callee_sha256.empty() || proof.callee_rva >= image_size)
-				throw std::runtime_error("Reviewed callback does not identify a bounded source IAT slot and callee export");
+				throw std::runtime_error("Reviewed callee does not identify a bounded source IAT slot and export");
 			const std::string name = NormalizeImportModule(slot->second.library);
 			auto module = modules.find(name);
 			if (module == modules.end()) {
@@ -555,6 +555,22 @@ void PrintReplayValue(const SourceRuntimeBits &value)
 		<< "\",\"defined_mask\":\"0x" << value.defined_mask << "\"}" << std::dec;
 }
 
+void PrintReplayString(const std::string &value)
+{
+	const char hex[] = "0123456789abcdef";
+	std::cout << '"';
+	for (unsigned char byte : value) {
+		if (byte < 0x20)
+			std::cout << "\\u00" << hex[byte >> 4] << hex[byte & 15];
+		else {
+			if (byte == '"' || byte == '\\')
+				std::cout << '\\';
+			std::cout << static_cast<char>(byte);
+		}
+	}
+	std::cout << '"';
+}
+
 bool ReadReplayCallResponses(std::istringstream &row, std::vector<ReplayCallResponse> &responses)
 {
 	std::string site, descriptor, result;
@@ -574,8 +590,9 @@ void PrintReplayCallResponses(const std::vector<ReplayCallResponse> &responses)
 	std::cout << '[';
 	for (const auto &response : responses) {
 		const auto &proof = *response.contract;
-		std::cout << separator << "{\"call_rva\":" << proof.call_rva << ",\"descriptor_id\":" << std::quoted(proof.descriptor_id)
-			<< ",\"source_target_rva\":" << proof.source_target_rva << ",\"callee_sha256\":\"" << proof.callee_sha256
+		std::cout << separator << "{\"call_rva\":" << proof.call_rva << ",\"descriptor_id\":";
+		PrintReplayString(proof.descriptor_id);
+		std::cout << ",\"source_target_rva\":" << proof.source_target_rva << ",\"callee_sha256\":\"" << proof.callee_sha256
 			<< "\",\"return\":";
 		PrintReplayValue(response.returned);
 		std::cout << '}';
@@ -656,7 +673,17 @@ void PrintCallbackReplayEffects(const std::vector<SourceTraceEffect> &effects)
 		std::cout << ",\"results\":";
 		PrintReplayValues(effect.results);
 		PrintReplayBorrowWindows(effect.borrowed_windows);
-		if (callback.wrapper && callback.body) {
+		if (callback.borrowed_callee.execution) {
+			const auto &callee = callback.borrowed_callee;
+			std::cout << ",\"borrowed_callee\":{\"descriptor_id\":";
+			PrintReplayString(callee.descriptor_id);
+			std::cout << ",\"entry_rva\":" << callee.entry_rva
+				<< ",\"image_sha256\":\"" << callee.image.image_sha256
+				<< "\",\"image_base\":\"0x" << std::hex << callee.image.image_base << std::dec << "\",\"effects\":[";
+			frame.stage = Stage::AfterBody;
+			frames.push_back({callee.execution->effects});
+			continue;
+		} else if (callback.wrapper && callback.body) {
 			std::cout << ",\"callback\":{\"entry_rva\":" << callback.entry_rva
 				<< ",\"wrapper_call_rva\":" << callback.callee_call_rva
 				<< ",\"wrapper_continuation_rva\":" << callback.callee_continuation_rva << ",\"arguments\":";

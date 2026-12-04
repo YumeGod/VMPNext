@@ -589,6 +589,52 @@ bool VerifyCompilerSignature(const InterfaceEvidenceMatch &evidence, const Bound
 	return true;
 }
 
+bool VerifySynchronousBorrow(const InterfaceEvidenceMatch &evidence, const BoundCallSite &site, const BoundCallTarget &target,
+	const CallDescriptor &call, const std::vector<Win64CallFrame> &frames, VerifiedInterfaceContract &contract, ProjectError &error)
+{
+	if (!evidence.synchronous.source || !evidence.compiler_callbacks.empty() || target.transport == CallTransport::ImageRva ||
+		HasUnprovedNarrowing(call) || !CompilerSignatureMatches(target.shape, evidence.compiler_signature))
+		return false;
+	std::vector<ReviewedBorrowWindow> windows;
+	std::vector<uint32_t> extents(call.signature.arguments.size());
+	bool observed = false;
+	for (const auto &frame : frames) {
+		if (frame.descriptor_id != call.id || frame.call_rva != site.instruction_rva)
+			continue;
+		if (frame.arguments.size() != call.signature.arguments.size())
+			return false;
+		size_t window = 0;
+		for (uint32_t index = 0; index < call.signature.arguments.size(); ++index) {
+			const auto &arg = call.signature.arguments[index];
+			if (arg.type != InterfaceType::Pointer) {
+				if (arg.bytes || arg.alignment || arg.relocatable_sync_borrow || arg.access != MemoryAccess::Unknown ||
+					arg.escape == EffectPossibility::Never)
+					return false;
+				continue;
+			}
+			const auto &witness = frame.arguments[index];
+			if (!arg.bytes || witness.may_be_null || !IsBorrowArgument(arg, witness, evidence, index, arg.bytes))
+				return false;
+			if (!observed) {
+				windows.push_back({index, witness.source_stack_offset, arg.bytes});
+				extents[index] = arg.bytes;
+			} else if (windows[window].original_stack_offset != witness.source_stack_offset) {
+				return false;
+			}
+			++window;
+		}
+		observed = true;
+	}
+	if (windows.empty() || evidence.claims.size() != 3 * windows.size() || !CoversSynchronousBorrows(evidence.synchronous, extents) ||
+		!VerifyCompilerSignature(evidence, site, target, call, frames, contract, error))
+		return false;
+	contract.id = "compiler-pdb/win64-synchronous-borrow";
+	contract.synchronous_callee = evidence.synchronous;
+	contract.borrowed_stack = std::move(windows);
+	contract.reviewed_effects = true;
+	return true;
+}
+
 } // namespace
 
 bool VerifyReviewedInterfaces(const ProjectConfig &project, IArchitecture &image, const SourceAnalysis &source,
@@ -624,9 +670,14 @@ bool VerifyReviewedInterfaces(const ProjectConfig &project, IArchitecture &image
 				continue;
 			}
 			const InterfaceEvidenceMatch *compiler = FindCompilerSignature(matches, *call, site);
+			if (compiler && VerifySynchronousBorrow(*compiler, site, target, *call, frames, contract, error)) {
+				verified.push_back(std::move(contract));
+				continue;
+			}
 			if (compiler && compiler->synchronous.exception_rva)
 				return Fail(error, call->location, "unmodeled-source-exception-transfer",
-					"The original callback wrapper reaches a function with language-handler metadata",
+					compiler->compiler_callbacks.empty() ? "The original borrowed callee reaches a function with language-handler metadata" :
+						"The original callback wrapper reaches a function with language-handler metadata",
 					call->id + ", callee RVA=" + project_xml::FormatRva(compiler->synchronous.exception_rva));
 			if (DeclaresEffectClaims(*call))
 				return Fail(error, call->location, "unverified-effect-claim", "Original call binding has no applicable reviewed ABI, effect and lifetime proof", call->id);

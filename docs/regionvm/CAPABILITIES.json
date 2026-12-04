@@ -194,7 +194,10 @@
         "tmp/regionvm/win64-shared-source-dev-03/finite-four-main/result.json",
         "tmp/regionvm/win64-shared-source-dev-03/combined-main.json",
         "tmp/regionvm/win64-shared-source-dev-03/finite-source-two.json",
-        "tmp/regionvm/win64-shared-source-dev-03/finite-source-quad.json"
+        "tmp/regionvm/win64-shared-source-dev-03/finite-source-quad.json",
+        "tmp/regionvm/win64-unwind-registers-dev-05/external-borrow-main.json",
+        "tmp/regionvm/win64-unwind-registers-dev-05/borrow-limits-main.json",
+        "tmp/regionvm/win64-unwind-registers-dev-05/strict-borrow-main/result.json"
       ],
       "product_evidence": []
     },

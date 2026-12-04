@@ -8,6 +8,8 @@
 
 第 3 组的原始 PE 读取器现在能报告固定栈帧里的寄存器保存位置。主仓 x64 Debug 读取同一个 DLL，与原机器指令逐项核对了两种布局。普通 C 函数 `Settle` 在 72 字节的帧中用五条 PUSH 保存寄存器。`SavedLedger` 的两条 MOV 分别在分配栈空间前后写入，换算到分配后的 RSP，偏移为 48 和 32 字节。同一 DLL 的纯分配帧仍报告 40 字节，使用动态帧指针的函数保持未建模。异常跨越保存了寄存器的两层调用后能否恢复原值，仍待实现和实测。原输入、反汇编、七处保存指令的逐项对照及构建测量见 `tmp/regionvm/win64-unwind-registers-dev-05/input/`、`pe-frames-main.json` 和 `pe-registers-metrics.json`。
 
+普通 C 调用方现在可以通过只读函数表选取外部 DLL 函数，把局部变量借给它，再读回修改后的值。回放器核对调用点、原 DLL 和 PDB、借用范围及被调方实际访存，再让原被调函数在同一块内存上执行。在 `ApplyPosting(0,5)` 中，原调用方忽略外部返回值。被调方把 5 写成 22，调用方在 `0x1028` 从同一个地址读回 22，最后返回 25。两个表项合计四组原生和回放返回均为 25、−3、20、24。缩窄借用范围、缺少借用声明、被调方另写全局变量的三个项目均在调用绑定处停止。普通严格 CLI 到达后端后返回 `backend-not-ready` 并保全已有 DLL。本批次目录为 `tmp/regionvm/win64-unwind-registers-dev-05/`。源文件、原 DLL 和正例工程在其中的 `external-borrow-input/`。逐次记录见 `external-borrow-main.jsonl`、`external-borrow-main.json`、`borrow-limits-main.json`、`strict-borrow-main/result.json` 和 `finite-borrow-metrics.json`。
+
 | 工作组 | 原规格任务 | 已有结果与下一道验收 |
 | --- | --- | --- |
 | 1. 基线与旧产品对照 | M0.1、M0.2 | 已完成。固定了构建环境，用相同业务输入复跑了原生和旧后端产物。 |

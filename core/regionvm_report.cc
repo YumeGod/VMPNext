@@ -1275,7 +1275,9 @@ std::string CallBindingJson(const BuildResult &result, const std::string &id)
 				",\"source_effect\":" + (contract.source_effect != uint32_t(-1) ? std::to_string(contract.source_effect) : "null") +
 				",\"synchronous_callback\":" + (contract.synchronous_callback ? "true" : "false") +
 				",\"requires_single_stack_backing\":" + (!contract.borrowed_stack.empty() ? "true" : "false");
-			if (contract.synchronous_callee.source) {
+			if (contract.synchronous_callee.source && !contract.synchronous_callback) {
+				text += ",\"synchronous_borrow_callee\":{\"entry_rva\":" + std::to_string(contract.callee_rva) + "}";
+			} else if (contract.synchronous_callee.source) {
 				text += ",\"synchronous_callee\":{\"call_rva\":" + std::to_string(contract.synchronous_callee.call_rva) +
 					",\"continuation_rva\":" + std::to_string(contract.synchronous_callee.continuation_rva) +
 					",\"rsp_offset_from_entry\":" + std::to_string(contract.synchronous_callee.stack_offset) + "}";

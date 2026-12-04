@@ -105,6 +105,13 @@ public:
 
 struct SourceExecutionResult;
 
+struct SourceBorrowedCalleeTrace {
+	std::string descriptor_id;
+	uint32_t entry_rva = 0;
+	SourceImportMapping image;
+	std::shared_ptr<const SourceExecutionResult> execution;
+};
+
 struct SourceCallbackTrace {
 	uint32_t entry_rva = 0;
 	uint32_t callee_call_rva = 0;
@@ -121,6 +128,7 @@ struct SourceCallbackTrace {
 	bool fault_unwound = false;
 	std::vector<SourceCallWindow> borrowed_windows;
 	bool reentered_entry = false;
+	SourceBorrowedCalleeTrace borrowed_callee;
 };
 
 struct SourceTraceEffect {

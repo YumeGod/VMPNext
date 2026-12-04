@@ -1067,21 +1067,24 @@ bool ProveSynchronousWrapper(const SourceAnalysis &source, const SourceRegionIR 
 }
 
 SynchronousCalleeEvidence InspectSynchronousCallee(PEArchitecture &image, const std::string &digest, uint32_t entry,
-	const InterfaceSignature &signature, const CompilerCallbackSignature &callback)
+	const InterfaceSignature &signature, const CompilerCallbackSignature *callback)
 {
-	if (signature.var_args || signature.sret_bytes || !CallbackScalar(signature.returns) || callback.argument >= 4 ||
-		callback.argument >= signature.arguments.size() || callback.signature.var_args || callback.signature.sret_bytes ||
-		!CallbackScalar(callback.signature.returns) ||
-		std::any_of(callback.signature.arguments.begin(), callback.signature.arguments.end(), [](const InterfaceArgument &arg) {
-			return arg.type != InterfaceType::Pointer && !CallbackScalar(arg.type);
-		}) || std::any_of(signature.arguments.begin(), signature.arguments.end(), [](const InterfaceArgument &arg) {
-			return arg.type != InterfaceType::FunctionPointer && arg.type != InterfaceType::Pointer && !CallbackScalar(arg.type);
+	if (signature.var_args || signature.sret_bytes || !CallbackScalar(signature.returns) ||
+		std::any_of(signature.arguments.begin(), signature.arguments.end(), [callback](const InterfaceArgument &arg) {
+			return !(callback && arg.type == InterfaceType::FunctionPointer) && arg.type != InterfaceType::Pointer && !CallbackScalar(arg.type);
 		}))
+		return {};
+	if (callback && (callback->argument >= 4 || callback->argument >= signature.arguments.size() ||
+		callback->signature.var_args || callback->signature.sret_bytes || !CallbackScalar(callback->signature.returns) ||
+		std::any_of(callback->signature.arguments.begin(), callback->signature.arguments.end(), [](const InterfaceArgument &arg) {
+			return arg.type != InterfaceType::Pointer && !CallbackScalar(arg.type);
+		})))
 		return {};
 	SourceImageSnapshot snapshot;
 	ProjectError error;
 	Win64CallShape shape, callback_shape;
-	if (!NormalizeWin64Signature(signature, nullptr, shape, error) || !NormalizeWin64Signature(callback.signature, nullptr, callback_shape, error) ||
+	if (!NormalizeWin64Signature(signature, nullptr, shape, error) ||
+		(callback && !NormalizeWin64Signature(callback->signature, nullptr, callback_shape, error)) ||
 		!CaptureSourceImage(image, snapshot, error) || snapshot.input_sha256 != digest)
 		return {};
 	snapshot.map_bytes.clear();
@@ -1091,11 +1094,12 @@ SynchronousCalleeEvidence InspectSynchronousCallee(PEArchitecture &image, const 
 	RegionOwnershipPlan ownership;
 	SynchronousCalleeEvidence proof;
 	std::vector<SourceRegionIR> regions;
-	if (!AnalyzeSourceImage(image, snapshot, selection, {}, source, error) || !BuildSynchronousWrapper(source, entry, ownership, proof, true))
+	if (!AnalyzeSourceImage(image, snapshot, selection, {}, source, error) || !BuildSynchronousWrapper(source, entry, ownership, proof, callback != nullptr))
 		return proof;
 	if (!LiftSourceRegions(source, ownership, regions, error, SourceLiftMode::SynchronousCallback) || regions.size() != 1 ||
 		VerifySourceStructure(regions.front(), ownership).status == SourceVerificationStatus::InvalidStructure ||
-		!ProveSynchronousWrapper(source, regions.front(), shape, &callback_shape, callback.argument, proof))
+		!ProveSynchronousWrapper(source, regions.front(), shape, callback ? &callback_shape : nullptr, callback ? callback->argument : 0, proof) ||
+		(!callback && !proof.unwind_divides.empty()))
 		return {};
 	proof.image_size = source.image_size;
 	proof.source = std::make_shared<SourceRegionIR>(std::move(regions.front()));
@@ -1103,7 +1107,7 @@ SynchronousCalleeEvidence InspectSynchronousCallee(PEArchitecture &image, const 
 }
 
 uint32_t MatchImportedExport(const Json &callee, const SourceImport &import, const std::string &directory, const std::string &digest,
-	InterfaceEvidenceMatch &match)
+	InterfaceEvidenceMatch &match, bool inspect_borrow)
 {
 	Require(NormalizeImportModule(callee.Member("module").String()) == NormalizeImportModule(import.library),
 		"Evidence callee module differs from the original PE import");
@@ -1150,14 +1154,16 @@ uint32_t MatchImportedExport(const Json &callee, const SourceImport &import, con
 		match.pdb_sha256 = pdb->sha256;
 		if (match.compiler_signature.sret_bytes)
 			match.sret = InspectSRetCallee(*architecture, digest, expected_rva, match.compiler_signature.sret_bytes);
-		if (match.compiler_callbacks.size() == 1)
-			match.synchronous = InspectSynchronousCallee(*architecture, digest, expected_rva, match.compiler_signature, match.compiler_callbacks.front());
+		if (match.compiler_callbacks.size() == 1 || (inspect_borrow && match.compiler_callbacks.empty())) {
+			const auto *callback = match.compiler_callbacks.empty() ? nullptr : &match.compiler_callbacks.front();
+			match.synchronous = InspectSynchronousCallee(*architecture, digest, expected_rva, match.compiler_signature, callback);
+		}
 	}
 	return expected_rva;
 }
 
 void MatchCallee(const Json &callee, const BoundCallTarget &target, const SourceAnalysis &source,
-	const std::string &directory, InterfaceEvidenceMatch &match)
+	const std::string &directory, InterfaceEvidenceMatch &match, bool inspect_borrow)
 {
 	const std::string &digest = callee.Member("sha256").String();
 	if (target.transport == CallTransport::ImageRva) {
@@ -1165,7 +1171,7 @@ void MatchCallee(const Json &callee, const BoundCallTarget &target, const Source
 			"Evidence same-image callee does not match the original owned-code boundary");
 		match.callee_rva = target.edge_target_rva;
 	} else {
-		match.callee_rva = MatchImportedExport(callee, target.import, directory, digest, match);
+		match.callee_rva = MatchImportedExport(callee, target.import, directory, digest, match, inspect_borrow);
 	}
 	match.callee_sha256 = digest;
 }
@@ -1205,6 +1211,10 @@ InterfaceEvidenceMatch MatchEvidence(const EvidenceReference &reference, const s
 	match.manifest_sha256 = digest;
 	match.proof_references = MatchReferences(manifest.Member("proof_refs"), directory);
 	match.fixture_references = MatchReferences(manifest.Member("fixture_refs"), directory);
+	const auto &claims = manifest.Member("claims").Elements();
+	const bool inspect_borrow = !callback && std::any_of(claims.begin(), claims.end(), [](const Json &claim) {
+		return claim.Member("field").String() == "StackBorrow";
+	});
 	std::set<uint32_t> seen;
 	for (const Json &calls : callsites) {
 		const uint32_t rva = calls.Member("source_rva").Number();
@@ -1222,14 +1232,14 @@ InterfaceEvidenceMatch MatchEvidence(const EvidenceReference &reference, const s
 		for (const BoundCallTarget &target : callsite->targets) {
 			if (callback ? !HasObservedCallback(frames, target, rva, callback->entry_rva) : target.descriptor_id != descriptor_id)
 				continue;
-			MatchCallee(callee, target, source, directory, match);
+			MatchCallee(callee, target, source, directory, match, inspect_borrow);
 			matched = true;
 		}
 		Require(matched, "Evidence callsite does not use the declared interface");
 		match.source_callsites.push_back(rva);
 	}
 	std::set<std::pair<std::string, uint32_t>> seen_claims;
-	for (const Json &claim : manifest.Member("claims").Elements()) {
+	for (const Json &claim : claims) {
 		const std::string &field = claim.Member("field").String();
 		const std::string &value = claim.Member("value").String();
 		const bool argument_claim = field == "StackBorrow" || field == "Access" || field == "Escape";
