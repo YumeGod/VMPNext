@@ -856,6 +856,7 @@ public:
 	}
 
 	void ReadCompleteTargetSets(const std::set<uint32_t> &relocated_slots);
+	bool HasFixedAllocationPrefix(uint32_t begin, uint32_t allocation) const;
 
 private:
 	bool ReadDispatchSequence(uint32_t dispatch, std::vector<uint32_t> &sequence) const;
@@ -1092,29 +1093,84 @@ bool IsStackAdjustment(const SourceInstruction &instruction, IntelCommandType op
 	const auto &amount = instruction.operands[1];
 	return instruction.opcode == opcode && IsFrameRegister(instruction.operands[0], regESP) &&
 		amount.native_kind == otValue && !amount.has_relocation && amount.value == bytes &&
-		(amount.value_width != 8 || bytes < 128);
+		((amount.value_width == 8 && bytes <= INT8_MAX) || (amount.value_width == 32 && bytes <= INT32_MAX));
 }
 
-void ReadFixedStackFrames(const ImageView &image, SourceAnalysis &analysis, const std::set<uint32_t> &slots)
+uint32_t ReadStackAllocation(const ImageView &image, const FileRange &info, uint8_t flags, uint32_t prologue_size,
+	unsigned trailing_slots)
+{
+	if (info.available < 8 || !prologue_size || image.Byte(info.offset) != (1 | (flags << 3)) ||
+		image.Byte(info.offset + 1) != prologue_size || image.Byte(info.offset + 3) || image.Byte(info.offset + 4) != prologue_size)
+		return 0;
+	const unsigned slots = image.Byte(info.offset + 2);
+	if (slots <= trailing_slots || info.available < 4 + ((slots + 1) & ~1u) * 2)
+		return 0;
+	const unsigned allocation_slots = slots - trailing_slots;
+	const auto operation = image.Byte(info.offset + 5);
+	const unsigned operation_info = operation >> 4;
+	if ((operation & 15) == UWOP_ALLOC_SMALL && allocation_slots == 1)
+		return (operation_info + 1) * 8;
+	if ((operation & 15) != UWOP_ALLOC_LARGE)
+		return 0;
+	if (operation_info == 0 && allocation_slots == 2)
+		return uint32_t(image.Word(info.offset + 6)) * 8;
+	if (operation_info == 1 && allocation_slots == 3) {
+		const uint32_t bytes = image.Dword(info.offset + 6);
+		return bytes & 7 ? 0 : bytes;
+	}
+	return 0;
+}
+
+bool ControlReader::HasFixedAllocationPrefix(uint32_t begin, uint32_t allocation) const
+{
+	IntelCommandInfoList access(osQWord);
+	while (begin < allocation) {
+		const auto *instruction = NextSourceInstruction(analysis_, begin, allocation);
+		if (!instruction)
+			return false;
+		const auto opcode = static_cast<IntelCommandType>(instruction->opcode);
+		if (HasUnmodeledTransfer(opcode))
+			return false;
+		const auto &operands = decoded_.at(instruction->rva).operands;
+		IntelCommand native(nullptr, osQWord, opcode, operands[0], operands[1], operands[2]);
+		native.set_base_segment(static_cast<IntelSegment>(instruction->segment));
+		native.set_preffix_command(static_cast<IntelCommandType>(instruction->prefix));
+		native.set_flags(instruction->flags);
+		if (!native.GetCommandInfo(access) || access.GetInfo(atWrite, otBaseRegistr, regEIP) ||
+			access.GetInfo(atWrite, otRegistr, regESP))
+			return false;
+		for (const auto reg : {regEBX, regEBP, regESI, regEDI, regR12, regR13, regR14, regR15}) {
+			if (access.GetInfo(atWrite, otRegistr, reg))
+				return false;
+		}
+		for (uint8_t reg = 6; reg < 16; ++reg) {
+			if (access.GetInfo(atWrite, otXMMRegistr, reg))
+				return false;
+		}
+	}
+	return true;
+}
+
+void ReadFixedStackFrames(const ImageView &image, SourceAnalysis &analysis, const ControlReader &decoder, const std::set<uint32_t> &slots)
 {
 	for (auto &range : analysis.function_ranges) {
 		if (range.unwind_flags & ~(UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER))
 			continue;
 		const auto info = image.Backing(range.unwind_rva);
-		if (info.available < 8 || (image.Byte(info.offset) & 7) != 1 || image.Byte(info.offset + 2) != 1 || image.Byte(info.offset + 3))
+		if (info.available < 8)
 			continue;
 		const auto prologue_size = image.Byte(info.offset + 1);
-		const auto alloc = image.Byte(info.offset + 5);
-		if (!prologue_size || prologue_size >= range.end_rva - range.begin_rva || image.Byte(info.offset + 4) != prologue_size ||
-			(alloc & 15) != UWOP_ALLOC_SMALL)
+		const uint32_t frame_bytes = ReadStackAllocation(image, info, range.unwind_flags, prologue_size, 0);
+		if (!frame_bytes || prologue_size >= range.end_rva - range.begin_rva)
 			continue;
-		const uint32_t frame_bytes = ((alloc >> 4) + 1) * 8;
 		const uint32_t end = range.begin_rva + prologue_size;
 		const auto next = analysis.instructions.lower_bound(end);
 		if (next == analysis.instructions.begin() || !NoRelocations(slots, range.begin_rva, end))
 			continue;
 		const auto &adjust = std::prev(next)->second;
-		if (adjust.rva >= range.begin_rva && uint64_t(adjust.rva) + adjust.bytes.size() == end && IsStackAdjustment(adjust, cmSub, frame_bytes)) {
+		const bool large = (image.Byte(info.offset + 5) & 15) == UWOP_ALLOC_LARGE;
+		if (adjust.rva >= range.begin_rva && uint64_t(adjust.rva) + adjust.bytes.size() == end && IsStackAdjustment(adjust, cmSub, frame_bytes) &&
+			(!large || decoder.HasFixedAllocationPrefix(range.begin_rva, adjust.rva))) {
 			range.fixed_frame_bytes = frame_bytes;
 			range.prologue_end_rva = end;
 		}
@@ -1141,13 +1197,13 @@ bool ReadCFuncletFrame(const ImageView &image, const SourceAnalysis &analysis, c
 	if (setup && setup->opcode == cmSub) {
 		const auto info = image.Backing(range.unwind_rva);
 		const auto end = pc - range.begin_rva;
-		if (range.unwind_flags || info.available < 8 || image.Byte(info.offset) != 1 || image.Byte(info.offset + 1) != end ||
-			image.Byte(info.offset + 2) != 2 || image.Byte(info.offset + 3) || image.Byte(info.offset + 4) != end ||
-			(image.Byte(info.offset + 5) & 15) != UWOP_ALLOC_SMALL || image.Byte(info.offset + 6) != push_end ||
-			image.Byte(info.offset + 7) != ((regEBP << 4) | UWOP_PUSH_NONVOL))
+		if (range.unwind_flags)
 			return false;
-		frame.private_bytes = ((image.Byte(info.offset + 5) >> 4) + 1) * 8;
-		if (!IsStackAdjustment(*setup, cmSub, frame.private_bytes))
+		frame.private_bytes = ReadStackAllocation(image, info, 0, end, 1);
+		if (!frame.private_bytes || !IsStackAdjustment(*setup, cmSub, frame.private_bytes))
+			return false;
+		const uint64_t save = info.offset + 4 + (image.Byte(info.offset + 2) - 1) * 2;
+		if (image.Byte(save) != push_end || image.Byte(save + 1) != ((regEBP << 4) | UWOP_PUSH_NONVOL))
 			return false;
 		setup = NextSourceInstruction(analysis, pc, range.end_rva);
 	} else if (!HasRbpSaveUnwind(image, range, push_end)) {
@@ -1770,7 +1826,7 @@ bool AnalyzeSourceImage(IArchitecture &source, const SourceImageSnapshot &snapsh
 		ControlReader decoder(image, snapshot.bytes, *file, facts);
 		decoder.EnqueueRoots();
 		decoder.ReadQueued();
-		ReadFixedStackFrames(image, facts, slots);
+		ReadFixedStackFrames(image, facts, decoder, slots);
 		ReadExceptionScopes(image, slots, facts);
 		if (exceptions == SourceExceptionMode::LocalReplay) {
 			decoder.EnqueueLocalCatchTargets(selection);
