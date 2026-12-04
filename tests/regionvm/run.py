@@ -14,8 +14,9 @@ import tempfile
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
-from engineering_evidence import (FIXTURE_MANIFESTS, STANDARD_TEST_SCHEMA, TEST_SDK, artifact, combined_status as status, command,
-                                  copy_console_license, copy_verified_binary, read_json, sha256, verified_artifact, write_json)
+from engineering_evidence import (FIXTURE_MANIFESTS, SHARED_WORKERS_MANIFEST, SHARED_WORKERS_REFERENCE, STANDARD_TEST_SCHEMA,
+                                  TEST_SDK, artifact, combined_status as status, command, copy_console_license,
+                                  copy_verified_binary, read_json, sha256, verified_artifact, write_json)
 from engineering_product import product_requests
 
 
@@ -158,14 +159,29 @@ def fixture_checks(directory, standard):
         except (KeyError, OSError, TypeError, ValueError) as exc:
             errors[name] = str(exc)
     manifests = {}
-    for key, name in FIXTURE_MANIFESTS.items():
+    manifest_records = fixtures.get("manifests", {})
+    manifest_paths = dict(FIXTURE_MANIFESTS)
+    if SHARED_WORKERS_MANIFEST in entries or "shared_workers" in manifest_records:
+        manifest_paths["shared_workers"] = SHARED_WORKERS_MANIFEST
+    for key, name in manifest_paths.items():
         try:
-            path = verified_artifact(fixtures["manifests"][key], directory)
+            path = verified_artifact(manifest_records[key], directory)
             if path != fixture_root / name or path not in paths:
                 raise ValueError(f"Manifest not bound to the fresh inventory: {key}")
             manifests[key] = path
         except (KeyError, OSError, TypeError, ValueError) as exc:
             errors[name] = str(exc)
+    if "shared_workers" in manifests and standard["commands"].get("fixture_replay", {}).get("exit_code") == 0:
+        try:
+            reference = verified_artifact(fixtures["shared_workers_reference"], directory)
+            report = read_json(reference)
+            bound = manifest_records["shared_workers"]
+            manifest_identity = {"file": manifests["shared_workers"].name, "bytes": bound["bytes"], "sha256": bound["sha256"]}
+            if (reference != fixture_root / SHARED_WORKERS_REFERENCE or report["manifest"] != manifest_identity or
+                    report["matches"] is not True):
+                raise ValueError("Shared worker reference differs from the fresh native manifest")
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            errors[SHARED_WORKERS_REFERENCE] = str(exc)
     return manifests, errors
 
 

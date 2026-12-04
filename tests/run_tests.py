@@ -7,8 +7,9 @@ import shutil
 import sys
 import tempfile
 
-from regionvm.engineering_evidence import (FIXTURE_MANIFESTS, STANDARD_TEST_SCHEMA, TEST_SDK, artifact, command, copy_console_license,
-                                           copy_verified_binary, read_json, sha256, verified_artifact, write_json)
+from regionvm.engineering_evidence import (FIXTURE_MANIFESTS, SHARED_WORKERS_MANIFEST, SHARED_WORKERS_REFERENCE, STANDARD_TEST_SCHEMA,
+                                           TEST_SDK, artifact, command, copy_console_license, copy_verified_binary, read_json,
+                                           sha256, verified_artifact, write_json)
 
 
 def fixture_build(args, repository, output):
@@ -25,7 +26,8 @@ def fixture_build(args, repository, output):
 
 
 def collect_fixtures(output, destination, root):
-    primary = {name: artifact(output / path, root) for name, path in FIXTURE_MANIFESTS.items()}
+    manifest_paths = {**FIXTURE_MANIFESTS, "shared_workers": SHARED_WORKERS_MANIFEST}
+    primary = {name: artifact(output / path, root) for name, path in manifest_paths.items()}
     records = [artifact(path, output) for path in sorted(output.rglob("*")) if path.is_file()]
     index = output.parent / "fixture-artifacts.json"
     write_json(index, {"schema_version": 1, "artifacts": records})
@@ -113,6 +115,9 @@ def run_suites(args, tests_dir, evidence):
         if fixtures:
             target = "/t:ReplayMutations;Proof" if solver.is_file() else "/t:ReplayMutations"
             commands["fixture_replay"] = command([*build, target], repository, root, "fixture-replay.log")
+            shared_reference = output / SHARED_WORKERS_REFERENCE
+            if evidence and shared_reference.is_file():
+                fixtures["shared_workers_reference"] = artifact(shared_reference, root)
             proof = output / "proof" / "proof.json"
             if not solver.is_file():
                 proof.parent.mkdir(exist_ok=True)

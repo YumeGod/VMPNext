@@ -11,6 +11,7 @@
     <ReferenceCompare>$(RepositoryRoot)tests\regionvm\replay\verify_native.py</ReferenceCompare>
     <ControlCompare>$(RepositoryRoot)tests\regionvm\replay\verify_control.py</ControlCompare>
     <RepeatMoveCompare>$(RepositoryRoot)tests\regionvm\replay\verify_repeat_move.py</RepeatMoveCompare>
+    <SharedWorkersCompare>$(RepositoryRoot)tests\regionvm\replay\verify_shared_workers.py</SharedWorkersCompare>
     <AbiCompare>$(RepositoryRoot)tests\regionvm\replay\verify_reviewed_abi.py</AbiCompare>
     <BusinessCompare>$(RepositoryRoot)tests\regionvm\replay\verify_business.py</BusinessCompare>
     <PrivateObjectCompare>$(RepositoryRoot)tests\regionvm\replay\verify_private_object.py</PrivateObjectCompare>
@@ -22,15 +23,18 @@
     <OwnershipImage>$(RegionVMFixtureOutput)\source-ownership\source-ownership.dll</OwnershipImage>
     <ProofCompare>$(RepositoryRoot)tests\regionvm\replay\verify_obligations.py</ProofCompare>
     <NativeBuildCommand>&quot;$(PythonExe)&quot; &quot;$(FixtureRunner)&quot; --suite all --output &quot;$(RegionVMFixtureOutput)&quot; &amp;&amp; &quot;$(PythonExe)&quot; &quot;$(RepeatMoveCompare)&quot; --build --output &quot;$(RegionVMFixtureOutput)\repeat-move&quot;</NativeBuildCommand>
+    <SharedWorkersBuildCommand>&quot;$(PythonExe)&quot; &quot;$(SharedWorkersCompare)&quot; --build --output &quot;$(RegionVMFixtureOutput)\shared-workers&quot;</SharedWorkersBuildCommand>
     <CompareCommand>&quot;$(PythonExe)&quot; &quot;$(ReferenceCompare)&quot; --replay &quot;$(ReferenceExecutable)&quot; --manifest &quot;$(NativeManifest)&quot; --output &quot;$(RegionVMFixtureOutput)\reference&quot;</CompareCommand>
   </PropertyGroup>
 
   <Target Name="CheckProfile">
     <Error Condition="'$(Configuration)|$(Platform)' != 'Debug|x64'" Text="RegionVM reference fixtures require Debug x64." />
   </Target>
-  <Target Name="Build" DependsOnTargets="CheckProfile">
+  <Target Name="BuildReferenceExecutable" DependsOnTargets="CheckProfile">
     <MSBuild Projects="$(RepositoryRoot)vcproj\regionvm-source-replay.vcxproj" Targets="Build"
              Properties="Configuration=Debug;Platform=x64" />
+  </Target>
+  <Target Name="BuildNativeFixtures" DependsOnTargets="BuildReferenceExecutable">
     <Exec Condition="'$(RegionVMVsDevCmd)' == ''"
           Command="$(NativeBuildCommand)"
           WorkingDirectory="$(RepositoryRoot)" />
@@ -38,7 +42,19 @@
           Command="call &quot;$(RegionVMVsDevCmd)&quot; -no_logo -arch=x64 -host_arch=x64 &amp;&amp; $(NativeBuildCommand)"
           WorkingDirectory="$(RepositoryRoot)" />
   </Target>
-  <Target Name="Replay" DependsOnTargets="CheckProfile">
+  <Target Name="BuildSharedWorkers" DependsOnTargets="BuildReferenceExecutable">
+    <Exec Condition="'$(RegionVMVsDevCmd)' == ''"
+          Command="$(SharedWorkersBuildCommand)" WorkingDirectory="$(RepositoryRoot)" />
+    <Exec Condition="'$(RegionVMVsDevCmd)' != ''"
+          Command="call &quot;$(RegionVMVsDevCmd)&quot; -no_logo -arch=x64 -host_arch=x64 &amp;&amp; $(SharedWorkersBuildCommand)"
+          WorkingDirectory="$(RepositoryRoot)" />
+  </Target>
+  <Target Name="Build" DependsOnTargets="BuildNativeFixtures;BuildSharedWorkers" />
+  <Target Name="ReplaySharedWorkers" DependsOnTargets="CheckProfile">
+    <Exec Command="&quot;$(PythonExe)&quot; &quot;$(SharedWorkersCompare)&quot; --replay &quot;$(ReferenceExecutable)&quot; --output &quot;$(RegionVMFixtureOutput)\shared-workers&quot;"
+          WorkingDirectory="$(RepositoryRoot)" />
+  </Target>
+  <Target Name="Replay" DependsOnTargets="CheckProfile;ReplaySharedWorkers">
     <Exec Command="$(CompareCommand)" WorkingDirectory="$(RepositoryRoot)" />
     <Exec Command="&quot;$(PythonExe)&quot; &quot;$(ControlCompare)&quot; --replay &quot;$(ReferenceExecutable)&quot; --ownership &quot;$(OwnershipManifest)&quot; --output &quot;$(RegionVMFixtureOutput)\reference&quot;"
           WorkingDirectory="$(RepositoryRoot)" />

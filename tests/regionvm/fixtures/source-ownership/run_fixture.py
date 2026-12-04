@@ -28,9 +28,9 @@ def identity(file):
     return {"file": file.name, "bytes": file.stat().st_size, "sha256": hashlib.sha256(file.read_bytes()).hexdigest()}
 
 
-def command(args, cwd, log, commands, expected_exit=0):
+def command(args, cwd, log, commands, expected_exit=0, *, stdin=None):
     started = perf_counter_ns()
-    result = subprocess.run([str(arg) for arg in args], cwd=cwd, capture_output=True, timeout=90)
+    result = subprocess.run([str(arg) for arg in args], cwd=cwd, input=stdin, capture_output=True, timeout=90)
     log.write_bytes(result.stdout + result.stderr)
     commands.append({"argv": [str(arg) for arg in args], "cwd": str(cwd), "exit_code": result.returncode,
                      "expected_exit": expected_exit, "wall_ms": (perf_counter_ns() - started) / 1e6, "log": identity(log)})

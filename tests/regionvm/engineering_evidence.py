@@ -15,6 +15,8 @@ FIXTURE_MANIFESTS = {
     "abi": "stack-borrow/stack-borrow-manifest.json",
     "business": "business/native-business-manifest.json",
 }
+SHARED_WORKERS_MANIFEST = "shared-workers/shared-workers-manifest.json"
+SHARED_WORKERS_REFERENCE = "shared-workers/shared-workers-reference.json"
 TEST_SDK = "VMProtectSDK64.dll"
 STANDARD_TEST_SCHEMA = 2
 
